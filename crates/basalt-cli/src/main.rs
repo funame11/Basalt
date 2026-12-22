@@ -4,6 +4,8 @@ mod chat;
 mod doctor;
 mod model;
 mod open;
+mod serve;
+mod top;
 
 use basalt_core::Error;
 use clap::{Parser, Subcommand};
@@ -24,6 +26,10 @@ enum Command {
     Inspect(model::Inspect),
     /// モデルと対話する。--prompt を付けると 1 回だけ答える
     Run(chat::Run),
+    /// OpenAI 互換の API サーバーを動かす
+    Serve(serve::Serve),
+    /// 動いている API サーバーの状態を表示し続ける
+    Top(top::Top),
     /// 決まった 8 つの質問で速度を測る(docs/BASELINE.md と同じ条件)
     Bench(chat::Bench),
     /// この PC の環境と、モデルの配置計画を表示する
@@ -35,6 +41,8 @@ fn main() -> ExitCode {
         Command::Convert(a) => model::convert(a),
         Command::Inspect(a) => model::inspect(a),
         Command::Run(a) => chat::run(a),
+        Command::Serve(a) => serve::serve(a),
+        Command::Top(a) => top::top(a),
         Command::Bench(a) => chat::bench(a),
         Command::Doctor(a) => doctor::doctor(a),
     };

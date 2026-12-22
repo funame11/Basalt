@@ -3,9 +3,10 @@
 //! 1 ステップの流れ: 取り消しの反映 → 開始できるリクエストの受け入れ → 投機の候補 → 計算 →
 //! 検証 → 採用したトークンの KV への記録。
 
+use crate::constraint::{Constraint, Rule};
 use crate::kv::{Kv, Track, common};
 use crate::pressure::Level;
-use crate::spec::{Confidence, Grower, Ngram, Node, Repeat};
+use crate::spec::{Confidence, Grower, Ngram, Node, Repeat, path};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use basalt_core::{Error, Result};
@@ -14,6 +15,7 @@ use basalt_engine::{
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {
@@ -40,6 +42,8 @@ pub enum Stop {
     /// コンテキスト長に達した。
     Context,
     Cancelled,
+    /// 文法が複雑すぎるなどの理由で、制約を続けられなくなった。
+    Constraint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +111,9 @@ pub struct Counters {
     pub proposed: u64,
     pub accepted: u64,
     pub generated: u64,
+    /// 出力の制約のために用意したマスクの数と、かかった時間(ナノ秒)。
+    pub masks: u64,
+    pub mask_ns: u64,
     /// 縮退のために中断し、後で計算し直すリクエストの数。
     pub preempted: u64,
 }
@@ -121,6 +128,8 @@ struct Job {
     params: Params,
     confidence: Confidence,
     ngram: Ngram,
+    /// 生成したトークンまで進めた制約。
+    rule: Rule,
 }
 
 struct Active {
@@ -243,6 +252,14 @@ impl Scheduler {
     pub fn waiting(&self) -> usize {
         self.waiting.len()
     }
+    /// これ以上受け付けられないか。次のステップで始まる分は、待ちに数えない。
+    pub fn is_full(&self) -> bool {
+        let c = &self.config;
+        self.active.len() + self.waiting.len() >= c.max_active.saturating_add(c.max_waiting)
+    }
+    pub fn level(&self) -> Level {
+        self.level
+    }
     /// 使用中の KV のブロックの数(グローバル、ローカル)。残してある過去の系列も含む。
     pub fn kv_used(&self) -> (usize, usize) {
         self.kv.used()
@@ -260,6 +277,15 @@ impl Scheduler {
 
     /// リクエストを受け付ける。計算は [`Scheduler::step`] で進む。
     pub fn submit(&mut self, r: Request) -> Result<Id> {
+        self.submit_with(r, None)
+    }
+
+    /// 出力に制約をかけて受け付ける。
+    pub fn submit_with(
+        &mut self,
+        r: Request,
+        constraint: Option<Box<dyn Constraint>>,
+    ) -> Result<Id> {
         let context = self.limits.context as usize;
         if r.prompt.is_empty() {
             return Err(Error::invalid("空の入力"));
@@ -276,7 +302,7 @@ impl Scheduler {
         if let Some(t) = r.prompt.iter().find(|&&t| t >= self.limits.vocab) {
             return Err(Error::invalid(format!("トークン {t} は語彙の範囲外です")));
         }
-        if self.waiting.len() >= self.config.max_waiting {
+        if self.is_full() {
             return Err(Error::invalid(format!(
                 "待っているリクエストが上限 {} に達しています",
                 self.config.max_waiting
@@ -292,6 +318,7 @@ impl Scheduler {
             params: r.params,
             confidence: Confidence::default(),
             ngram: Ngram::default(),
+            rule: Rule::new(constraint),
         };
         let (g, l) = self.reserve(&job);
         let (all_g, all_l) = self.kv.capacity();
@@ -536,9 +563,11 @@ impl Scheduler {
             .collect();
         let mut trees: Vec<_> = (0..ready.len())
             .map(|k| {
-                let c = self.active[ready[k]].job.confidence;
+                let j = &mut self.active[ready[k]].job;
                 let repeat = repeats[k].as_ref().map(|r| (r.tokens.as_slice(), r.p));
-                Grower::new(draft.map(|d| &d[k]), c.temperature(), repeat, depths[k])
+                let rule = std::mem::take(&mut j.rule);
+                let (l, t) = (draft.map(|d| &d[k]), j.confidence.temperature());
+                Grower::new(l, t, repeat, depths[k], rule)
             })
             .collect();
         let base = ready.len();
@@ -567,7 +596,15 @@ impl Scheduler {
                 (self.poor, self.rest) = (0, 32);
             }
         }
-        let trees: Vec<Vec<Node>> = trees.into_iter().map(|t| t.nodes).collect();
+        let trees: Vec<Vec<Node>> = trees
+            .into_iter()
+            .zip(ready)
+            .map(|(t, &at)| {
+                let (nodes, rule) = t.finish();
+                self.active[at].job.rule = rule;
+                nodes
+            })
+            .collect();
         trees
             .into_iter()
             .zip(repeats)
@@ -591,10 +628,12 @@ impl Scheduler {
         events: &mut Vec<Event>,
     ) -> Result<()> {
         let (mut tokens, mut picks) = (Vec::new(), Vec::new());
+        // マスクごとの、部分の番号と、木の節
+        let mut masks: Vec<(usize, Option<usize>)> = Vec::new();
         // 部分ごとの、最初のトークンと最初の出力の番号
         let mut starts = Vec::new();
-        for (seq, p) in parts.iter().enumerate() {
-            let (seq, a) = (seq as u32, &self.active[p.at]);
+        for (part, p) in parts.iter().enumerate() {
+            let (seq, a) = (part as u32, &self.active[p.at]);
             starts.push((tokens.len(), picks.len()));
             let from = a.track.len();
             for (i, &id) in a.job.tokens[from..from + p.chain].iter().enumerate() {
@@ -614,11 +653,18 @@ impl Scheduler {
                 });
             }
             if p.chain == a.left() {
-                picks.extend((root..tokens.len() as u32).map(|token| Pick {
-                    token,
-                    mask: NONE,
-                    sampling: a.job.params.sampling,
-                }));
+                for token in root..tokens.len() as u32 {
+                    let mut mask = NONE;
+                    if a.job.rule.is_some() {
+                        mask = masks.len() as u32;
+                        masks.push((part, (token - root).checked_sub(1).map(|n| n as usize)));
+                    }
+                    picks.push(Pick {
+                        token,
+                        mask,
+                        sampling: a.job.params.sampling,
+                    });
+                }
             }
         }
         let seqs: Vec<SeqView> = parts
@@ -636,11 +682,16 @@ impl Scheduler {
             seqs: &seqs,
             tokens: &tokens,
             picks: &picks,
-            masks: 0,
+            masks: masks.len() as u32,
             logits: false,
         })?;
         // 投入の直前に取り消された場合も、計算を続けない
         self.shared.interrupt_if_idle(&self.shared.live());
+        if !masks.is_empty() {
+            // 抽選までに本体の計算があるので、その間に用意する
+            let bits = self.masks(parts, &masks);
+            b.set_mask(ticket, &bits)?;
+        }
         let out = b.wait(ticket)?.outputs;
         let took = b.stats()?.since(&before);
         self.times
@@ -703,6 +754,21 @@ impl Scheduler {
         Ok(())
     }
 
+    /// 選ぶ位置ごとに、出してよいトークンを求める。
+    fn masks(&mut self, parts: &[Part], masks: &[(usize, Option<usize>)]) -> Vec<u32> {
+        let start = Instant::now();
+        let words = self.limits.vocab.div_ceil(32) as usize;
+        let mut bits = vec![0; words * masks.len()];
+        for (&(part, node), out) in masks.iter().zip(bits.chunks_mut(words)) {
+            let p = &parts[part];
+            let rule = &mut self.active[p.at].job.rule;
+            rule.mask(&path(&p.nodes, node), out);
+        }
+        self.counters.masks += masks.len() as u64;
+        self.counters.mask_ns += start.elapsed().as_nanos() as u64;
+        bits
+    }
+
     /// 1 つのリクエストを最後まで進める。ほかのリクエストの結果は捨てる。
     pub fn run(
         &mut self,
@@ -756,6 +822,9 @@ impl Job {
         let (mut at, mut hits) = (None, 0);
         let stop = loop {
             let o = out[at.map_or(0, |n: usize| n + 1)];
+            if self.rule.failed() || !self.rule.advance(o.token) {
+                break Some(Stop::Constraint);
+            }
             self.tokens.push(o.token);
             self.generated += 1;
             emit(self.id, o);

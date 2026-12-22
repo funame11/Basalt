@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 basalt-core.workspace = true
 basalt-format.workspace = true
+llguidance.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 serde.workspace = true

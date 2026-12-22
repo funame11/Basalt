@@ -1,5 +1,6 @@
 //! 投機。続きの候補から、当たりやすい順に枝を伸ばした木を作る。
 
+use crate::constraint::Rule;
 use basalt_engine::Lattice;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -51,9 +52,14 @@ pub struct Grower<'a> {
     temperature: f64,
     repeat: Option<(&'a [u32], f64)>,
     max_depth: usize,
+    /// 候補にもかける制約。根まで進めた状態で受け取り、同じ状態で返す。
+    rule: Rule,
     heap: BinaryHeap<Candidate>,
     pub nodes: Vec<Node>,
 }
+
+/// 制約で候補が減ったとき、残りの候補の外に正解がある見込み。
+const OUTSIDE: f64 = 0.05;
 
 impl<'a> Grower<'a> {
     /// `repeat` は、過去の文から見つけた続きと、それが 1 つずつ当たる見込み。
@@ -62,17 +68,29 @@ impl<'a> Grower<'a> {
         temperature: f64,
         repeat: Option<(&'a [u32], f64)>,
         max_depth: usize,
+        rule: Rule,
     ) -> Self {
         let mut g = Self {
             lattice,
             temperature,
             repeat,
             max_depth,
+            rule,
             heap: BinaryHeap::new(),
             nodes: Vec::new(),
         };
         g.expand(None, 1.0, 0, lattice.map(|_| 0), true);
         g
+    }
+
+    /// 取り出した節と、預かった制約。
+    pub fn finish(self) -> (Vec<Node>, Rule) {
+        (self.nodes, self.rule)
+    }
+
+    /// 根から節 `at` までのトークン。
+    fn path(&self, at: Option<usize>) -> Vec<u32> {
+        path(&self.nodes, at)
     }
 
     /// 次に見込みの高い節の見込み。
@@ -122,6 +140,16 @@ impl<'a> Grower<'a> {
                 None => next.push((id, q, None, true)),
             }
         }
+        if self.rule.is_some() && !next.is_empty() {
+            let path = self.path(parent);
+            let tokens: Vec<u32> = next.iter().map(|n| n.0).collect();
+            let mut allowed = self.rule.allowed(&path, &tokens).into_iter();
+            next.retain(|_| allowed.next() == Some(true));
+            // 本体の確率も、許されたトークンの間で分け直される
+            let left: f64 = next.iter().map(|n| n.1).sum();
+            let scale = 1.0 / (left + OUTSIDE).min(1.0);
+            next.iter_mut().for_each(|n| n.1 *= scale);
+        }
         for (token, given, k, repeated) in next {
             self.heap.push(Candidate {
                 node: Node {
@@ -136,6 +164,17 @@ impl<'a> Grower<'a> {
             });
         }
     }
+}
+
+/// 根から節 `at` までのトークン。
+pub(crate) fn path(nodes: &[Node], mut at: Option<usize>) -> Vec<u32> {
+    let mut v = Vec::new();
+    while let Some(n) = at {
+        v.push(nodes[n].token);
+        at = nodes[n].parent;
+    }
+    v.reverse();
+    v
 }
 
 /// ドラフターの自信の補正。実際に当たった割合に合わせて、温度を少しずつ直す。
@@ -243,7 +282,7 @@ mod tests {
     fn takes_the_most_likely_nodes_first() {
         // 1 番目の候補が 0.8、2 番目が 0.2
         let l = lattice(3, [4f32.ln(), 0.0]);
-        let mut g = Grower::new(Some(&l), 1.0, None, 3);
+        let mut g = Grower::new(Some(&l), 1.0, None, 3, Rule::default());
         grow(&mut g, 5);
         let got: Vec<_> = g.nodes.iter().map(|n| (n.token, n.parent)).collect();
         let first = [(0, None), (10, Some(0)), (20, Some(1)), (1, None)];
@@ -260,7 +299,7 @@ mod tests {
                 .all(|(i, n)| n.parent.is_none_or(|p| p < i))
         );
         // 温度を上げると、自信が下がる
-        let flat = Grower::new(Some(&l), 4.0, None, 3);
+        let flat = Grower::new(Some(&l), 4.0, None, 3, Rule::default());
         assert!(flat.peek().unwrap() < 0.7);
     }
 
@@ -268,7 +307,7 @@ mod tests {
     fn repeats_join_the_same_tree() {
         let l = lattice(2, [4f32.ln(), 0.0]);
         // 1 つ目は候補と重なり、2 つ目は重ならず、3 つ目は候補より深い
-        let mut g = Grower::new(Some(&l), 1.0, Some((&[1, 77, 78], 0.9)), 5);
+        let mut g = Grower::new(Some(&l), 1.0, Some((&[1, 77, 78], 0.9)), 5, Rule::default());
         grow(&mut g, 4);
         let got: Vec<_> = g.nodes.iter().map(|n| (n.token, n.parent)).collect();
         assert_eq!(got, [(1, None), (77, Some(0)), (0, None), (78, Some(1))]);
@@ -278,7 +317,7 @@ mod tests {
         same.dedup();
         assert_eq!(same.len(), g.nodes.len(), "同じ親に同じ子は 1 つだけ");
         // n-gram だけでも木になる
-        let mut g = Grower::new(None, 1.0, Some((&[5, 6], 0.5)), 1);
+        let mut g = Grower::new(None, 1.0, Some((&[5, 6], 0.5)), 1, Rule::default());
         grow(&mut g, 9);
         assert_eq!(g.nodes.len(), 1, "深さの上限");
     }

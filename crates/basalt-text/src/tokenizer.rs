@@ -3,6 +3,7 @@
 use basalt_core::{Error, Result};
 use basalt_format::tokenizer::TokenizerSpec;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use tokenizers::{DecodeOptions, EncodeOptions};
 
 /// ggml のトークン種別
@@ -79,6 +80,28 @@ impl Tokenizer {
         &self.stops
     }
 
+    /// 語彙の各トークンが表すバイト列。制御トークンは先頭に 0xFF を付ける。使わない番号は空にする。
+    pub(crate) fn pieces(&self, vocab: usize) -> Vec<Vec<u8>> {
+        let mut v = vec![Vec::new(); vocab];
+        let mut set = |id: u32, b: Vec<u8>| {
+            if let Some(p) = v.get_mut(id as usize) {
+                *p = b;
+            }
+        };
+        let bytes = byte_values();
+        for (token, id) in self.inner.get_vocab(false) {
+            // ByteLevel の語彙では、1 文字が 1 バイトを表す
+            if let Some(b) = token.chars().map(|c| bytes.get(&c).copied()).collect() {
+                set(id, b);
+            }
+        }
+        for (id, t) in self.inner.get_added_vocabulary().get_added_tokens_decoder() {
+            let mark: &[u8] = if t.special { b"\xFF" } else { b"" };
+            set(id, [mark, t.content.as_bytes()].concat());
+        }
+        v
+    }
+
     pub fn decoder(&self) -> Decoder {
         Decoder {
             t: self.clone(),
@@ -110,6 +133,18 @@ impl Decoder {
         let ids = std::mem::take(&mut self.ids);
         self.t.decode(&ids)
     }
+}
+
+/// GPT-2 のバイト表記: 表示できる文字はそのまま、残りは U+0100 以降に順に割り当てる。
+fn byte_values() -> HashMap<char, u8> {
+    let shown = |b: u8| matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
+    let mut next = 0x100;
+    let all = (0..=255u8).map(|b| {
+        let c = if shown(b) { u32::from(b) } else { next };
+        next += u32::from(!shown(b));
+        (char::from_u32(c).expect("U+0200 より小さい"), b)
+    });
+    all.collect()
 }
 
 /// GGUF の語彙から、`tokenizer.json`(1.0 形式)と同じ内容を作る。
@@ -162,16 +197,9 @@ pub(crate) mod tests {
 
     /// 1 バイト = 1 トークンの語彙に、結合規則と制御トークンを少し加えたもの。
     pub(crate) fn tiny() -> TokenizerSpec {
-        // GPT-2 のバイト表記: 表示できる文字はそのまま、残りは U+0100 以降に順に割り当てる
-        let shown = |b: u32| matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
-        let mut next = 0x100;
-        let mut tokens: Vec<String> = (0..256)
-            .map(|b| {
-                let c = if shown(b) { b } else { next };
-                next += u32::from(!shown(b));
-                char::from_u32(c).unwrap().to_string()
-            })
-            .collect();
+        let mut bytes: Vec<_> = byte_values().into_iter().map(|(c, b)| (b, c)).collect();
+        bytes.sort_unstable();
+        let mut tokens: Vec<String> = bytes.into_iter().map(|(_, c)| c.into()).collect();
         tokens.extend(["ab", "abc", "<|eot|>"].map(String::from));
         let mut types = vec![1; 258];
         types.push(CONTROL);

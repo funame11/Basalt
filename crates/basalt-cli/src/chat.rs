@@ -221,6 +221,7 @@ fn reply(r: &mut Runtime, prompt: Vec<u32>, p: &Params, reasoning: bool) -> Resu
     let why = match sum.stop {
         Stop::MaxTokens => "、最大の長さで終了",
         Stop::Context => "、コンテキスト長で終了",
+        Stop::Constraint => "、出力の制約を続けられず終了",
         Stop::Token | Stop::Cancelled => "",
     };
     eprintln!(

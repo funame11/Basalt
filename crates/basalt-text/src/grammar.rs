@@ -1,0 +1,668 @@
+//! 文法による出力の制約。JSON Schema とツールの定義から、応答全体の文法を組み立てる。
+//!
+//! 応答は推論や途中経過を含む複数のメッセージからなる(`channel.rs`)。制約は本文だけでなく、
+//! 見出しも含めた全体にかける。区切りの制御トークンは、文法で書いた場所にしか出ない。
+
+use crate::tokenizer::Tokenizer;
+use basalt_core::{Error, Result};
+use llguidance::api::TopLevelGrammar;
+use llguidance::toktrie::{SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenizerEnv};
+use llguidance::{Matcher, ParserFactory};
+use serde_json::{Map, Value, json};
+use std::fmt::Write;
+use std::sync::Arc;
+
+struct Env {
+    trie: TokTrie,
+}
+
+impl TokenizerEnv for Env {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<u32> {
+        self.trie.greedy_tokenize(s)
+    }
+    /// 分割の仕方はモデルに選ばせるので、決まった文字列を先回りして埋めない。
+    fn tokenize_is_canonical(&self) -> bool {
+        false
+    }
+}
+
+/// 語彙に合わせて準備した、文法のコンパイラ。リクエストの間で共有する。
+pub struct Grammars {
+    factory: ParserFactory,
+    words: usize,
+}
+
+impl Grammars {
+    /// `vocab` はモデルが出すロジットの数。
+    pub fn new(t: &Tokenizer, vocab: u32) -> Result<Self> {
+        let Some(&eos) = t.stops().first() else {
+            return Err(Error::unsupported("終わりを示すトークンのないモデル"));
+        };
+        let info = TokRxInfo::new(vocab, eos);
+        let trie = TokTrie::from(&info, &t.pieces(vocab as usize)).with_eos_tokens(t.stops());
+        let env: TokEnv = Arc::new(Env { trie });
+        let mut factory =
+            ParserFactory::new_simple(&env).map_err(|e| Error::format(format!("{e:#}")))?;
+        factory.quiet();
+        factory.limits_mut().verbose_errors = false;
+        Ok(Self {
+            factory,
+            words: vocab.div_ceil(32) as usize,
+        })
+    }
+
+    /// 応答の文法を作る。未対応か不正な定義は [`Error::Invalid`] になる。
+    pub fn compile(&self, r: &Rules) -> Result<Grammar> {
+        // 2 行目からは、内部で組み立てた文法の全文
+        let bad = |e: String| {
+            let first = e.lines().next().unwrap_or_default();
+            Error::invalid(format!("文法にできない定義です: {first}"))
+        };
+        let parser = self
+            .factory
+            .create_parser(TopLevelGrammar::from_lark(r.lark()?))
+            .map_err(|e| bad(format!("{e:#}")))?;
+        let mut m = Matcher::new(Ok(parser));
+        // 最初のマスクまで求めて、大きすぎる文法もここで断る
+        m.compute_mask().map_err(|e| bad(format!("{e:#}")))?;
+        Ok(Grammar {
+            m,
+            words: self.words,
+            stops: self.factory.tok_env().tok_trie().eos_tokens().to_vec(),
+            closed: false,
+        })
+    }
+}
+
+/// 1 つのリクエストの、文法の状態。
+pub struct Grammar {
+    m: Matcher,
+    words: usize,
+    /// 終わりを示すトークン。文法の終端に達した matcher は受け取らないので、ここで管理する。
+    stops: Vec<u32>,
+    closed: bool,
+}
+
+fn broken(e: impl std::fmt::Display) -> Error {
+    Error::invalid(format!("文法の処理に失敗しました: {e:#}"))
+}
+
+impl Grammar {
+    /// 次に `token` を出してよければ進めて `true` を返す。だめなら何も変えない。
+    pub fn push(&mut self, token: u32) -> Result<bool> {
+        if self.closed {
+            return Ok(false);
+        }
+        if self.stops.contains(&token) {
+            self.closed = self.m.is_accepting().map_err(broken)?;
+            return Ok(self.closed);
+        }
+        if self.m.is_stopped() && !self.m.is_error() {
+            return Ok(false);
+        }
+        Ok(self.m.try_consume_tokens(&[token]).map_err(broken)? == 1)
+    }
+
+    /// 最後に進めた `n` 個を取り消す。
+    pub fn pop(&mut self, n: usize) -> Result<()> {
+        let end = usize::from(self.closed && n > 0);
+        self.closed &= n == 0;
+        self.m.rollback(n - end).map_err(broken)
+    }
+
+    /// 次に出してよいトークンのビット列を書く。終わっていれば、終わりを示すトークンだけになる。
+    pub fn mask(&mut self, out: &mut [u32]) -> Result<()> {
+        if self.closed {
+            out.fill(0);
+            for &t in &self.stops {
+                out[t as usize / 32] |= 1 << (t % 32);
+            }
+            return Ok(());
+        }
+        let v: SimpleVob = self.m.compute_mask_or_eos().map_err(broken)?;
+        let v = &v.as_slice()[..self.words];
+        if v.iter().all(|&w| w == 0) {
+            return Err(broken("続けられるトークンがありません"));
+        }
+        out.copy_from_slice(v);
+        Ok(())
+    }
+
+    /// `mask` が書く長さ。
+    pub fn words(&self) -> usize {
+        self.words
+    }
+}
+
+/// 利用者への返答の形。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Format {
+    #[default]
+    Text,
+    /// どんな形でもよい JSON のオブジェクト。
+    JsonObject,
+    JsonSchema(Value),
+}
+
+/// ツールを呼ぶかどうか。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Choice {
+    #[default]
+    Auto,
+    None,
+    /// どれかを必ず呼ぶ。
+    Required,
+    /// 決まった関数を必ず呼ぶ。
+    Function(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub name: String,
+    /// 引数の JSON Schema。省略すると、引数はない。
+    pub parameters: Value,
+}
+
+impl Function {
+    pub fn properties(&self) -> Option<&Map<String, Value>> {
+        self.parameters.get("properties")?.as_object()
+    }
+}
+
+/// 応答全体の決まり。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rules {
+    pub format: Format,
+    pub functions: Vec<Function>,
+    pub choice: Choice,
+    /// 1 回の応答で、続けて複数を呼んでよいか。
+    pub parallel: bool,
+}
+
+/// Lark の文字列にする。書式は JSON の文字列と同じ。
+fn quoted(s: &str) -> String {
+    Value::from(s).to_string()
+}
+
+/// 値をどう書くか。文字列はそのまま、ほかは JSON で書く決まりになっている。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Json,
+    /// 文字列かもしれないし、ほかの値かもしれない。
+    Either,
+}
+
+/// `root` は、`$ref` の起点になる定義全体。
+pub fn kind(schema: &Value, root: &Value) -> Kind {
+    kind_at(schema, root, 0)
+}
+
+fn kind_at(schema: &Value, root: &Value, depth: usize) -> Kind {
+    let merge = |k: Vec<Kind>| match k.first() {
+        Some(&first) if k.iter().all(|&x| x == first) => first,
+        _ => Kind::Either,
+    };
+    let of = |text: bool| if text { Kind::Text } else { Kind::Json };
+    // 自分自身を参照する定義でも止まるようにする
+    if depth > 16 {
+        return Kind::Either;
+    }
+    match schema.get("type") {
+        Some(Value::Array(a)) => return merge(a.iter().map(|t| of(t == "string")).collect()),
+        Some(t) => return of(t == "string"),
+        None => {}
+    }
+    if let Some(c) = schema.get("const") {
+        return of(c.is_string());
+    }
+    if let Some(Value::Array(a)) = schema.get("enum") {
+        return merge(a.iter().map(|v| of(v.is_string())).collect());
+    }
+    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+        let to = r.strip_prefix('#').and_then(|p| root.pointer(p));
+        return to.map_or(Kind::Either, |s| kind_at(s, root, depth + 1));
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(a)) = schema.get(key) {
+            return merge(a.iter().map(|s| kind_at(s, root, depth + 1)).collect());
+        }
+    }
+    // すべてを満たす値なので、種類の決まるものが 1 つあればよい
+    let all = schema.get("allOf").and_then(Value::as_array);
+    let mut all = all
+        .into_iter()
+        .flatten()
+        .map(|s| kind_at(s, root, depth + 1));
+    all.find(|&k| k != Kind::Either).unwrap_or(Kind::Either)
+}
+
+/// 値の間に置ける空白。1 つの空白か、改行と字下げ。JSON の空白をすべて許すと、モデルが別の書き方を
+/// したいときに、意味のない空白を延々と続けることがある(実際のモデルで確認)。
+const SPACE: &str = r"\x20|\x0A\x20{0,32}";
+
+/// 文法に埋め込む形の JSON Schema。検査を緩める独自の指定は受け付けない。
+fn schema(s: &Value, defs: Option<&Value>) -> Result<String> {
+    let mut m = match s {
+        Value::Object(m) => m.clone(),
+        Value::Bool(true) => Map::new(),
+        _ => {
+            return Err(Error::invalid(
+                "JSON Schema はオブジェクトで指定してください",
+            ));
+        }
+    };
+    // 引数の 1 つだけを取り出しても、共通の定義を参照できるようにする
+    for key in ["$defs", "definitions"] {
+        if let Some(d) = defs.and_then(|d| d.get(key)) {
+            m.entry(key).or_insert_with(|| d.clone());
+        }
+    }
+    m.insert("x-guidance".into(), json!({"whitespace_pattern": SPACE}));
+    Ok(format!("%json {}", Value::from(m)))
+}
+
+const OPEN: &str = "<atem:function_calls>\n<atem:invoke name=\"";
+const CLOSE: &str = "</atem:parameter>\n";
+
+/// 属性の値の書き方。モデルのテンプレートと同じ順に置き換える。
+pub(crate) fn attribute(s: &str) -> String {
+    [
+        ("\r", " "),
+        ("\n", " "),
+        ("&", "&amp;"),
+        ("\"", "&quot;"),
+        ("'", "&#39;"),
+        ("<", "&lt;"),
+        (">", "&gt;"),
+    ]
+    .iter()
+    .fold(s.to_owned(), |s, (a, b)| s.replace(a, b))
+}
+
+impl Rules {
+    /// 制約が要らなければ `false`。
+    pub fn needed(&self) -> bool {
+        self.format != Format::Text || !self.functions.is_empty()
+    }
+
+    /// 応答全体の文法(Lark)。
+    pub fn lark(&self) -> Result<String> {
+        let calls: Vec<usize> = match &self.choice {
+            Choice::None => Vec::new(),
+            Choice::Auto | Choice::Required => (0..self.functions.len()).collect(),
+            Choice::Function(name) => {
+                let at = self.functions.iter().position(|f| &f.name == name);
+                vec![
+                    at.ok_or_else(|| Error::invalid(format!("関数 {name} は tools にありません")))?,
+                ]
+            }
+        };
+        let forced = matches!(self.choice, Choice::Required | Choice::Function(_));
+        if forced && calls.is_empty() {
+            return Err(Error::invalid("呼び出せる関数がありません"));
+        }
+        let mut g = String::from("TEXT: /(?s:.*)/\n");
+        let mut line = |s: String| g.push_str(&(s + "\n"));
+        line("private: \" to=\" (\"self\" | \"commentary\") <|message|> TEXT".into());
+        let body = match &self.format {
+            Format::Text => "TEXT".into(),
+            Format::JsonObject => schema(&json!({"type": "object"}), None)?,
+            Format::JsonSchema(s) => schema(s, None)?,
+        };
+        line(format!("answer: {body}"));
+        let answer = "\" to=user\" <|message|> answer";
+        let last = match (calls.is_empty(), forced) {
+            (true, _) => answer.into(),
+            (_, true) => "call".into(),
+            _ => format!("{answer} | call"),
+        };
+        let again =
+            self.parallel && !calls.is_empty() && !matches!(self.choice, Choice::Function(_));
+        line(format!(
+            "before: {}",
+            if again { "private | call" } else { "private" }
+        ));
+        line(format!("last: {last}"));
+        line("start: (before <|eom|> <|start|> \"assistant\")* last".into());
+        if calls.is_empty() {
+            return Ok(g);
+        }
+        let names: Vec<_> = calls.iter().map(|i| format!("call{i}")).collect();
+        line(format!("call: {}", names.join(" | ")));
+        for i in calls {
+            self.functions[i].rules(i, &mut g)?;
+        }
+        Ok(g)
+    }
+}
+
+impl Function {
+    /// 関数 `i` を呼ぶメッセージの規則。引数は、どの順に書いてもよいが、同じものは 1 度だけ。
+    fn rules(&self, i: usize, g: &mut String) -> Result<()> {
+        let bad = |m: &str| Err(Error::invalid(format!("関数 {} の{m}", self.name)));
+        let named = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
+        if self.name.is_empty() || self.name.len() > 128 || !self.name.chars().all(named) {
+            return bad("名前には、英数字と _ - . だけを 128 文字まで使えます");
+        }
+        let whole = &self.parameters;
+        if !whole.is_null() && !whole.is_object() {
+            return bad(" parameters はオブジェクトで指定してください");
+        }
+        let empty = Map::new();
+        let props = self.properties().unwrap_or(&empty);
+        if props.len() > 64 {
+            return bad("引数が 64 個を超えています");
+        }
+        let must: Vec<&str> = whole
+            .get("required")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect());
+        if let Some(m) = must.iter().find(|m| !props.contains_key(**m)) {
+            return bad(&format!("必須の引数 {m} が properties にありません"));
+        }
+        let head = format!(" to={}", self.name);
+        let open = format!("{OPEN}{}\">\n", attribute(&self.name));
+        let end = "</atem:invoke>\n</atem:function_calls>";
+        let mut line = |s: String| writeln!(g, "{s}").expect("String への書き込みは失敗しない");
+        let (head, open, end) = (quoted(&head), quoted(&open), quoted(end));
+        if props.is_empty() {
+            line(format!("call{i}: {head} <|message|> {open} {end}"));
+            return Ok(());
+        }
+        line(format!("call{i}: {head} <|message|> {open} args{i}::0x0"));
+        let done = must
+            .iter()
+            .filter_map(|m| props.keys().position(|k| k == m))
+            .map(|k| format!("bit_set({k})"))
+            .reduce(|a, b| format!("and({a}, {b})"));
+        let done = done.map_or(String::new(), |d| format!(" %if {d}"));
+        let mut rule = format!("args{i}::_: {end}{done}");
+        for k in 0..props.len() {
+            write!(
+                rule,
+                "\n  | arg{i}_{k} args{i}::set_bit({k}) %if bit_clear({k})"
+            )
+            .expect("String への書き込みは失敗しない");
+        }
+        line(rule);
+        for (k, (name, s)) in props.iter().enumerate() {
+            let open = quoted(&format!("<atem:parameter name=\"{}\">", attribute(name)));
+            let close = quoted(CLOSE);
+            let choices = |v: &Value| -> Option<Vec<String>> {
+                let text = |v: &Value| v.as_str().map(|s| quoted(&format!("{s}{CLOSE}")));
+                match (v.get("const"), v.get("enum")) {
+                    (Some(c), _) => Some(vec![text(c)?]),
+                    (_, Some(Value::Array(a))) => a.iter().map(text).collect(),
+                    _ => None,
+                }
+            };
+            match kind(s, whole) {
+                Kind::Json => {
+                    line(format!("arg{i}_{k}: {open} val{i}_{k} {close}"));
+                    line(format!("val{i}_{k}: {}", schema(s, Some(whole))?));
+                }
+                // 選択肢があれば、そのどれかにする
+                Kind::Text if choices(s).is_some_and(|c| !c.is_empty()) => {
+                    let c = choices(s).unwrap_or_default();
+                    line(format!("arg{i}_{k}: {open} ({})", c.join(" | ")));
+                }
+                // 閉じるタグが出るまでが値になる
+                _ => {
+                    line(format!("arg{i}_{k}: {open} val{i}_{k}"));
+                    line(format!("val{i}_{k}[lazy]: /(?s:.*)<\\/atem:parameter>\\n/"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::tests::tiny;
+
+    /// 1 バイト = 1 トークンの語彙に、応答の区切りを加えたもの。
+    fn setup() -> (Tokenizer, Grammars) {
+        let mut spec = tiny();
+        for t in ["<|eom|>", "<|start|>", "<|message|>"] {
+            spec.tokens.push(t.into());
+            spec.types.push(3);
+        }
+        let t = Tokenizer::new(&spec).unwrap();
+        // モデルの語彙は、トークナイザより大きいことがある
+        let g = Grammars::new(&t, 320).unwrap();
+        (t, g)
+    }
+
+    /// 出力全体が文法に合うか。途中までしか合わなければ、合った文字数を返す。
+    fn check((t, g): &(Tokenizer, Grammars), r: &Rules, text: &str) -> Result<(), usize> {
+        let mut m = g.compile(r).unwrap();
+        let mut bits = vec![0; m.words()];
+        let ids = t.encode(&format!("{text}<|eot|>")).unwrap();
+        for (i, &id) in ids.iter().enumerate() {
+            m.mask(&mut bits).unwrap();
+            let allowed = bits[id as usize / 32] >> (id % 32) & 1 == 1;
+            // 進めて戻しても、状態は変わらない
+            assert_eq!(m.push(id).unwrap(), allowed, "{text:?} の {i}");
+            if !allowed {
+                return Err(i);
+            }
+            m.pop(1).unwrap();
+            assert!(m.push(id).unwrap());
+        }
+        assert!(!m.push(ids[0]).unwrap(), "終わったあとは続かない");
+        m.mask(&mut bits).unwrap();
+        assert_eq!(bits.iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+        Ok(())
+    }
+
+    fn person() -> Value {
+        json!({"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+            "required": ["name", "age"], "additionalProperties": false})
+    }
+
+    #[test]
+    fn answers_follow_the_schema_after_free_reasoning() {
+        let s = setup();
+        let r = Rules {
+            format: Format::JsonSchema(person()),
+            ..Rules::default()
+        };
+        let think = " to=self<|message|>まず {考える\n<|eom|><|start|>assistant";
+        let ok = "{\"name\": \"山田\",\n \"age\": 30}";
+        check(&s, &r, &format!("{think} to=user<|message|>{ok}")).unwrap();
+        check(&s, &r, &format!(" to=user<|message|>{ok}")).unwrap();
+        let indented = "{\n  \"name\": \"a\",\n  \"age\": 1\n}";
+        check(&s, &r, &format!(" to=user<|message|>{indented}")).unwrap();
+        for bad in [
+            format!("{think} to=user<|message|>はい"),
+            " to=user<|message|>{\"age\": 30}".into(),
+            " to=user<|message|>{\"name\": \"a\", \"age\": \"30\"}".into(),
+            format!(" to=user<|message|>{ok}<|eom|>"),
+            " to=other<|message|>".into(),
+            think.into(),
+            "<|message|>".into(),
+            " to=user<|message|>{\n\n\"name\"".into(),
+            " to=user<|message|>{  \"name\"".into(),
+        ] {
+            assert!(check(&s, &r, &bad).is_err(), "{bad}");
+        }
+        let any = Rules {
+            format: Format::JsonObject,
+            ..Rules::default()
+        };
+        check(&s, &any, " to=user<|message|>{\"a\": [1, {\"b\": null}]}").unwrap();
+        assert!(check(&s, &any, " to=user<|message|>[1]").is_err());
+    }
+
+    fn tools(choice: Choice, parallel: bool) -> Rules {
+        let f = |name: &str, parameters| Function {
+            name: name.into(),
+            parameters,
+        };
+        Rules {
+            functions: vec![
+                f(
+                    "get_weather",
+                    json!({"type": "object", "required": ["city"], "$defs": {"n": {"type": "integer", "minimum": 1}},
+                        "properties": {"city": {"type": "string"}, "days": {"$ref": "#/$defs/n"},
+                            "unit": {"enum": ["c", "f"]}, "tags": {"type": "array", "items": {"type": "string"}}}}),
+                ),
+                f("now", Value::Null),
+            ],
+            choice,
+            parallel,
+            ..Rules::default()
+        }
+    }
+
+    fn call(name: &str, args: &[(&str, &str)]) -> String {
+        let args: String = args
+            .iter()
+            .map(|(k, v)| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n"))
+            .collect();
+        format!(
+            " to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n{args}</atem:invoke>\n</atem:function_calls>"
+        )
+    }
+
+    #[test]
+    fn calls_match_the_definitions() {
+        let s = setup();
+        let r = tools(Choice::Auto, true);
+        let next = "<|eom|><|start|>assistant";
+        let city = ("city", "<東京>\n& \"x\"");
+        let good = [
+            call("now", &[]),
+            call("get_weather", &[city]),
+            // 順序は問わない
+            call("get_weather", &[("days", "3"), ("unit", "f"), city]),
+            call("get_weather", &[city, ("tags", "[\"a\", \"b\"]")]),
+            format!(
+                " to=commentary<|message|>調べます{next}{}{next}{}",
+                call("now", &[]),
+                call("get_weather", &[city])
+            ),
+            format!("{}{next} to=user<|message|>終わり", call("now", &[])),
+            " to=user<|message|>こんにちは".into(),
+        ];
+        for t in good {
+            check(&s, &r, &t).unwrap_or_else(|i| panic!("{i}: {t}"));
+        }
+        let bad = [
+            call("missing", &[]),
+            call("now", &[city]),
+            call("get_weather", &[]),
+            call("get_weather", &[city, city]),
+            call("get_weather", &[city, ("days", "0")]),
+            call("get_weather", &[city, ("days", "\"3\"")]),
+            call("get_weather", &[city, ("unit", "k")]),
+            call("get_weather", &[city, ("other", "1")]),
+            call("now", &[]).replace("invoke name=\"now", "invoke name=\"get_weather"),
+        ];
+        for t in bad {
+            assert!(check(&s, &r, &t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn choices_limit_the_recipients() {
+        let s = setup();
+        let answer = " to=user<|message|>はい".to_owned();
+        let (now, city) = (call("now", &[]), call("get_weather", &[("city", "x")]));
+        let two = format!("{now}<|eom|><|start|>assistant{now}");
+        let named = Choice::Function("now".into());
+        for (choice, parallel, want) in [
+            (Choice::Auto, true, [true, true, true, true]),
+            (Choice::Auto, false, [true, true, true, false]),
+            (Choice::None, true, [true, false, false, false]),
+            (Choice::Required, true, [false, true, true, true]),
+            (named, true, [false, true, false, false]),
+        ] {
+            let r = tools(choice, parallel);
+            let got = [&answer, &now, &city, &two].map(|t| check(&s, &r, t).is_ok());
+            assert_eq!(got, want, "{:?} {parallel}", r.choice);
+        }
+    }
+
+    #[test]
+    fn unusable_definitions_are_refused_before_starting() {
+        let (_, g) = setup();
+        let mut all = vec![
+            Rules {
+                choice: Choice::Required,
+                ..Rules::default()
+            },
+            tools(Choice::Function("missing".into()), true),
+        ];
+        for s in [
+            json!([]),
+            json!({"type": "strange"}),
+            json!({"type": "string", "pattern": "("}),
+            json!({"type": "string", "format": "no-such-format"}),
+            json!({"$ref": "https://example.com/x.json"}),
+            json!({"not": {"type": "string"}}),
+            // 独自の指定で、未対応の語を無視させることはできない
+            json!({"x-guidance": {"lenient": true}, "not": {"type": "string"}}),
+        ] {
+            all.push(Rules {
+                format: Format::JsonSchema(s),
+                ..Rules::default()
+            });
+        }
+        for (name, p) in [
+            ("", json!({})),
+            ("a b", json!({})),
+            ("f", json!([])),
+            ("f", json!({"properties": {}, "required": ["x"]})),
+            ("f", json!({"properties": {"x": {"type": "strange"}}})),
+        ] {
+            let f = Function {
+                name: name.into(),
+                parameters: p,
+            };
+            all.push(Rules {
+                functions: vec![f],
+                ..Rules::default()
+            });
+        }
+        for r in all {
+            assert!(matches!(g.compile(&r), Err(Error::Invalid(_))), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn kinds_follow_the_schema() {
+        let root = json!({"$defs": {"n": {"type": "integer"}, "loop": {"$ref": "#/$defs/loop"}}});
+        for (s, want) in [
+            (json!({"$ref": "#/$defs/n"}), Kind::Json),
+            (json!({"$ref": "#/$defs/loop"}), Kind::Either),
+            (
+                json!({"anyOf": [{"type": "string"}, {"enum": ["a"]}]}),
+                Kind::Text,
+            ),
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+                Kind::Either,
+            ),
+            (
+                json!({"allOf": [{"minimum": 1}, {"$ref": "#/$defs/n"}]}),
+                Kind::Json,
+            ),
+            (json!({"type": "string"}), Kind::Text),
+            (json!({"type": ["string", "null"]}), Kind::Either),
+            (json!({"type": ["integer", "null"]}), Kind::Json),
+            (json!({"enum": ["a", "b"]}), Kind::Text),
+            (json!({"enum": ["a", 1]}), Kind::Either),
+            (json!({"const": 3}), Kind::Json),
+            (json!({}), Kind::Either),
+        ] {
+            assert_eq!(kind(&s, &root), want, "{s}");
+        }
+    }
+}

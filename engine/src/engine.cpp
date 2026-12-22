@@ -540,7 +540,8 @@ uint64_t Engine::submit(const basalt_step& s) {
 void Engine::mask(uint64_t ticket, const uint32_t* bits, uint32_t words) {
   std::lock_guard g(m_);
   check_alive();
-  if (!running_ || ticket != ticket_ || masked_ || !job_) fail(BASALT_INVALID, "マスクを渡す順序が違います");
+  if (!running_ || ticket != ticket_ || masked_) fail(BASALT_INVALID, "マスクを渡す順序が違います");
+  if (!job_) return;  // 渡す前に、取り消しか失敗で終わっている。結果は wait が返す
   if (!bits || words != job_->masks * (c_.vocab / 32)) fail(BASALT_INVALID, "マスクの長さ");
   std::memcpy(mask_.host, bits, size_t(words) * 4);
   masked_ = true;

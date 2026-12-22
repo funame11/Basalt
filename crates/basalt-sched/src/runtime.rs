@@ -190,6 +190,7 @@ impl Prepared {
         sched.tuner = Some(tuner);
         let now = Instant::now();
         Ok(Runtime {
+            pcie_peak: engine.info()?.pcie_peak,
             adapt: Adapt {
                 start: now,
                 checked: now,
@@ -232,6 +233,8 @@ pub struct Runtime {
     pub tokenizer: Tokenizer,
     pub chat: Option<ChatTemplate>,
     pub prepared: Prepared,
+    /// 単独で測った PCIe の転送速度(バイト/秒)。
+    pub pcie_peak: f64,
     /// 差し替えると、メモリの逼迫を試せる。
     pub probe: Probe,
     adapt: Adapt,

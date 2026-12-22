@@ -101,8 +101,53 @@ fn request(prompt: Vec<u32>, max_tokens: u32) -> Request {
     }
 }
 
+/// 生成した列全体で、許すトークンが決まる制約。`limit` 個を超えると失敗する。
+#[derive(Clone)]
+struct Picky {
+    seen: Vec<u32>,
+    limit: usize,
+}
+
+impl Picky {
+    fn new(limit: usize) -> Self {
+        Self {
+            seen: Vec::new(),
+            limit,
+        }
+    }
+    fn allows(&self, t: u32) -> bool {
+        let h = self.seen.iter().fold(3, |a, &t| mix(a ^ u64::from(t)));
+        mix(h ^ u64::from(t)) % 5 < 2
+    }
+}
+
+impl Constraint for Picky {
+    fn push(&mut self, token: u32) -> Result<bool> {
+        if self.seen.len() >= self.limit {
+            return Err(Error::invalid("制約の限界"));
+        }
+        let ok = self.allows(token);
+        if ok {
+            self.seen.push(token);
+        }
+        Ok(ok)
+    }
+    fn pop(&mut self, n: usize) -> Result<()> {
+        self.seen.truncate(self.seen.len() - n);
+        Ok(())
+    }
+    fn mask(&mut self, out: &mut [u32]) -> Result<()> {
+        out.fill(0);
+        for t in (0..VOCAB).filter(|&t| self.allows(t)) {
+            out[t as usize / 32] |= 1 << (t % 32);
+        }
+        Ok(())
+    }
+}
+
 /// 定義どおりに 1 つずつ計算した答え。
-fn expected(r: &Request, context: usize) -> (Vec<u32>, Stop) {
+fn expected(r: &Request, context: usize, rule: Option<Picky>) -> (Vec<u32>, Stop) {
+    let mut rule = rule;
     let (mut h, mut out) = (r.prompt.clone(), Vec::new());
     loop {
         let s = &r.params.sampling;
@@ -110,7 +155,14 @@ fn expected(r: &Request, context: usize) -> (Vec<u32>, Stop) {
             0.0 => 0,
             _ => mix(s.seed ^ mix(h.len() as u64)) as u32 % 3,
         };
-        let t = (hashed(&h) + noise) % VOCAB;
+        let mut t = (hashed(&h) + noise) % VOCAB;
+        if let Some(c) = &mut rule {
+            // 模擬実装は、禁止されたトークンの次に番号の大きいものを選ぶ
+            while !c.allows(t) {
+                t = (t + 1) % VOCAB;
+            }
+            c.seen.push(t);
+        }
         out.push(t);
         h.push(t);
         if r.params.stops.contains(&t) {
@@ -133,7 +185,7 @@ proptest! {
         active in 1usize..8,
         speculation in prop::sample::select(vec![Speculation::Off, Speculation::Ngram, Speculation::Auto]),
         requests in prop::collection::vec(
-            (0u32..3, 1usize..620, 1u32..40, any::<bool>(), 0usize..6, 0u32..12), 1..12),
+            (0u32..3, 1usize..620, 1u32..40, any::<bool>(), 0usize..6, 0u32..12, any::<bool>()), 1..12),
         levels in prop::collection::vec((0usize..6, 0usize..5), 0..4),
     ) {
         const CONTEXT: usize = 640;
@@ -141,15 +193,17 @@ proptest! {
         let mut w = World::with(limits(CONTEXT as u32, 14), c, hashed);
         let mut want = Vec::new();
         let mut levels = levels.into_iter();
-        for (family, n, most, random, wait, stop) in requests {
+        for (family, n, most, random, wait, stop, picky) in requests {
             let prompt = (0..n as u32).map(|i| (family * 7 + i / 3) % VOCAB).collect();
             let mut r = request(prompt, most);
             r.params.sampling.seed = u64::from(stop);
             r.params.sampling.temperature = if random { 1.0 } else { 0.0 };
             // 40 個ほどのうちのどれかが出たら終わる
             r.params.stops = (0..stop).map(|i| i * 11).collect();
-            let answer = expected(&r, CONTEXT);
-            want.push((w.s.submit(r).unwrap(), answer));
+            let rule = picky.then(|| Picky::new(usize::MAX));
+            let answer = expected(&r, CONTEXT, rule.clone());
+            let rule = rule.map(|p| Box::new(p) as Box<dyn Constraint>);
+            want.push((w.s.submit_with(r, rule).unwrap(), answer));
             for _ in 0..wait {
                 w.step();
             }
@@ -170,6 +224,41 @@ proptest! {
         w.s.forget();
         prop_assert_eq!(w.s.kv_used(), (0, 0));
     }
+}
+
+#[test]
+fn drafts_follow_the_constraint() {
+    let run = |picky: bool| {
+        let mut w = World::new(1, Speculation::Auto);
+        w.b.accuracy = 100;
+        let rule = picky.then(|| Box::new(Picky::new(usize::MAX)) as Box<dyn Constraint>);
+        w.s.submit_with(request(vec![5; 9], 300), rule).unwrap();
+        w.finish();
+        w.s.counters()
+    };
+    let (free, picky) = (run(false), run(true));
+    assert_eq!((free.masks, picky.generated), (0, 300));
+    // 選ぶ位置ごとに 1 つ。許されない候補は、計算する前に除かれる
+    assert_eq!(picky.masks, picky.proposed + picky.turns);
+    assert!(picky.accepted > 0);
+}
+
+#[test]
+fn a_failing_constraint_ends_only_its_request() {
+    let mut w = World::new(3, Speculation::Auto);
+    let ok = request(vec![1; 40], 60);
+    let want = expected(&ok, 4096, None);
+    let a = w.s.submit(ok).unwrap();
+    let rule = Box::new(Picky::new(25));
+    let b =
+        w.s.submit_with(request(vec![2; 40], 60), Some(rule))
+            .unwrap();
+    w.finish();
+    assert_eq!((&w.out[&a], w.done[&a].stop), (&want.0, want.1));
+    assert_eq!(w.done[&b].stop, Stop::Constraint);
+    assert!(w.out[&b].len() <= 25);
+    w.s.forget();
+    assert_eq!(w.s.kv_used(), (0, 0));
 }
 
 #[test]
@@ -366,6 +455,8 @@ fn bad_requests_are_refused_and_others_continue() {
         assert!(matches!(w.s.submit(r), Err(Error::Invalid(_))));
     }
     w.s.config.max_waiting = 1;
+    // 次のステップで始まる 1 件と、待つ 1 件までは受け付ける
+    w.s.submit(request(vec![1], 1)).unwrap();
     assert!(w.s.submit(request(vec![1], 1)).is_err(), "待ち行列の上限");
     w.finish();
     assert_eq!(w.out[&ok].len(), 5);

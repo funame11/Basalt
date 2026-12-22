@@ -16,10 +16,13 @@ basalt-engine = { path = "crates/basalt-engine" }
 basalt-sched = { path = "crates/basalt-sched" }
 basalt-text = { path = "crates/basalt-text" }
 basalt-server = { path = "crates/basalt-server" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4.6", features = ["derive"] }
 blake3 = { version = "1.8", features = ["rayon"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 half = "2.7"
 libloading = "0.9"
+llguidance = "1.11"
 memmap2 = "0.9"
 minijinja = { version = "3.1", features = ["json", "preserve_order", "serde"] }
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
@@ -31,6 +34,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "regex"] }
+tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 windows = { version = "0.101", features = ["Win32_Graphics_Dxgi", "Win32_System_SystemInformation"] }
 
 [workspace.lints.rust]
