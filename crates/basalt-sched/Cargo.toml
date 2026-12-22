@@ -11,5 +11,8 @@ basalt-plan.workspace = true
 basalt-engine.workspace = true
 basalt-text.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
