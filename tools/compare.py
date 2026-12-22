@@ -1,6 +1,6 @@
-"""llama.cpp と Basalt を、同じ条件で交互に測る。結果は bench/raw/compare.json と標準出力に出す。
+"""llama.cpp と Basalt を、同じ条件で交互に測る。結果は bench/raw/compare-<モデル>.json と標準出力に出す。
 
-  uv run --no-project --python 3.12 tools/compare.py [--rounds 2] [--only 1-on,4-off] [--cut 層を減らしたモデルの、拡張子を除いたパス]
+  uv run --no-project --python 3.12 tools/compare.py [--rounds 2] [--model qwen3.8] [--only 1-on,4-off] [--cut 層を減らしたモデルの、拡張子を除いたパス]
                                                      [--limit 続けて測る数] [--fresh]
 
 結果は 1 つ測るごとに保存し、同じコマンドで残りから再開する。空き RAM が足りなければ始めない。
@@ -21,7 +21,7 @@ import urllib.request
 import bench
 
 BASALT = bench.ROOT / "target" / "release" / "basalt.exe"
-MODEL = bench.ROOT / "models" / "muse-glimmer-1.5-30b.dnst"
+MODEL = "muse"
 
 
 def free_ram_gb():
@@ -77,11 +77,11 @@ def raw_request(prompt, max_tokens, _):
 def llama(c, cut):
     if cut:
         bench.one_request = raw_request
-    cmd = bench.llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"])
+    cmd = bench.llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"], model=MODEL)
     if cut:
         cmd[cmd.index("-m") + 1] = f"{cut}.gguf"
     prompts = json.loads((bench.ROOT / "bench" / "prompts.json").read_text(encoding="utf-8"))
-    o = bench.measure(f"compare-llama-{c['key']}", cmd, c["concurrency"], c["tokens"], 0.0,
+    o = bench.measure(f"compare-{MODEL}-llama-{c['key']}", cmd, c["concurrency"], c["tokens"], 0.0,
                       prompts[:max(4, c["concurrency"])])
     rs = o["requests"]
     return {"speeds": [(r["tokens"] - 1) / max(1e-9, r["end"] - r["first"]) for r in rs], "ttft": o["ttft_s_mean"],
@@ -90,9 +90,9 @@ def llama(c, cut):
 
 
 def basalt(c, cut):
-    out = bench.RAW / f"compare-basalt-{c['key']}.json"
+    out = bench.RAW / f"compare-{MODEL}-basalt-{c['key']}.json"
     with bench.GpuMonitor() as gpu:
-        subprocess.run([BASALT, "bench", f"{cut}.dnst" if cut else MODEL, "-c", str(bench.CTX_PER_REQUEST),
+        subprocess.run([BASALT, "bench", f"{cut}.dnst" if cut else bench.MODELS[MODEL][2], "-c", str(bench.CTX_PER_REQUEST),
                         "-n", str(c["tokens"]), "--parallel", str(c["concurrency"]), "--count",
                         str(max(4, c["concurrency"])), "--spec", "auto" if c["spec"] else "off",
                         *([] if c["spec"] else ["--no-draft"]), "--out", out],
@@ -104,24 +104,27 @@ def basalt(c, cut):
 
 
 def main():
+    global MODEL
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--only")
+    ap.add_argument("--model", choices=bench.MODELS, default=MODEL)
     ap.add_argument("--cut")
     ap.add_argument("--limit", type=int, default=1000)
     ap.add_argument("--fresh", action="store_true")
     a = ap.parse_args()
+    MODEL = a.model
     if a.cut:
         base = {"cpu_ffn": 0, "threads": 6, "tokens": 128, "spec": False}
         conds = [{**base, "concurrency": n, "key": f"vram-{n}"} for n in (1, 4)]
     else:
-        conds = json.loads((bench.ROOT / "bench" / "llama_config.json").read_text(encoding="utf-8"))
+        conds = json.loads(bench.MODELS[MODEL][3].read_text(encoding="utf-8"))
         for c in conds:
             c["key"] = f"{c['concurrency']}-{'on' if c['spec'] else 'off'}"
     if a.only:
         conds = [c for c in conds if c["key"] in a.only.split(",")]
-    path = bench.RAW / ("compare-vram.json" if a.cut else "compare.json")
+    path = bench.RAW / ("compare-vram.json" if a.cut else f"compare-{MODEL}.json")
     results = json.loads(path.read_text(encoding="utf-8")) if path.exists() and not a.fresh else []
     need = 10 if a.cut else 18
     todo = [(k, c, e) for k in range(a.rounds) for c in (conds if k % 2 == 0 else conds[::-1])

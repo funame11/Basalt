@@ -1,4 +1,4 @@
-# C ABI v3
+# C ABI v4
 
 Rust(`crates/basalt-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/basalt_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -23,17 +23,19 @@ Rust(`crates/basalt-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 
 `basalt_config.features` で、系列ごとの計算の違いを渡す。
 
-| ビット | 内容 | Muse Glimmer | Llama | Qwen3 |
-|---|---|---|---|---|
-| `EMBED_NORM` | 入力埋め込みの正規化 | ○ | | |
-| `ATTN_GATE` | Attention の出力のゲート | ○ | | |
-| `QK_NORM` | Q と K の正規化 | ○ | | ○ |
-| `POST_NORM` | 残差に足す前の正規化 | ○ | | |
-| `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | | | ○ |
-| `BLOCK_WEIGHTS` | 行列に `Q4_K` と `Q6_K` も使う | | 重みによる | 重みによる |
+| ビット | 内容 | Muse Glimmer | Llama | Qwen3 | Qwen3.5〜3.8 |
+|---|---|---|---|---|---|
+| `EMBED_NORM` | 入力埋め込みの正規化 | ○ | | | |
+| `ATTN_GATE` | Attention の出力のゲート | ○ | | | ○ |
+| `QK_NORM` | Q と K の正規化 | ○ | | ○ | ○ |
+| `POST_NORM` | 残差に足す前の正規化 | ○ | | | |
+| `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | | | ○ | ○ |
+| `BLOCK_WEIGHTS` | 行列ごとに形式が違ってよい | | 重みによる | 重みによる | |
 
 - 構造にないテンソルを渡すと `BASALT_INVALID` を返す。
-- `BLOCK_WEIGHTS` では、すべての層を VRAM に置く。ドラフターは使えず、`set_places` で動かすこともできない。行列の大きさが層によって違うので、VRAM は `tensor_begin` と `tensor_commit` のたびに確保する。予算を超えると `BASALT_NO_MEMORY` を返す。
+- `BLOCK_WEIGHTS` では、すべての層を VRAM に置く。ドラフターと線形 Attention は使えず、`set_places` で動かすこともできない。行列の大きさが層によって違うので、VRAM は `tensor_begin` と `tensor_commit` のたびに確保する。予算を超えると `BASALT_NO_MEMORY` を返す。
+- `BLOCK_WEIGHTS` を付けない場合、層の行列はすべて同じ形式(`matrix_encoding`、`INT4_GROUP` か `Q4_K`)にそろえる。出力ヘッド(`head_encoding`)とドラフター(`draft.matrix_encoding`)は、別の形式でよい。
+- `rope_dims` は、ヘッドの先頭から何要素を RoPE で回すか。0 ならすべて。
 - `rope_factors` は、RoPE の周波数を割る値(Llama 3.1 以降)。
 
 ## スレッド
@@ -62,6 +64,15 @@ Rust(`crates/basalt-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 - 系列の表の `i` 番目は、位置 `256i` 〜 `256i + 255` を持つブロックの番号。
 - ローカル層の範囲から完全に外れた位置は `BASALT_NONE` でよい。範囲は、本体とドラフターの `window` の大きいほうで決まる。
 - 複数の系列が同じブロックを読んでよい。書き込む先が共有されていないことは、呼び出し側が保証する。
+
+## 線形 Attention の状態
+
+`basalt_layer.linear` が 1 の層は、KV の代わりに、長さによらず一定の大きさの状態を持つ。
+
+- 状態の番号は、VRAM の `states` 個、RAM の `saved_states` 個の順に続く。系列は、VRAM の状態を 1 つ使う(`basalt_seq.state`)。RAM の状態は控えで、計算には直接使えない。
+- **状態は途中の長さに戻せない。** 前置きを使い回すには、その長さちょうどの控えが要る。`commit` の `save_at` と `save_to` で、進める途中の状態を控えに写せる。
+- `basalt_state_copy` で、状態どうしを写す。元を `BASALT_NONE` にすると、系列の初めの状態になる。新しい系列は、必ずこれで始める。
+- ステップが状態を変えない点は KV と同じで、`commit` のときに進む。
 
 ## ステップ
 

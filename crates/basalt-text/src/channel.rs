@@ -29,9 +29,9 @@ pub enum Style {
     /// Muse Glimmer の、宛先の付いた複数のメッセージ。
     #[default]
     Messages,
-    /// `<think>…</think>` の推論と、それに続く本文。`open` なら、推論の中から始まる。`calls` なら、
-    /// 本文に続けてツールを呼び出せる。
-    Think { open: bool, calls: bool },
+    /// `<think>…</think>` の推論と、それに続く本文。`open` なら、推論の中から始まる。`done` なら、
+    /// 推論は入力の中で終わっている。`calls` なら、本文に続けてツールを呼び出せる。
+    Think { open: bool, done: bool, calls: bool },
     /// 本文だけ。
     Plain,
 }
@@ -44,6 +44,7 @@ impl Style {
         } else if t.id(THINK).is_some() {
             Self::Think {
                 open: prompt.trim_end().ends_with(THINK),
+                done: prompt.trim_end().ends_with(END_THINK),
                 // ツールを渡したときは、書き方の説明が入力に入る
                 calls: t.id(CALL).is_some() && prompt.contains(QWEN.invoke),
             }
@@ -324,12 +325,14 @@ mod tests {
         ];
         let closed = Style::Think {
             open: false,
+            done: false,
             calls: false,
         };
         let rest = ["\n", "考え", "\n", "</think>", "\n\n", "はい", "\n\n"];
         assert_eq!(run(closed, &[&["<think>"], &rest[..]].concat()), all);
         let open = Style::Think {
             open: true,
+            done: false,
             calls: false,
         };
         assert_eq!(run(open, &rest), all);
@@ -344,6 +347,7 @@ mod tests {
     fn separates_calls_from_the_answer() {
         let style = Style::Think {
             open: true,
+            done: false,
             calls: true,
         };
         let one = "\n<function=f>\n<parameter=x>\n</tool_call> と\n<tool_call>\n</parameter>\n</function>\n</tool_call>";

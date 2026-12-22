@@ -335,7 +335,8 @@ impl Rules {
             line("gap: /\\n{0,4}/".into());
             line(match self.style {
                 Style::Think { open: true, .. } => "start: thought gap body".into(),
-                Style::Think { open: false, .. } => {
+                // 閉じた推論をもう一度始めさせない。始められると、JSON を書きたくないモデルが逃げ込む
+                Style::Think { done: false, .. } => {
                     format!("start: ({} thought gap)? body", quoted(THINK))
                 }
                 _ => "start: body".into(),
@@ -558,6 +559,7 @@ mod tests {
         };
         let closed = rules(Style::Think {
             open: false,
+            done: false,
             calls: false,
         });
         let think = "\nまず {考える <b>\n</think>\n\n";
@@ -566,10 +568,18 @@ mod tests {
         assert!(check(&s, &closed, "<think>\n</think>\n\nはい").is_err());
         let open = rules(Style::Think {
             open: true,
+            done: false,
             calls: false,
         });
         check(&s, &open, &format!("{think}{ok}")).unwrap();
         assert!(check(&s, &open, ok).is_err());
+        let done = rules(Style::Think {
+            open: false,
+            done: true,
+            calls: false,
+        });
+        check(&s, &done, ok).unwrap();
+        assert!(check(&s, &done, &format!("<think>{think}{ok}")).is_err());
         check(&s, &rules(Style::Plain), ok).unwrap();
         assert!(check(&s, &rules(Style::Plain), "<think>").is_err());
         let tools = Rules {
@@ -693,6 +703,7 @@ mod tests {
         let rules = |choice, parallel| Rules {
             style: Style::Think {
                 open: true,
+                done: false,
                 calls: true,
             },
             ..tools(choice, parallel)

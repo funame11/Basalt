@@ -12,9 +12,34 @@ use rayon::prelude::*;
 
 const EPS: f32 = 1e-15;
 
+/// 最近接偶数への丸め。|x| が 2^22 未満の場合だけ正しい。
+///
+/// `round_ties_even` は、SSE4.1 を前提にしないビルドでは関数の呼び出しになり、数倍遅い。
+#[inline(always)]
 fn round(x: f32) -> i32 {
-    x.round_ties_even() as i32
+    ((x + 12_582_912.0).to_bits() & 0x007F_FFFF) as i32 - 0x0040_0000
 }
+
+/// 同じ計算を、使える CPU では AVX2 で行う。積和をまとめる命令は使わないので、結果は変わらない。
+macro_rules! with_avx2 {
+    ($name:ident, $wide:ident, $body:ident) => {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        fn $wide(x: &[f32], out: &mut [u8]) {
+            $body(x, out);
+        }
+        fn $name(x: &[f32], out: &mut [u8]) {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 が使えることを、直前に確かめた。
+                return unsafe { $wide(x, out) };
+            }
+            $body(x, out);
+        }
+    };
+}
+with_avx2!(q4k, q4k_avx2, q4k_body);
+with_avx2!(q6k, q6k_avx2, q6k_body);
 
 /// 利用者が指定した量子化の名前を読む。4 bit 未満は受け付けない。
 pub fn parse_target(name: &str) -> Result<Encoding> {
@@ -129,6 +154,7 @@ pub fn encode(x: &[f32], to: Encoding) -> Result<Vec<u8>> {
 }
 
 /// 重み付き最小二乗で (scale, -min) を求める。
+#[inline(always)]
 fn fit_offset(x: &[f32], w: &[f32]) -> (f32, f32) {
     const N: f32 = 15.0;
     let (mut min, mut max) = (x[0], x[0]);
@@ -186,7 +212,8 @@ fn fit_offset(x: &[f32], w: &[f32]) -> (f32, f32) {
     (scale, -min)
 }
 
-fn q4k(x: &[f32], out: &mut [u8]) {
+#[inline(always)]
+fn q4k_body(x: &[f32], out: &mut [u8]) {
     let (mut scales, mut mins) = ([0f32; 8], [0f32; 8]);
     for (j, x) in x.as_chunks::<32>().0.iter().enumerate() {
         let mut sum = 0.0;
@@ -240,6 +267,7 @@ fn q4k(x: &[f32], out: &mut [u8]) {
 }
 
 /// 対称な 6 bit の係数を求める(ggml の rmse_type = 1)。
+#[inline(always)]
 fn fit_symmetric(x: &[f32]) -> f32 {
     const N: f32 = 32.0;
     let max = x
@@ -272,7 +300,8 @@ fn fit_symmetric(x: &[f32]) -> f32 {
 }
 
 /// 並び: 下位 4 bit [128]、上位 2 bit [64]、係数 [16]、d(f16)。
-fn q6k(x: &[f32], out: &mut [u8]) {
+#[inline(always)]
+fn q6k_body(x: &[f32], out: &mut [u8]) {
     let mut scales = [0f32; 16];
     for (s, x) in scales.iter_mut().zip(x.as_chunks::<16>().0) {
         *s = fit_symmetric(x);

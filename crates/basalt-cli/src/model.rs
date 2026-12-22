@@ -117,10 +117,16 @@ pub fn inspect(a: Inspect) -> Result<()> {
     );
     let local = c.layers.iter().filter(|l| l.window.is_some()).count();
     let window = c.layers.iter().find_map(|l| l.window).unwrap_or(0);
-    println!(
-        "  ローカル {local} 層(直近 {window} トークン)、グローバル {} 層",
-        c.layers.len() - local
-    );
+    let linear = c.layers.iter().filter(|l| l.linear).count();
+    let mut kinds = Vec::new();
+    if local > 0 {
+        kinds.push(format!("ローカル {local} 層(直近 {window} トークン)"));
+    }
+    if linear > 0 {
+        kinds.push(format!("線形 Attention {linear} 層"));
+    }
+    kinds.push(format!("グローバル {} 層", c.layers.len() - local - linear));
+    println!("  {}", kinds.join("、"));
     println!("本体");
     let mut groups: BTreeMap<Option<u32>, Vec<&Entry>> = BTreeMap::new();
     for t in &i.tensors {

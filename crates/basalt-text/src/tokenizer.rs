@@ -244,7 +244,10 @@ pub(crate) mod tests {
         s.tokens.insert(3, "<x>".into());
         s.types.insert(3, USER_DEFINED);
         let t = Tokenizer::new(&s).unwrap();
-        assert_eq!(t.encode("<x>a<|eot|>").unwrap(), [3, u32::from(b'a') + 1, 259]);
+        assert_eq!(
+            t.encode("<x>a<|eot|>").unwrap(),
+            [3, u32::from(b'a') + 1, 259]
+        );
         assert_eq!(t.pieces(260)[3], b"<x>");
         assert_eq!(t.pieces(260)[259], b"\xFF<|eot|>");
     }
