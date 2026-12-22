@@ -1,1 +1,11 @@
-//! モデル設定、タイル、エラーなどの共通型。
+//! モデル設定、テンソルの種類、エラーなどの共通型。
+
+pub mod config;
+pub mod error;
+pub mod meta;
+pub mod tensor;
+
+pub use config::{DraftConfig, LayerConfig, ModelConfig};
+pub use error::{Error, Result, Shortage};
+pub use meta::{Meta, Value};
+pub use tensor::{Encoding, TensorKind, TensorRole};

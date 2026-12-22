@@ -10,6 +10,9 @@ name = "basalt"
 path = "src/main.rs"
 
 [dependencies]
+basalt-core.workspace = true
+basalt-format.workspace = true
+clap.workspace = true
 basalt-server.workspace = true
 basalt-sched.workspace = true
 

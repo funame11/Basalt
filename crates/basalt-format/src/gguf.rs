@@ -1,0 +1,332 @@
+//! GGUF リーダー。仕様: <https://github.com/ggml-org/ggml/blob/master/docs/gguf.md>
+
+use basalt_core::{Encoding, Error, Meta, Result, Value};
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TensorInfo {
+    pub name: String,
+    pub encoding: Encoding,
+    /// 行数。3 次元以上のテンソルは、最も内側の次元だけを列として残す。
+    pub rows: usize,
+    pub cols: usize,
+    range: Range<usize>,
+}
+
+pub struct Gguf<B = memmap2::Mmap> {
+    data: B,
+    pub meta: Meta,
+    pub tensors: Vec<TensorInfo>,
+}
+
+impl Gguf {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::parse(crate::map(path)?).map_err(|e| match e {
+            Error::Format(m) => Error::Format(format!("{}: {m}", path.display())),
+            e => e,
+        })
+    }
+}
+
+impl<B: AsRef<[u8]>> Gguf<B> {
+    pub fn parse(data: B) -> Result<Self> {
+        let (meta, tensors) = parse(data.as_ref())?;
+        Ok(Self {
+            data,
+            meta,
+            tensors,
+        })
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.iter().find(|t| t.name == name)
+    }
+
+    pub fn bytes(&self, t: &TensorInfo) -> &[u8] {
+        &self.data.as_ref()[t.range.clone()]
+    }
+}
+
+struct Cursor<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+fn eof() -> Error {
+    Error::format("途中で終わっています")
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(n).ok_or_else(eof)?;
+        let s = self.b.get(self.at..end).ok_or_else(eof)?;
+        self.at = end;
+        Ok(s)
+    }
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("長さは確認済み"))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.arr()?))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.arr()?))
+    }
+    fn len(&mut self) -> Result<usize> {
+        usize::try_from(self.u64()?).map_err(|_| eof())
+    }
+    fn string(&mut self) -> Result<String> {
+        let n = self.len()?;
+        String::from_utf8(self.take(n)?.to_vec())
+            .map_err(|_| Error::format("文字列が UTF-8 ではありません"))
+    }
+    fn value(&mut self, ty: u32) -> Result<Value> {
+        Ok(match ty {
+            0 => Value::U64(self.arr::<1>()?[0].into()),
+            1 => Value::I64(i8::from_le_bytes(self.arr()?).into()),
+            2 => Value::U64(u16::from_le_bytes(self.arr()?).into()),
+            3 => Value::I64(i16::from_le_bytes(self.arr()?).into()),
+            4 => Value::U64(self.u32()?.into()),
+            5 => Value::I64(i32::from_le_bytes(self.arr()?).into()),
+            6 => Value::F64(f32::from_le_bytes(self.arr()?).into()),
+            7 => Value::Bool(self.arr::<1>()?[0] != 0),
+            8 => Value::Str(self.string()?),
+            9 => {
+                let (ty, n) = (self.u32()?, self.len()?);
+                if ty == 9 {
+                    return Err(Error::format("配列の入れ子には対応していません"));
+                }
+                // 要素は 1 バイト以上なので、残りより多い件数は壊れている
+                if n > self.b.len() - self.at {
+                    return Err(eof());
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.value(ty)?);
+                }
+                Value::Array(v)
+            }
+            10 => Value::U64(self.u64()?),
+            11 => Value::I64(i64::from_le_bytes(self.arr()?)),
+            12 => Value::F64(f64::from_le_bytes(self.arr()?)),
+            t => return Err(Error::format(format!("メタデータの型 {t} は未定義です"))),
+        })
+    }
+}
+
+fn encoding(ty: u32, name: &str) -> Result<Encoding> {
+    Ok(match ty {
+        0 => Encoding::F32,
+        1 => Encoding::F16,
+        12 => Encoding::Q4K,
+        14 => Encoding::Q6K,
+        30 => Encoding::Bf16,
+        // Q2_K, Q3_K, IQ2, IQ3, IQ1, TQ1, TQ2
+        10 | 11 | 16..=19 | 21 | 22 | 26 | 29 | 34 | 35 => {
+            return Err(Error::unsupported(format!(
+                "{name} は 4 bit 未満で量子化されています(ggml の型 {ty})。Basalt の下限は 4 bit です"
+            )));
+        }
+        t => {
+            return Err(Error::unsupported(format!(
+                "{name} の量子化形式(ggml の型 {t})"
+            )));
+        }
+    })
+}
+
+fn parse(b: &[u8]) -> Result<(Meta, Vec<TensorInfo>)> {
+    let mut c = Cursor { b, at: 0 };
+    if c.take(4)? != b"GGUF" {
+        return Err(Error::format("GGUF ではありません"));
+    }
+    let version = c.u32()?;
+    if !(2..=3).contains(&version) {
+        return Err(Error::unsupported(format!("GGUF のバージョン {version}")));
+    }
+    let (n_tensor, n_meta) = (c.len()?, c.len()?);
+    let mut meta = Meta::default();
+    for _ in 0..n_meta {
+        let key = c.string()?;
+        let ty = c.u32()?;
+        let v = c.value(ty)?;
+        if meta.0.insert(key.clone(), v).is_some() {
+            return Err(Error::format(format!("メタデータ {key} が重複しています")));
+        }
+    }
+    let align = match meta.u32_opt("general.alignment")? {
+        None => 32,
+        Some(a) if a.is_power_of_two() => a as usize,
+        Some(a) => return Err(Error::format(format!("整列の単位 {a} が不正です"))),
+    };
+
+    let (mut tensors, mut names) = (Vec::new(), HashSet::new());
+    for _ in 0..n_tensor {
+        let name = c.string()?;
+        if !names.insert(name.clone()) {
+            return Err(Error::format(format!("テンソル {name} が重複しています")));
+        }
+        let bad = |what: &str| Error::format(format!("テンソル {name} の{what}が不正です"));
+        let nd = c.u32()?;
+        if !(1..=4).contains(&nd) {
+            return Err(bad("次元数"));
+        }
+        let cols = c.len()?;
+        let mut rows = 1usize;
+        for _ in 1..nd {
+            rows = rows.checked_mul(c.len()?).ok_or_else(|| bad("寸法"))?;
+        }
+        if rows == 0 || cols == 0 {
+            return Err(bad("寸法"));
+        }
+        let encoding = encoding(c.u32()?, &name)?;
+        let offset = c.len()?;
+        let len = encoding.bytes(rows, cols).ok_or_else(|| bad("寸法"))?;
+        let end = offset.checked_add(len).ok_or_else(|| bad("位置"))?;
+        if !offset.is_multiple_of(align) {
+            return Err(bad("位置"));
+        }
+        tensors.push(TensorInfo {
+            name,
+            encoding,
+            rows,
+            cols,
+            range: offset..end,
+        });
+    }
+    let base = c.at.checked_next_multiple_of(align).ok_or_else(eof)?;
+    for t in &mut tensors {
+        let end = base.checked_add(t.range.end).filter(|&e| e <= b.len());
+        let end = end.ok_or_else(|| {
+            Error::format(format!(
+                "テンソル {} がファイルの末尾を超えています",
+                t.name
+            ))
+        })?;
+        t.range = base + t.range.start..end;
+    }
+    Ok((meta, tensors))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn s(o: &mut Vec<u8>, v: &str) {
+        o.extend((v.len() as u64).to_le_bytes());
+        o.extend(v.as_bytes());
+    }
+
+    /// (名前, 次元(内側から), ggml の型, 中身)
+    pub(crate) type T<'a> = (&'a str, &'a [u64], u32, &'a [u8]);
+
+    pub(crate) fn build(meta: &[(&str, Value)], tensors: &[T]) -> Vec<u8> {
+        fn val(o: &mut Vec<u8>, v: &Value, tag: bool) {
+            let ty: u32 = match v {
+                Value::U64(_) => 10,
+                Value::I64(_) => 11,
+                Value::F64(_) => 12,
+                Value::Bool(_) => 7,
+                Value::Str(_) => 8,
+                Value::Array(_) => 9,
+            };
+            if tag {
+                o.extend(ty.to_le_bytes());
+            }
+            match v {
+                Value::U64(x) => o.extend(x.to_le_bytes()),
+                Value::I64(x) => o.extend(x.to_le_bytes()),
+                Value::F64(x) => o.extend(x.to_le_bytes()),
+                Value::Bool(x) => o.push(*x as u8),
+                Value::Str(x) => s(o, x),
+                Value::Array(a) => {
+                    let mut first = Vec::new();
+                    val(&mut first, a.first().unwrap_or(&Value::U64(0)), true);
+                    o.extend(&first[..4]);
+                    o.extend((a.len() as u64).to_le_bytes());
+                    a.iter().for_each(|v| val(o, v, false));
+                }
+            }
+        }
+        let mut o = b"GGUF".to_vec();
+        o.extend(3u32.to_le_bytes());
+        o.extend((tensors.len() as u64).to_le_bytes());
+        o.extend((meta.len() as u64).to_le_bytes());
+        for (k, v) in meta {
+            s(&mut o, k);
+            val(&mut o, v, true);
+        }
+        let mut data = Vec::new();
+        for (name, dims, ty, bytes) in tensors {
+            s(&mut o, name);
+            o.extend((dims.len() as u32).to_le_bytes());
+            dims.iter().for_each(|d| o.extend(d.to_le_bytes()));
+            o.extend(ty.to_le_bytes());
+            o.extend((data.len() as u64).to_le_bytes());
+            data.extend(*bytes);
+            data.resize(data.len().next_multiple_of(32), 0);
+        }
+        o.resize(o.len().next_multiple_of(32), 0);
+        o.extend(data);
+        o
+    }
+
+    fn sample() -> Vec<u8> {
+        build(
+            &[
+                ("a", Value::U64(7)),
+                ("b", Value::Array(vec![Value::Str("x".into()); 3])),
+            ],
+            &[("v", &[2], 0, &[1; 8]), ("m", &[256, 2], 12, &[9; 288])],
+        )
+    }
+
+    #[test]
+    fn reads_metadata_and_tensors() {
+        let g = Gguf::parse(sample()).unwrap();
+        assert_eq!(g.meta.u32("a").unwrap(), 7);
+        assert_eq!(g.meta.strings("b").unwrap(), ["x", "x", "x"]);
+        let m = g.tensor("m").unwrap();
+        assert_eq!((m.rows, m.cols, m.encoding), (2, 256, Encoding::Q4K));
+        assert_eq!(g.bytes(m), [9; 288]);
+    }
+
+    #[test]
+    fn refuses_less_than_four_bits() {
+        for ty in [10, 11, 19] {
+            let r = Gguf::parse(build(&[], &[("m", &[256], ty, &[0; 256])]));
+            assert!(matches!(r, Err(Error::Unsupported(m)) if m.contains("4 bit")));
+        }
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        let b = sample();
+        let end = b.len();
+        for n in 0..end {
+            assert!(Gguf::parse(&b[..n]).is_err(), "{n} / {end}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn corrupted_files_never_panic(edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..12)) {
+            let mut b = sample();
+            for (i, v) in edits {
+                let i = i.index(b.len());
+                b[i] = v;
+            }
+            if let Ok(g) = Gguf::parse(b) {
+                for t in &g.tensors { std::hint::black_box(g.bytes(t).len()); }
+            }
+        }
+        #[test]
+        fn random_bytes_never_panic(mut b in prop::collection::vec(any::<u8>(), 0..256)) {
+            for (i, v) in b"GGUF\x03\0\0\0".iter().enumerate().take(b.len()) { b[i] = *v; }
+            let _ = Gguf::parse(b);
+        }
+    }
+}
