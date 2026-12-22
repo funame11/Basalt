@@ -163,6 +163,9 @@ const SPARE_STREAMS: u32 = 12;
 
 /// 計画を立てる。ドラフターが入らなければ外して計算し直す。
 pub fn plan(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
+    if let Some((_, ffn)) = s.fixed {
+        return all_resident(s, ffn, b, r, cal);
+    }
     let first = solve(s, b, r, cal);
     if !r.draft || matches!(&first, Ok(p) if p.region != Region::LowVram) {
         return first;
@@ -173,6 +176,59 @@ pub fn plan(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan>
         s.draft >> 20
     ));
     Ok(p)
+}
+
+/// 重みを VRAM の外で計算できないモデルの計画。
+fn all_resident(s: &Sizes, ffn: u64, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
+    if r.streamed.is_some_and(|k| k > 0) {
+        return Err(Error::invalid(
+            "Q4_K と Q6_K の重みは、すべて VRAM に置く必要があるため、転送できません",
+        ));
+    }
+    let n = s.n_layer;
+    let vram = VramUse {
+        kv_and_work: s.kv + s.work,
+        tier2: s.tier2(),
+        tier3: ffn,
+        ..VramUse::default()
+    };
+    let short = |what, required, available| {
+        Err(Error::Shortage(vec![Shortage {
+            what,
+            required,
+            available,
+        }]))
+    };
+    if vram.total() > b.vram {
+        return short(
+            "VRAM(Q4_K と Q6_K の重みは、すべて VRAM に置く必要があります)",
+            vram.total(),
+            b.vram,
+        );
+    }
+    if s.embedding > b.ram {
+        return short("RAM(入力埋め込み)", s.embedding, b.ram);
+    }
+    let weights = s.weights() as f64;
+    Ok(Plan {
+        region: Region::AllInVram,
+        rho: (b.vram - vram.kv_and_work) as f64 / weights,
+        rho_tier2: s.tier2() as f64 / weights,
+        layers: vec![Place::Resident; n as usize],
+        attn_streamed: vec![false; n as usize],
+        movable: vec![false; n as usize],
+        backed: false,
+        pinned_pool: 0,
+        draft: false,
+        vram,
+        ram: RamUse {
+            embedding: s.embedding,
+            ..RamUse::default()
+        },
+        budget: b,
+        predicted: cal.predict(0, 0, n, r.tokens)?,
+        notes: Vec::new(),
+    })
 }
 
 fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
@@ -383,6 +439,7 @@ mod tests {
             draft: 1_761_100_000,
             kv: 200_000_000,
             work: 60_000_000,
+            fixed: None,
         }
     }
 
@@ -461,6 +518,30 @@ mod tests {
     }
 
     #[test]
+    fn weights_that_cannot_move_are_all_resident() {
+        let s = Sizes {
+            fixed: Some((GB, 3 * GB)),
+            draft: 0,
+            ..muse()
+        };
+        let need = 4 * GB + s.head + s.kv + s.work;
+        let go = |vram, r| plan(&s, budget(vram, 20 * GB), r, &Calibration::default());
+        let p = go(need, Request::default()).unwrap();
+        assert_eq!((p.region, p.vram.total()), (Region::AllInVram, need));
+        assert!(p.copies().iter().all(|&c| c == 1) && p.ram.total() == s.embedding);
+        assert_eq!(p.rebalanced(3), p.layers);
+        match go(need - 1, Request::default()) {
+            Err(Error::Shortage(x)) => assert_eq!(x[0].missing(), 1),
+            r => panic!("{r:?}"),
+        }
+        let r = Request {
+            streamed: Some(2),
+            ..Request::default()
+        };
+        assert!(matches!(go(need, r), Err(Error::Invalid(_))));
+    }
+
+    #[test]
     fn roles_are_interleaved() {
         let v = spread(52, 10, 12);
         let gaps = |p| {
@@ -480,7 +561,7 @@ mod tests {
             head in 0u64..900, draft in 0u64..2000, kv in 0u64..2000, use_draft: bool, streamed in prop::option::of(0u32..80), tokens in 1f64..64.0,
         ) {
             const M: u64 = 1 << 20;
-            let s = Sizes { n_layer: n, ffn_layer: ffn * M, attn_layer: attn * M, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M };
+            let s = Sizes { n_layer: n, ffn_layer: ffn * M, attn_layer: attn * M, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, fixed: None };
             let b = budget(vram * M, ram * M);
             let r = Request { tokens, draft: use_draft, streamed, ..Request::default() };
             let cal = Calibration::default();

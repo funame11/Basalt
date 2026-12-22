@@ -3,6 +3,7 @@
 //! 応答は推論や途中経過を含む複数のメッセージからなる(`channel.rs`)。制約は本文だけでなく、
 //! 見出しも含めた全体にかける。区切りの制御トークンは、文法で書いた場所にしか出ない。
 
+use crate::channel::{END_THINK, Style, THINK};
 use crate::tokenizer::Tokenizer;
 use basalt_core::{Error, Result};
 use llguidance::api::TopLevelGrammar;
@@ -180,6 +181,7 @@ pub struct Rules {
     pub choice: Choice,
     /// 1 回の応答で、続けて複数を呼んでよいか。
     pub parallel: bool,
+    pub style: Style,
 }
 
 /// Lark の文字列にする。書式は JSON の文字列と同じ。
@@ -305,15 +307,33 @@ impl Rules {
         if forced && calls.is_empty() {
             return Err(Error::invalid("呼び出せる関数がありません"));
         }
+        if self.style != Style::Messages && !self.functions.is_empty() {
+            return Err(Error::unsupported(
+                "このモデルのツール呼び出し(対応しているのは Muse Glimmer だけです)",
+            ));
+        }
         let mut g = String::from("TEXT: /(?s:.*)/\n");
         let mut line = |s: String| g.push_str(&(s + "\n"));
-        line("private: \" to=\" (\"self\" | \"commentary\") <|message|> TEXT".into());
         let body = match &self.format {
             Format::Text => "TEXT".into(),
             Format::JsonObject => schema(&json!({"type": "object"}), None)?,
             Format::JsonSchema(s) => schema(s, None)?,
         };
         line(format!("answer: {body}"));
+        if self.style != Style::Messages {
+            let close = END_THINK.replace('/', "\\/");
+            line(format!("thought[lazy]: /(?s:.*){close}/"));
+            line("gap: /\\n{0,4}/".into());
+            line(match self.style {
+                Style::Think { open: true } => "start: thought gap answer".into(),
+                Style::Think { open: false } => {
+                    format!("start: ({} thought gap)? answer", quoted(THINK))
+                }
+                _ => "start: answer".into(),
+            });
+            return Ok(g);
+        }
+        line("private: \" to=\" (\"self\" | \"commentary\") <|message|> TEXT".into());
         let answer = "\" to=user\" <|message|> answer";
         let last = match (calls.is_empty(), forced) {
             (true, _) => answer.into(),
@@ -464,6 +484,35 @@ mod tests {
     fn person() -> Value {
         json!({"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
             "required": ["name", "age"], "additionalProperties": false})
+    }
+
+    #[test]
+    fn thoughts_come_before_the_answer() {
+        let s = setup();
+        let ok = "{\"name\": \"a\", \"age\": 3}";
+        let rules = |style| Rules {
+            format: Format::JsonSchema(person()),
+            style,
+            ..Rules::default()
+        };
+        let closed = rules(Style::Think { open: false });
+        let think = "\nまず {考える <b>\n</think>\n\n";
+        check(&s, &closed, &format!("<think>{think}{ok}")).unwrap();
+        check(&s, &closed, ok).unwrap();
+        assert!(check(&s, &closed, "<think>\n</think>\n\nはい").is_err());
+        let open = rules(Style::Think { open: true });
+        check(&s, &open, &format!("{think}{ok}")).unwrap();
+        assert!(check(&s, &open, ok).is_err());
+        check(&s, &rules(Style::Plain), ok).unwrap();
+        assert!(check(&s, &rules(Style::Plain), "<think>").is_err());
+        let tools = Rules {
+            functions: vec![Function {
+                name: "f".into(),
+                parameters: Value::Null,
+            }],
+            ..closed
+        };
+        assert!(matches!(s.1.compile(&tools), Err(Error::Unsupported(_))));
     }
 
     #[test]

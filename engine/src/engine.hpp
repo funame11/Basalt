@@ -58,6 +58,7 @@ class Engine {
     uint8_t *vram = nullptr, *pinned = nullptr;  // FFN
     HostMem ram;                                 // FFN。CPU 用の並び
     int ram_id = -1;
+    Mat weights[KindCount]{};  // BASALT_MODEL_BLOCK_WEIGHTS のときの行列
   };
   struct DraftLayer {
     uint8_t *attn = nullptr, *ffn = nullptr, *attn_conv = nullptr, *ffn_conv = nullptr;
@@ -96,7 +97,10 @@ class Engine {
   // 系列の表を buf に書く
   void put_seq(const RefBuf& buf, uint32_t i, const basalt_seq& s, uint32_t length) const;
   Refs send(const RefBuf& buf, uint32_t n_seqs);
-  void fill_rope(float* out, int t, uint32_t position, double theta) const;
+  // factors があれば、周波数をその値で割る
+  void fill_rope(float* out, int t, uint32_t position, double theta, const float* factors = nullptr) const;
+  bool has(uint32_t feature) const { return c_.features & feature; }
+  bool has_kind(uint32_t kind) const;
   std::pair<int, int> shape(const basalt_tensor& t) const;
   void commit_draft(const Refs& r, const uint32_t* src, int n);
   void draft_some(const basalt_draft* d, int n, uint32_t* ids, float* scores);
@@ -128,6 +132,8 @@ class Engine {
   float *h_, *tmp_, *qkvg_, *q_, *att_, *f_, *gu_, *p_, *raw_, *logits_, *out_norm_;
   uint8_t *head_mem_, *sampler_, *ring_[2]{};
   size_t ring_bytes_ = 0;
+  Mat embed_mat_{};
+  std::vector<float> rope_factors_;
   Mat head_{};
   KvPool global_, local_, draft_kv_;
   // 中間特徴 [層 * D][T]、畳み込みの係数、特徴をまとめる行列、候補を絞る行列

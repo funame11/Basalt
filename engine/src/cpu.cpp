@@ -183,17 +183,46 @@ void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x) {
     }
 }
 
+static float half(const uint8_t* p) {
+  uint16_t h;
+  std::memcpy(&h, p, 2);
+  return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
+}
+// ggml の 1 ブロックを単精度へ戻す。
+static void decode_block(Enc enc, const uint8_t* b, float* v) {
+  if (enc == Enc::Q4K) {
+    const float d = half(b), dmin = half(b + 2);
+    for (int k = 0; k < 8; ++k) {
+      const uint8_t a = b[4 + k % 4], c = b[8 + k % 4], low = b[12 + k % 4];
+      const int s = k < 4 ? a & 63 : (low & 15) | (a >> 6) << 4, m = k < 4 ? c & 63 : low >> 4 | (c >> 6) << 4;
+      for (int i = 0; i < 32; ++i) v[k * 32 + i] = d * float(s) * float(b[16 + k / 2 * 32 + i] >> k % 2 * 4 & 15) - dmin * float(m);
+    }
+    return;
+  }
+  const float d = half(b + 208);
+  for (int i = 0; i < GROUP; ++i) {
+    const int h = i / 128, r = i % 128;
+    const int c = (b[h * 64 + r % 64] >> r / 64 * 4 & 15) | (b[128 + h * 32 + r % 32] >> r / 32 * 2 & 3) << 4;
+    v[i] = d * float(int8_t(b[192 + i / 16])) * float(c - 32);
+  }
+}
+
 void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride) {
   const int G = m.groups();
   std::vector<float> aux(size_t(G) * 2), v(size_t(m.cols));
-  row_aux(m, row, aux.data(), aux.data() + G);
-  double s = 0;
-  for (int i = 0; i < m.cols; ++i) {
-    const int g = i / GROUP, e = i % GROUP;
-    const uint8_t b = m.codes[(size_t(row) * G + g) * 128 + e / 64 * 32 + e % 32];
-    v[i] = aux[g] * float(e % 64 < 32 ? b & 15 : b >> 4) - aux[G + g];
-    s += double(v[i]) * v[i];
+  if (m.enc == Enc::Int4) {
+    row_aux(m, row, aux.data(), aux.data() + G);
+    for (int i = 0; i < m.cols; ++i) {
+      const int g = i / GROUP, e = i % GROUP;
+      const uint8_t b = m.codes[(size_t(row) * G + g) * 128 + e / 64 * 32 + e % 32];
+      v[i] = aux[g] * float(e % 64 < 32 ? b & 15 : b >> 4) - aux[G + g];
+    }
+  } else {
+    const size_t n = Mat::parts(m.enc).all();
+    for (int g = 0; g < G; ++g) decode_block(m.enc, m.codes + (size_t(row) * G + g) * n, &v[size_t(g) * GROUP]);
   }
+  double s = 0;
+  for (float x : v) s += double(x) * x;
   const auto r = eps ? float(1 / std::sqrt(s / m.cols + *eps)) : 1.f;
   for (int i = 0; i < m.cols; ++i) out[size_t(i) * stride] = v[i] * r;
 }
@@ -219,6 +248,22 @@ void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
         for (int u = 0; u < 8; ++u) std::memcpy(dst.codes + ((d * 8 + u) * 32 + r) * 16, src.codes + s * 128 + u * 16, 16);
         std::memcpy(dst.aux + (d * 32 + r) * 4, src.aux + s * 4, 4);
         dst.mul[d * 32 + r] = src.mul[s];
+      }
+    }
+}
+
+void blocks_to_gpu_layout(const uint8_t* src, int r0, int r1, const Mat& dst) {
+  const bool q4 = dst.enc == Enc::Q4K;
+  const int G = dst.groups(), units = q4 ? 8 : 12;
+  const size_t n = Mat::parts(dst.enc).all();
+  for (int b = r0 / 32; b < r1 / 32; ++b)
+    for (int g = 0; g < G; ++g) {
+      const size_t d = size_t(b) * G + g;
+      for (int r = 0; r < 32; ++r) {
+        const uint8_t* s = src + (size_t(b * 32 + r) * G + g) * n;
+        for (int u = 0; u < units; ++u) std::memcpy(dst.codes + ((d * units + u) * 32 + r) * 16, s + (q4 ? 16 : 0) + u * 16, 16);
+        std::memcpy(dst.aux + (d * 32 + r) * 16, s + (q4 ? 0 : 192), 16);
+        if (!q4) std::memcpy(dst.mul + (d * 32 + r) * 2, s + 208, 2);
       }
     }
 }

@@ -10,7 +10,7 @@ use basalt_engine::{Backend, Sampling};
 use basalt_sched::{
     Config, Constraint, Event, Id, Options, Params, Prepared, Request, Runtime, Speculation, Stop,
 };
-use basalt_text::channel::{Channel, Channels, Piece};
+use basalt_text::channel::{Channel, Channels, Piece, Style};
 use basalt_text::grammar::{Choice, Format, Function, Rules};
 use basalt_text::{Grammar, Grammars};
 use serde_json::{Map, Value, json};
@@ -99,13 +99,15 @@ fn run(r: &mut Runtime, cases: &[&Case], rules: Option<&Grammars>) -> Result<Ans
 
 /// 利用者への返答の本文。
 fn answer(r: &Runtime, tokens: &[u32]) -> Result<String> {
-    let (mut c, mut d) = (Channels::default(), r.tokenizer.decoder());
+    let (mut c, mut d) = (Channels::new(Style::Messages), r.tokenizer.decoder());
     let (mut now, mut s) = (Channel::Reasoning, String::new());
     for &t in tokens {
-        match c.push(&d.push(t)?) {
-            Some(Piece::Start(n)) => now = n,
-            Some(Piece::Text(t)) if now == Channel::Answer => s += &t,
-            _ => {}
+        for p in c.push(&d.push(t)?) {
+            match p {
+                Piece::Start(n) => now = n,
+                Piece::Text(t) if now == Channel::Answer => s += &t,
+                Piece::Text(_) => {}
+            }
         }
     }
     Ok(s)

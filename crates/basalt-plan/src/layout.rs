@@ -79,6 +79,8 @@ pub struct Sizes {
     pub draft: u64,
     pub kv: u64,
     pub work: u64,
+    /// すべて VRAM に置く必要があるモデルの、(Attention と正規化, FFN) の全層の合計。
+    pub fixed: Option<(u64, u64)>,
 }
 
 impl Sizes {
@@ -87,16 +89,19 @@ impl Sizes {
         let c = &i.model;
         let get = |k, l| i.tensor(k, l).map_or(0, |t| t.blob.len);
         // 層によって大きさが違うモデルでも足りるよう、最大の層に合わせる
-        let layer = |ffn: bool| {
-            let sum = |l| -> u64 {
+        let each = |ffn: bool| {
+            (0..c.n_layer()).map(move |l| -> u64 {
                 TensorKind::ALL
                     .into_iter()
                     .filter(|k| k.per_layer() && k.is_ffn_weight() == ffn)
                     .map(|k| get(k, Some(l)).next_multiple_of(PAGE))
                     .sum()
-            };
-            (0..c.n_layer()).map(sum).max().unwrap_or(0)
+            })
         };
+        let layer = |ffn| each(ffn).max().unwrap_or(0);
+        let fixed = i.block_weights();
+        // Q4_K の計算に使う、32 要素ごとの和
+        let sums = u64::from(c.d_model.max(c.d_ff).max(c.q_dim())) / 32 * u64::from(MAX_BATCH) * 4;
         let table = |t: &&Entry| DraftKind::parse(&t.name).is_some_and(|k| k.0.in_ram());
         let bytes = |ram: bool| -> u64 {
             let all = draft.iter().flat_map(|d| &d.tensors);
@@ -112,18 +117,25 @@ impl Sizes {
             embedding: get(TensorKind::TokenEmbd, None) + bytes(true),
             draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape)),
             kv: kv_bytes(c, shape),
-            work: work_bytes(c, shape),
+            work: work_bytes(c, shape) + if fixed { sums } else { 0 },
+            fixed: fixed.then(|| (each(false).sum(), each(true).sum())),
         }
     }
 
     /// 行参照する入力埋め込みを除いた、毎ステップ読む重みの合計。
     pub fn weights(&self) -> u64 {
-        self.tier2() + u64::from(self.n_layer) * self.ffn_layer
+        let ffn = self
+            .fixed
+            .map_or(u64::from(self.n_layer) * self.ffn_layer, |f| f.1);
+        self.tier2() + ffn
     }
 
     /// Attention と出力ヘッド。
     pub fn tier2(&self) -> u64 {
-        u64::from(self.n_layer) * self.attn_layer + self.head
+        let attn = self
+            .fixed
+            .map_or(u64::from(self.n_layer) * self.attn_layer, |f| f.0);
+        attn + self.head
     }
 }
 

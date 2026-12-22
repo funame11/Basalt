@@ -7,7 +7,7 @@ pub mod grammar;
 pub mod tokenizer;
 
 pub use calls::Arguments;
-pub use channel::{Channel, Channels, Piece};
+pub use channel::{Channel, Channels, Piece, Style};
 pub use chat::ChatTemplate;
 pub use grammar::{Grammar, Grammars, Rules};
 pub use tokenizer::{Decoder, Tokenizer};
