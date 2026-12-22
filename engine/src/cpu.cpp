@@ -77,13 +77,72 @@ __m256 row_kernel(const uint8_t* w, const float* scale, const float* min, int G,
   return acc;
 }
 
+// 8 本の 8 要素を、それぞれ足し合わせる。
+__m256i sum_each(const __m256i* s) {
+  const __m256i a = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
+  const __m256i b = _mm256_hadd_epi32(_mm256_hadd_epi32(s[4], s[5]), _mm256_hadd_epi32(s[6], s[7]));
+  return _mm256_add_epi32(_mm256_permute2x128_si256(a, b, 0x20), _mm256_permute2x128_si256(a, b, 0x31));
+}
+
+// Q4_K の 1 行と N 本の活性値の積。32 要素ごとの内積に 6 ビットの係数を掛け、整数のまま 1 群分を足す。
+template <bool VNNI, int N>
+__m256 q4k_kernel(const uint8_t* w, int G, int T, const int8_t* x, const int* sub, const float* xs) {
+  const __m256i mask = _mm256_set1_epi8(15);
+  __m256 acc = _mm256_setzero_ps();
+  for (int g = 0; g < G; ++g, w += 144, x += size_t(T) * GROUP, sub += size_t(T) * 8, xs += T) {
+    _mm_prefetch(reinterpret_cast<const char*>(w + 1152), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(w + 1216), _MM_HINT_T0);
+    uint32_t h[4];
+    std::memcpy(h, w, 16);
+    const uint32_t ls[2] = {h[1] & 0x3F3F3F3F, (h[3] & 0x0F0F0F0F) | (h[1] >> 2 & 0x30303030)};
+    const uint32_t lm[2] = {h[2] & 0x3F3F3F3F, (h[3] >> 4 & 0x0F0F0F0F) | (h[2] >> 2 & 0x30303030)};
+    alignas(16) int16_t scale[8];
+    _mm_store_si128(reinterpret_cast<__m128i*>(scale), _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(ls))));
+    __m256i s[8], m[8];
+    for (int j = 0; j < 8; ++j) s[j] = m[j] = _mm256_setzero_si256();
+    for (int k = 0; k < 4; ++k) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 16 + k * 32));
+      const __m256i lo = _mm256_and_si256(v, mask), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+      const __m256i a = _mm256_set1_epi16(scale[k * 2]), b = _mm256_set1_epi16(scale[k * 2 + 1]);
+      const auto one = [&](__m256i& s, int j) {
+        const auto* p = reinterpret_cast<const __m256i*>(x + j * GROUP + k * 64);
+        const __m256i c = _mm256_maddubs_epi16(lo, _mm256_loadu_si256(p)), d = _mm256_maddubs_epi16(hi, _mm256_loadu_si256(p + 1));
+        if constexpr (VNNI) s = _mm256_dpwssd_avx_epi32(_mm256_dpwssd_avx_epi32(s, a, c), b, d);
+        else s = _mm256_add_epi32(s, _mm256_add_epi32(_mm256_madd_epi16(a, c), _mm256_madd_epi16(b, d)));
+      };
+      one(s[0], 0);
+      if constexpr (N > 1) one(s[1], 1);
+      if constexpr (N > 2) one(s[2], 2);
+      if constexpr (N > 3) one(s[3], 3);
+      if constexpr (N > 4) one(s[4], 4);
+      if constexpr (N > 5) one(s[5], 5);
+      if constexpr (N > 6) one(s[6], 6);
+      if constexpr (N > 7) one(s[7], 7);
+    }
+    // 32 要素の和は 16 ビットに収まり、係数の上位 16 ビットは 0 なので、16 ビットどうしの積で足りる
+    const __m256i low = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(lm)));
+    for (int j = 0; j < N; ++j) m[j] = _mm256_madd_epi16(low, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sub + j * 8)));
+    const __m128 d = _mm_cvtph_ps(_mm_cvtsi32_si128(int(h[0])));
+    const __m256 f = _mm256_loadu_ps(xs);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each(s)), f), _mm256_broadcastss_ps(d), acc);
+    acc = _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each(m)), f), _mm256_broadcastss_ps(_mm_movehdup_ps(d)), acc);
+  }
+  return acc;
+}
+
 using Kernel = decltype(&row_kernel<true, 1>);
+using KernelQ4 = decltype(&q4k_kernel<true, 1>);
 template <bool VNNI, int... I>
 constexpr std::array<Kernel, 8> kernels(std::integer_sequence<int, I...>) {
   return {row_kernel<VNNI, I + 1>...};
 }
+template <bool VNNI, int... I>
+constexpr std::array<KernelQ4, 8> kernels_q4(std::integer_sequence<int, I...>) {
+  return {q4k_kernel<VNNI, I + 1>...};
+}
 constexpr auto SEQ = std::make_integer_sequence<int, 8>{};
 constexpr std::array<Kernel, 8> KERNELS[2] = {kernels<false>(SEQ), kernels<true>(SEQ)};
+constexpr std::array<KernelQ4, 8> KERNELS_Q4[2] = {kernels_q4<false>(SEQ), kernels_q4<true>(SEQ)};
 
 // 1 行分の係数を単精度にする。
 void row_aux(const Mat& m, int row, float* scale, float* min) {
@@ -123,12 +182,14 @@ void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, b
   aux.resize(size_t(G) * 2);
   float *scale = aux.data(), *min = scale + G;
   for (int r = r0; r < r1; ++r) {
-    row_aux(m, r, scale, min);
-    const uint8_t* w = m.codes + size_t(r) * G * 128;
+    const bool q4 = m.enc == Enc::Q4K;
+    if (!q4) row_aux(m, r, scale, min);
+    const uint8_t* w = m.codes + size_t(r) * G * (q4 ? 144 : 128);
     float* o = out + size_t(r) * T;
     for (int t = 0; t < T; t += 8) {
       const int n = std::min(8, T - t);
-      const __m256 v = KERNELS[vnni][n - 1](w, scale, min, G, T, x.q + size_t(t) * GROUP, x.sum + t, x.scale + t);
+      const int8_t* q = x.q + size_t(t) * GROUP;
+      const __m256 v = q4 ? KERNELS_Q4[vnni][n - 1](w, G, T, q, x.sub + size_t(t) * 8, x.scale + t) : KERNELS[vnni][n - 1](w, scale, min, G, T, q, x.sum + t, x.scale + t);
       if (n == 8) {
         _mm256_storeu_ps(o + t, v);
       } else {
@@ -163,21 +224,22 @@ void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x) {
       _mm256_store_ps(peak, a);
       const float m = *std::max_element(peak, peak + 8), xs = m / 127.f;
       const __m256 inv = _mm256_set1_ps(127.f / m);
-      __m256i sum = _mm256_setzero_si256();
+      int total = 0;
       int8_t* q = x.q + (size_t(g) * T + t) * GROUP;
       for (int i = 0; i < GROUP; i += 32) {
-        __m256i r[4];
+        __m256i r[4], sum = _mm256_setzero_si256();
         for (int k = 0; k < 4; ++k) {
           r[k] = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(v + i + k * 8), inv));
           sum = _mm256_add_epi32(sum, r[k]);
         }
         const __m256i b = _mm256_packs_epi16(_mm256_packs_epi32(r[0], r[1]), _mm256_packs_epi32(r[2], r[3]));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + i), _mm256_permutevar8x32_epi32(b, order));
+        __m128i h = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+        h = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0x4E));
+        const int part = _mm_cvtsi128_si32(_mm_add_epi32(h, _mm_shuffle_epi32(h, 0xB1)));
+        if (x.sub) x.sub[(size_t(g) * T + t) * 8 + i / 32] = part;
+        total += part;
       }
-      alignas(32) int32_t s[8];
-      _mm256_store_si256(reinterpret_cast<__m256i*>(s), sum);
-      int total = 0;
-      for (int k : s) total += k;
       x.scale[size_t(g) * T + t] = xs;
       x.sum[size_t(g) * T + t] = float(total) * xs;
     }
@@ -239,31 +301,23 @@ void cpu_pair_scores(const uint16_t* before, const uint16_t* const* after, int n
 }
 
 void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
-  const int G = src.groups();
+  const int G = src.groups(), units = src.enc == Enc::Q6K ? 12 : 8;
+  const Mat::Parts z = Mat::parts(src.enc);
   for (int b = r0 / 32; b < r1 / 32; ++b)
     for (int g = 0; g < G; ++g) {
-      const size_t d = (size_t(b) + at / 32) * G + g;
+      const size_t d = size_t(b + at / 32) * G + g;
       for (int r = 0; r < 32; ++r) {
         const size_t s = size_t(b * 32 + r) * G + g;
-        for (int u = 0; u < 8; ++u) std::memcpy(dst.codes + ((d * 8 + u) * 32 + r) * 16, src.codes + s * 128 + u * 16, 16);
-        std::memcpy(dst.aux + (d * 32 + r) * 4, src.aux + s * 4, 4);
-        dst.mul[d * 32 + r] = src.mul[s];
-      }
-    }
-}
-
-void blocks_to_gpu_layout(const uint8_t* src, int r0, int r1, const Mat& dst) {
-  const bool q4 = dst.enc == Enc::Q4K;
-  const int G = dst.groups(), units = q4 ? 8 : 12;
-  const size_t n = Mat::parts(dst.enc).all();
-  for (int b = r0 / 32; b < r1 / 32; ++b)
-    for (int g = 0; g < G; ++g) {
-      const size_t d = size_t(b) * G + g;
-      for (int r = 0; r < 32; ++r) {
-        const uint8_t* s = src + (size_t(b * 32 + r) * G + g) * n;
-        for (int u = 0; u < units; ++u) std::memcpy(dst.codes + ((d * units + u) * 32 + r) * 16, s + (q4 ? 16 : 0) + u * 16, 16);
-        std::memcpy(dst.aux + (d * 32 + r) * 16, s + (q4 ? 0 : 192), 16);
-        if (!q4) std::memcpy(dst.mul + (d * 32 + r) * 2, s + 208, 2);
+        const uint8_t *codes = src.codes + s * 128, *aux = src.aux + s * 4, *mul = src.mul + s;
+        if (src.enc != Enc::Int4) {
+          const uint8_t* block = src.codes + s * z.all();
+          codes = src.enc == Enc::Q4K ? block + 16 : block;
+          aux = src.enc == Enc::Q4K ? block : block + 192;
+          mul = block + 208;
+        }
+        for (int u = 0; u < units; ++u) std::memcpy(dst.codes + ((d * units + u) * 32 + r) * 16, codes + u * 16, 16);
+        std::memcpy(dst.aux + (d * 32 + r) * z.aux, aux, z.aux);
+        std::memcpy(dst.mul + (d * 32 + r) * z.mul, mul, z.mul);
       }
     }
 }

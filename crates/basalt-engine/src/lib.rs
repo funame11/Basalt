@@ -22,6 +22,8 @@ pub struct SeqView<'a> {
     pub local: &'a [u32],
     /// 確定したトークン数。
     pub length: u32,
+    /// 線形 Attention の状態の番号([`Limits::states`] 未満)。状態のないモデルでは使わない。
+    pub state: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +43,16 @@ pub struct Commit<'a> {
     pub seq: SeqView<'a>,
     /// トークンの添字。確定した列から続く 1 本の枝。
     pub tokens: &'a [u32],
+    pub save: Option<Save>,
+}
+
+/// 採用した枝の途中の状態を、RAM に残す指示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Save {
+    /// 先頭から何個まで進めた状態か。1 以上、採用した数以下。
+    pub at: u32,
+    /// 状態の番号。[`Limits::states`] 以上。
+    pub to: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +102,10 @@ pub struct Limits {
     pub local_blocks: u32,
     /// ローカル層(ドラフターを含む)が見る範囲。0 ならローカル層がない。
     pub window: u32,
+    /// 線形 Attention の状態を、VRAM に置く数。0 なら線形 Attention がない。
+    pub states: u32,
+    /// RAM に置く数。番号は、VRAM の分に続く。
+    pub saved_states: u32,
     pub draft: Option<DraftLimits>,
 }
 
@@ -123,6 +139,8 @@ pub trait Backend {
     fn draft(&mut self, drafts: &[Draft]) -> Result<Vec<Lattice>>;
     /// (元, 先) のブロックを写す。
     fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()>;
+    /// (元, 先) の順に、線形 Attention の状態を写す。元が [`NONE`] なら、先を系列の初めの状態にする。
+    fn copy_states(&mut self, pairs: &[[u32; 2]]) -> Result<()>;
     /// FFN の担当を変える。値は `basalt_plan::Place` と同じ。
     fn set_places(&mut self, places: &[u32]) -> Result<()>;
     fn interrupter(&self) -> Arc<dyn Interrupt>;
@@ -153,7 +171,36 @@ fn check_seq(s: &SeqView, length: u32, l: Limits) -> Result<()> {
     if !global || !local {
         return no("ブロックの番号");
     }
+    if l.states > 0 && s.state >= l.states {
+        return no(&format!("状態の番号 {}", s.state));
+    }
     Ok(())
+}
+
+/// 記録できる内容かを確かめる。採用したトークンが 1 本の枝かは、実装が確かめる。
+fn check_commit(c: &Commit, l: Limits) -> Result<()> {
+    let n = c.tokens.len() as u32;
+    check_seq(&c.seq, c.seq.length + n, l)?;
+    let saved = l.states..l.states + l.saved_states;
+    let ok = |s: Save| (1..=n).contains(&s.at) && saved.contains(&s.to);
+    match c.save {
+        Some(s) if l.states == 0 || !ok(s) => Err(Error::invalid(format!("状態の写し先 {s:?}"))),
+        _ => Ok(()),
+    }
+}
+
+/// 状態の番号の組を確かめる。
+fn check_states(pairs: &[[u32; 2]], l: Limits) -> Result<()> {
+    let all = if l.states > 0 {
+        l.states + l.saved_states
+    } else {
+        0
+    };
+    let ok = |&[from, to]: &[u32; 2]| (from < all || from == NONE) && to < all;
+    match pairs.iter().all(ok) {
+        true => Ok(()),
+        false => Err(Error::invalid("写す状態の番号")),
+    }
 }
 
 /// 投入できるステップかを確かめる。どの実装でも同じ条件で断る。

@@ -197,13 +197,14 @@ impl Calibration {
     }
 
     /// 保存先。`BASALT_CACHE` で変えられる。
-    pub fn path() -> Option<PathBuf> {
+    /// 測った値を置くファイル。モデルごとに分ける。
+    pub fn path(model: &str) -> Option<PathBuf> {
         let dir = |k| std::env::var_os(k).map(PathBuf::from);
         let base = dir("BASALT_CACHE")
             .or_else(|| Some(dir("LOCALAPPDATA")?.join("basalt")))
             .or_else(|| Some(dir("XDG_CACHE_HOME")?.join("basalt")))
             .or_else(|| Some(dir("HOME")?.join(".cache").join("basalt")))?;
-        Some(base.join("calibration.json"))
+        Some(base.join(format!("calibration-{model}.json")))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

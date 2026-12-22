@@ -45,6 +45,13 @@ pub struct SamplingHint {
     pub top_p: Option<f32>,
 }
 
+/// どの担当でも計算できる形式にそろっていれば、その形式。
+fn same<'a>(mut t: impl Iterator<Item = &'a Entry>) -> Option<Encoding> {
+    let first = t.next()?.encoding;
+    let movable = matches!(first, Encoding::Int4Group | Encoding::Q4K);
+    (movable && t.all(|t| t.encoding == first)).then_some(first)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     pub config: DraftConfig,
@@ -73,7 +80,18 @@ impl Draft {
         if seen.len() != DraftKind::ALL.len() - each + layers * each {
             return Err(Error::format("ドラフターのテンソルが足りません"));
         }
+        if self.encoding().is_none() {
+            return Err(Error::unsupported(
+                "行列の形式がそろっていないドラフター(INT4_G256 か Q4_K にそろえてください)",
+            ));
+        }
         Ok(())
+    }
+
+    /// 行列の形式。すべての行列でそろっていなければ `None`。
+    pub fn encoding(&self) -> Option<Encoding> {
+        let matrix = |t: &&Entry| DraftKind::parse(&t.name).is_some_and(|k| k.0.is_matrix());
+        same(self.tensors.iter().filter(matrix))
     }
 }
 
@@ -94,10 +112,12 @@ impl Index {
         self.tensors.iter().find(|t| t.name == name)
     }
 
-    /// 行列に Q4_K か Q6_K を使うか。計算できるのは NVIDIA GPU だけなので、すべて VRAM に置く。
-    pub fn block_weights(&self) -> bool {
-        let block = |t: &Entry| matches!(t.encoding, Encoding::Q4K | Encoding::Q6K);
-        self.tensors.iter().any(block)
+    /// (層の行列, 出力ヘッド)の形式。層の行列がそろっていなければ `None` で、NVIDIA GPU だけが
+    /// 計算できるため、すべて VRAM に置く。
+    pub fn encodings(&self) -> Option<(Encoding, Encoding)> {
+        let matrix = |t: &&Entry| TensorRole::parse(&t.name).is_some_and(|r| r.kind.is_matrix());
+        let layers = same(self.tensors.iter().filter(matrix))?;
+        Some((layers, self.tensor(TensorKind::Output, None)?.encoding))
     }
 
     fn blobs(&self) -> impl Iterator<Item = (&str, &Blob)> {
@@ -113,10 +133,10 @@ impl Index {
     fn check(&self, data_end: u64) -> Result<()> {
         self.model.validate()?;
         let n = self.model.n_layer();
-        for kind in TensorKind::ALL.into_iter().filter(|&k| self.model.has(k)) {
+        for kind in TensorKind::ALL {
             let layers = if kind.per_layer() { 0..n } else { 0..1 };
-            for l in layers {
-                let layer = kind.per_layer().then_some(l);
+            let layers = layers.map(|l| kind.per_layer().then_some(l));
+            for layer in layers.filter(|&l| self.model.has(kind, l)) {
                 let name = TensorRole { kind, layer }.name();
                 let t = self
                     .tensor(kind, layer)
@@ -125,6 +145,11 @@ impl Index {
                     return Err(Error::format(format!("テンソル {name} の寸法が不正です")));
                 }
             }
+        }
+        if self.model.linear.is_some() && self.encodings().is_none() {
+            return Err(Error::unsupported(
+                "線形 Attention のあるモデルで、行列の形式がそろっていないもの(INT4_G256 か Q4_K にそろえてください)",
+            ));
         }
         for t in self
             .tensors

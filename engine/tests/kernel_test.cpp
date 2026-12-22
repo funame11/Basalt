@@ -281,8 +281,8 @@ static void check_attention(int window, bool draft) {
         const int at = QD + h * dim;
         int i, tries = 0;
         while ((i = clear(head(v[t], at, h < kvh ? &kn : nullptr, pos(t)))) >= 0) {
-          v[t][at + i] += .001f;
           ASSERT_LT(++tries, 1000);
+          v[t][at + i] += .0007f * float(tries);  // 幅を変えないと、ちょうど 1 目盛りずつ動いて抜け出せないことがある
         }
       }
     const auto in = g.share<float>(size_t(rows) * T), rope = g.share<float>(T * dim), q = g.share<float>(QD * T), out = g.share<float>(QD * T);

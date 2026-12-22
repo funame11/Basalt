@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 pub const ENC_F32: u32 = 0;
@@ -37,6 +37,8 @@ pub struct Layer {
     pub attn_place: u32,
     pub window: u32,
     pub rope_theta: f32,
+    /// 1 なら線形 Attention。
+    pub linear: u32,
 }
 
 #[repr(C)]
@@ -56,6 +58,8 @@ pub struct DraftConfig {
     pub n_targets: u32,
     pub rope_theta: f32,
     pub norm_eps: f32,
+    pub matrix_encoding: u32,
+    pub reserved: u32,
     pub targets: *const u32,
 }
 
@@ -84,13 +88,25 @@ pub struct Config {
     pub logit_softcap: f32,
     /// `MODEL_*` の組み合わせ。
     pub features: u32,
-    pub reserved: u32,
+    /// 層の行列の形式。`MODEL_BLOCK_WEIGHTS` では使わない。
+    pub matrix_encoding: u32,
     pub vram_budget: u64,
     pub pinned_budget: u64,
     pub layers: *const Layer,
     pub draft: *const DraftConfig,
     /// RoPE の周波数を割る値。NULL ならそのまま。
     pub rope_factors: *const f32,
+    /// 出力ヘッドの形式。`MODEL_BLOCK_WEIGHTS` では使わない。
+    pub head_encoding: u32,
+    /// ヘッドの先頭から、RoPE で回す要素の数。0 は全部。
+    pub rope_dims: u32,
+    pub linear_heads: u32,
+    pub linear_key_heads: u32,
+    pub linear_kernel: u32,
+    /// 線形 Attention の状態を、VRAM と RAM に置く数。
+    pub states: u32,
+    pub saved_states: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -112,6 +128,9 @@ pub struct Seq {
     pub local_blocks: *const u32,
     pub n_blocks: u32,
     pub length: u32,
+    /// 線形 Attention の状態の番号。
+    pub state: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -179,6 +198,9 @@ pub struct Commit {
     pub seq: Seq,
     pub tokens: *const u32,
     pub n_tokens: u32,
+    /// 先頭から `save_at` 個まで進めた状態を、`save_to` に写す。[`NONE`] なら写さない。
+    pub save_at: u32,
+    pub save_to: u32,
     pub reserved: u32,
 }
 
@@ -328,6 +350,7 @@ api! {
     commit = b"basalt_step_commit\0": fn(E, u64, *const Commit, u32) -> Status;
     draft = b"basalt_draft_run\0": fn(E, *const Draft, u32, *mut u32, *mut f32) -> Status;
     kv_copy = b"basalt_kv_copy\0": fn(E, *const u32, u32, *const u32, u32) -> Status;
+    state_copy = b"basalt_state_copy\0": fn(E, *const u32, u32) -> Status;
     set_places = b"basalt_engine_set_places\0": fn(E, *const u32, u32) -> Status;
     set_igpu_share = b"basalt_engine_set_igpu_share\0": fn(E, f32, f32) -> Status;
     info = b"basalt_engine_info\0": fn(E, *mut Info) -> Status;
@@ -372,7 +395,7 @@ mod tests {
     #[test]
     fn padding_is_where_we_expect() {
         assert_eq!(offset_of!(Config, vram_budget), 88);
-        assert_eq!(offset_of!(DraftConfig, targets), 56);
+        assert_eq!(offset_of!(DraftConfig, targets), 64);
         assert_eq!(offset_of!(Pick, sampling), 8);
         assert_eq!(offset_of!(Info, vram_used), 320);
     }

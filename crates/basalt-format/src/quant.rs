@@ -7,7 +7,7 @@
 
 use basalt_core::tensor::GROUP;
 use basalt_core::{Encoding, Error, Result};
-use half::f16;
+use half::{bf16, f16};
 use rayon::prelude::*;
 
 const EPS: f32 = 1e-15;
@@ -55,6 +55,77 @@ pub fn quantize(x: &[f32], to: Encoding) -> Result<Vec<u8>> {
         .zip(x.par_chunks_exact(GROUP))
         .for_each(|(o, x)| f(x, o));
     Ok(out)
+}
+
+/// 行ごとに続くデータを、f32 に戻す。
+pub fn decode(b: &[u8], from: Encoding, cols: usize, out: &mut [f32]) -> Result<()> {
+    let row: fn(&[u8], &mut [f32]) = match from {
+        Encoding::F32 => |b, o| {
+            for (b, o) in b.as_chunks().0.iter().zip(o) {
+                *o = f32::from_le_bytes(*b);
+            }
+        },
+        Encoding::F16 => |b, o| {
+            for (b, o) in b.as_chunks().0.iter().zip(o) {
+                *o = f16::from_le_bytes(*b).to_f32();
+            }
+        },
+        Encoding::Bf16 => |b, o| {
+            for (b, o) in b.as_chunks().0.iter().zip(o) {
+                *o = bf16::from_le_bytes(*b).to_f32();
+            }
+        },
+        // 32 要素ごとに、係数(f16)と 8 ビットの整数
+        Encoding::Q80 => |b, o| {
+            for (b, o) in b.as_chunks::<34>().0.iter().zip(o.as_chunks_mut::<32>().0) {
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                for (o, &q) in o.iter_mut().zip(&b[2..]) {
+                    *o = d * f32::from(q as i8);
+                }
+            }
+        },
+        Encoding::Q4K => |b, o| {
+            for (b, o) in b
+                .as_chunks::<144>()
+                .0
+                .iter()
+                .zip(o.as_chunks_mut::<GROUP>().0)
+            {
+                crate::int4::q4k_block(b, o);
+            }
+        },
+        Encoding::Q6K => |b, o| {
+            for (b, o) in b
+                .as_chunks::<210>()
+                .0
+                .iter()
+                .zip(o.as_chunks_mut::<GROUP>().0)
+            {
+                q6k_block(b, o);
+            }
+        },
+        e @ Encoding::Int4Group => {
+            return Err(Error::unsupported(format!("{} からの変換", e.name())));
+        }
+    };
+    let each = from.bytes(1, cols).filter(|&n| n > 0);
+    let each = each.ok_or_else(|| Error::format(format!("{} の行の長さ {cols}", from.name())))?;
+    b.par_chunks_exact(each)
+        .zip(out.par_chunks_exact_mut(cols))
+        .for_each(|(b, o)| row(b, o));
+    Ok(())
+}
+
+/// 指定した形式で書く。量子化しない形式も扱う。
+pub fn encode(x: &[f32], to: Encoding) -> Result<Vec<u8>> {
+    match to {
+        Encoding::F32 => Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        Encoding::Bf16 => {
+            let half = |v: &f32| bf16::from_f32(*v).to_le_bytes();
+            Ok(x.iter().flat_map(half).collect())
+        }
+        _ => quantize(x, to),
+    }
 }
 
 /// 重み付き最小二乗で (scale, -min) を求める。
@@ -303,6 +374,37 @@ mod tests {
         let q4 = rms(Encoding::Q4K, 144, crate::int4::q4k_block);
         let q6 = rms(Encoding::Q6K, 210, q6k_block);
         assert!(q4 < 0.12 && q6 < q4 / 2.5, "{q4} {q6}");
+    }
+
+    #[test]
+    fn decodes_every_source_format() {
+        let x = input(4 * GROUP);
+        let back = |b: &[u8], from| {
+            let mut y = vec![0f32; x.len()];
+            decode(b, from, 2 * GROUP, &mut y).unwrap();
+            y
+        };
+        assert_eq!(back(&encode(&x, Encoding::F32).unwrap(), Encoding::F32), x);
+        let y = back(&encode(&x, Encoding::Bf16).unwrap(), Encoding::Bf16);
+        assert!(
+            x.iter()
+                .zip(&y)
+                .all(|(a, b)| (a - b).abs() <= a.abs() / 256.0)
+        );
+        for (e, limit) in [(Encoding::Q4K, 0.05), (Encoding::Q6K, 0.02)] {
+            let y = back(&quantize(&x, e).unwrap(), e);
+            assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < limit));
+        }
+        let q8: Vec<u8> = (0..8 * 4)
+            .flat_map(|i| {
+                let mut b = f16::from_f32(i as f32).to_le_bytes().to_vec();
+                b.extend((0..32i8).map(|j| (j - 16) as u8));
+                b
+            })
+            .collect();
+        let y = back(&q8, Encoding::Q80);
+        assert_eq!((y[0], y[33], y[3 * 32 + 31]), (0.0, -15.0, 45.0));
+        assert!(decode(&q8, Encoding::Q80, 33, &mut [0.0; 33]).is_err());
     }
 
     #[test]

@@ -205,8 +205,24 @@ struct Seq {
   basalt_seq view() const { return {g.data(), l.data(), uint32_t(g.size()), length}; }
 };
 
+// INT4_GROUP と同じ値を表す Q4_K。下限の項の丸めだけが変わる
+std::vector<uint8_t> to_q4k(const ref::Matrix& m) {
+  const size_t n = size_t(m.rows) * (m.cols / GROUP);
+  std::vector<uint8_t> o(n * 144);
+  const Mat a = m.mat();
+  for (size_t i = 0; i < n; ++i) {
+    uint8_t* p = &o[i * 144];
+    const uint8_t lm = a.mul[i];
+    std::memcpy(p, a.aux + i * 4, 4);
+    for (int j = 0; j < 4; ++j) p[4 + j] = 1, p[8 + j] = uint8_t(lm | lm >> 4 << 6), p[12 + j] = uint8_t(1 | (lm & 15) << 4);
+    std::memcpy(p + 16, a.codes + i * 128, 128);
+  }
+  return o;
+}
+
 struct Options {
   bool igpu = true, draft = false, movable = false;  // movable なら、重みの写しを RAM と固定メモリの両方に置く
+  bool q4k = false;                                  // すべての行列を Q4_K にする
   uint64_t vram = 1 << 28, pinned = 1 << 26;
 };
 
@@ -220,12 +236,12 @@ struct Handle {
       const uint32_t p = place(places[l]);
       ls.push_back({p, 1u << p | (o.movable ? 6u : 0u), places[l] >= 'a', global(l) ? 0u : WINDOW, global(l) ? 0.f : 5e5f});
     }
-    const basalt_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS};
+    const basalt_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, o.q4k ? BASALT_ENC_Q4_K : BASALT_ENC_INT4_GROUP, 0, TARGETS};
     basalt_config c{};
     c.struct_size = sizeof c;
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
     c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu;
-    c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP;
+    c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP, c.matrix_encoding = c.head_encoding = o.q4k ? BASALT_ENC_Q4_K : BASALT_ENC_INT4_GROUP;
     c.features = BASALT_MODEL_EMBED_NORM | BASALT_MODEL_ATTN_GATE | BASALT_MODEL_QK_NORM | BASALT_MODEL_POST_NORM;
     c.vram_budget = o.vram, c.pinned_budget = o.pinned, c.layers = ls.data(), c.draft = o.draft ? &d : nullptr;
     if (basalt_engine_create(&c, &e)) return;
@@ -239,7 +255,10 @@ struct Handle {
       std::memcpy(dst, src, n);
       ok(basalt_tensor_commit(e));
     };
-    for (const auto& [id, m] : model().mats) put(id, BASALT_ENC_INT4_GROUP, m.rows, m.cols, m.blob.data(), m.bytes());
+    for (const auto& [id, m] : model().mats) {
+      const auto b = o.q4k ? to_q4k(m) : std::vector<uint8_t>(m.blob.begin(), m.blob.begin() + ptrdiff_t(m.bytes()));
+      put(id, o.q4k ? BASALT_ENC_Q4_K : BASALT_ENC_INT4_GROUP, m.rows, m.cols, b.data(), b.size());
+    }
     EXPECT_EQ(basalt_engine_ready(e), BASALT_INVALID) << "重みがそろう前は断る";
     for (const auto& [id, v] : model().vecs) {
       const size_t rows = id.second == AttnConvBase || id.second == FfnConvBase ? 2 * TAPS : 1;
@@ -284,7 +303,7 @@ struct Handle {
   // 系列ごとの、採用するトークン
   void commit(uint64_t t, std::vector<Seq>& seqs, const std::vector<std::vector<uint32_t>>& taken) {
     std::vector<basalt_commit> c;
-    for (size_t i = 0; i < seqs.size(); ++i) grow(seqs[i], seqs[i].length + uint32_t(taken[i].size())), c.push_back({seqs[i].view(), taken[i].data(), uint32_t(taken[i].size()), 0});
+    for (size_t i = 0; i < seqs.size(); ++i) grow(seqs[i], seqs[i].length + uint32_t(taken[i].size())), c.push_back({seqs[i].view(), taken[i].data(), uint32_t(taken[i].size()), 0, BASALT_NONE, 0});
     ok(basalt_step_commit(e, t, c.data(), uint32_t(c.size())));
     for (size_t i = 0; i < seqs.size(); ++i) seqs[i].length += uint32_t(taken[i].size());
   }
@@ -547,8 +566,8 @@ TEST(Engine, CancelledStepsLeaveNoTrace) {
 }
 
 // ドラフターの候補と点数を、参照実装と比べる。許す差は、本体と同じ方法で決める。
-TEST(Draft, MatchesTheReferenceModel) {
-  Handle h("GSRG", {.draft = true});
+void check_draft(bool q4k) {
+  Handle h("GSRG", {.draft = true, .q4k = q4k});
   const auto t = text(140);  // ドラフターの範囲(96)より長くする
   std::vector<ref::Vec> features, jittered;
   auto other_run = std::async(std::launch::async, [&] { return model().run(t, 1e-7f, &jittered); });
@@ -579,6 +598,8 @@ TEST(Draft, MatchesTheReferenceModel) {
   EXPECT_LT(std::sqrt(error / size), 2 * std::sqrt(floor / size));
   EXPECT_GE(same, stable - total / 20);
 }
+TEST(Draft, MatchesTheReferenceModel) { check_draft(false); }
+TEST(Draft, MatchesTheReferenceModelInQ4K) { check_draft(true); }
 
 // まとめ方や、本体の割り当てを変えても、ドラフトはビット単位で同じ。
 TEST(Draft, DoesNotDependOnBatching) {
@@ -648,7 +669,7 @@ TEST(Engine, RefusesWhatDoesNotFit) {
   EXPECT_EQ(submit({ok, ok, 0, 0}, {first}), BASALT_INVALID) << "前のステップが終わっていない";
   Handle::ok(basalt_step_wait(h.e, k, nullptr, nullptr));
   const uint32_t both[] = {0, 1};
-  const basalt_commit c{{ok, gone, 2, 400}, both, 2, 0};
+  const basalt_commit c{{ok, gone, 2, 400}, both, 2, 0, BASALT_NONE, 0};
   EXPECT_EQ(basalt_step_commit(h.e, k, &c, 1), BASALT_INVALID) << "兄弟は 1 本の枝ではない";
   EXPECT_EQ(basalt_draft_run(h.e, nullptr, 0, nullptr, nullptr), BASALT_INVALID) << "ドラフターがない";
   EXPECT_EQ(basalt_step_wait(h.e, k, nullptr, nullptr), BASALT_INVALID);

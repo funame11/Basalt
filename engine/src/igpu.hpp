@@ -17,8 +17,9 @@ class Igpu {
   int share(void* p, size_t bytes);
 
   struct Input {
-    int q, sum, scale;  // share の番号
+    int q, sum, scale;  // share の番号。sum は、INT4 では群ごとの和、Q4_K では 32 要素ごとの和(整数)
     int groups, T;
+    Enc enc = Enc::Int4;  // 行列の形式。INT4 か Q4_K
   };
   struct Rows {
     int weights;       // share の番号

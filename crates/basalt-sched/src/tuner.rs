@@ -193,11 +193,13 @@ mod tests {
             n_layer: 52,
             ffn_layer: FFN,
             attn_layer: 44_000_000,
+            attn_total: 52 * 44_000_000,
             head: 699_000_000,
             embedding: 699_000_000,
             draft: 1_600_000_000,
             kv: 200_000_000,
             work: 60_000_000,
+            state: 0,
             fixed: None,
         };
         let b = Budget {

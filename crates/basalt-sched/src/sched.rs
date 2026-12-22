@@ -343,8 +343,8 @@ impl Scheduler {
     /// 1 ステップ進める。することがなければ、空の列を返す。
     pub fn step(&mut self, b: &mut dyn Backend) -> Result<Vec<Event>> {
         let mut events = Vec::new();
-        self.reap(&mut events);
-        self.preempt();
+        self.reap(b, &mut events)?;
+        self.preempt(b)?;
         self.admit(b)?;
         if self.active.is_empty() {
             return Ok(events);
@@ -352,14 +352,14 @@ impl Scheduler {
         let parts = self.compose(b)?;
         match self.compute(b, &parts, &mut events) {
             // 何も記録していないので、取り消しを反映するだけでよい
-            Err(Error::Cancelled) => self.reap(&mut events),
+            Err(Error::Cancelled) => self.reap(b, &mut events)?,
             r => r?,
         }
         Ok(events)
     }
 
     /// 取り消されたリクエストを終える。
-    fn reap(&mut self, events: &mut Vec<Event>) {
+    fn reap(&mut self, b: &mut dyn Backend, events: &mut Vec<Event>) -> Result<()> {
         let cancelled = {
             let mut l = self.shared.live();
             let c = std::mem::take(&mut l.cancelled);
@@ -367,7 +367,7 @@ impl Scheduler {
             c
         };
         if cancelled.is_empty() {
-            return;
+            return Ok(());
         }
         let mut end = |j: &Job| {
             let summary = j.summary(Stop::Cancelled);
@@ -384,9 +384,10 @@ impl Scheduler {
             if cancelled.contains(&self.active[i].job.id) {
                 let a = self.active.remove(i);
                 end(&a.job);
-                self.kv.close(a.track, false);
+                self.kv.close(a.track, false, b)?;
             }
         }
+        Ok(())
     }
 
     fn max_active(&self) -> usize {
@@ -397,13 +398,14 @@ impl Scheduler {
     }
 
     /// 同時数の上限が下がったら、新しく始めたものから順に待ち行列の先頭へ戻す。
-    fn preempt(&mut self) {
+    fn preempt(&mut self, b: &mut dyn Backend) -> Result<()> {
         while self.active.len() > self.max_active() {
             let a = self.active.pop().expect("1 つ以上ある");
-            self.kv.close(a.track, true);
             self.waiting.push_front(a.job);
             self.counters.preempted += 1;
+            self.kv.close(a.track, true, b)?;
         }
+        Ok(())
     }
 
     /// 受け付けた順に始める。先頭が始められなければ、後ろを先に通さずに待つ。
@@ -415,10 +417,10 @@ impl Scheduler {
             }
             let Some(j) = self.waiting.front() else { break };
             let need = self.reserve(j);
+            let capacity = self.kv.capacity();
             let used = self.active.iter().map(|a| self.reserve(&a.job));
             let sum = used.fold(need, |a, b| (a.0 + b.0, a.1 + b.1));
-            let capacity = self.kv.capacity();
-            if sum.0 > capacity.0 || sum.1 > capacity.1 || self.worth_waiting(j) {
+            if sum.0 > capacity.0 || sum.1 > capacity.1 || self.worth_waiting() {
                 break;
             }
             let mut job = self.waiting.pop_front().expect("直前に確かめた");
@@ -442,19 +444,27 @@ impl Scheduler {
         Ok(())
     }
 
-    /// 進行中のリクエストが、同じ書き出しを計算している途中なら、それを待って使い回す。
-    fn worth_waiting(&self, j: &Job) -> bool {
+    /// 次に始めるリクエストと同じ書き出しを、進行中のリクエストが計算している途中なら、それを待って使い回す。
+    fn worth_waiting(&mut self) -> bool {
         const WORTH: usize = 32;
-        if !self.config.reuse {
+        let Some(j) = self.waiting.front() else {
+            return false;
+        };
+        if !self.config.reuse || !self.kv.resumable() {
             return false;
         }
         let now = self
             .kv
             .lookup(&j.tokens, self.active.iter().map(|a| &a.track));
-        self.active.iter().any(|a| {
+        let mut wait = false;
+        for a in &mut self.active {
             let n = common(&a.job.tokens, &j.tokens[..j.tokens.len() - 1]);
-            a.track.len() < n && n >= now + WORTH
-        })
+            if a.track.len() < n && n >= now + WORTH {
+                self.kv.mark(&mut a.track, n);
+                wait = true;
+            }
+        }
+        wait
     }
 
     /// このステップで計算するものを決める。
@@ -491,7 +501,9 @@ impl Scheduler {
         let n = order.len();
         let mut parts = Vec::new();
         for (k, at) in order.into_iter().enumerate() {
-            let chain = self.active[at].left().min(room.div_ceil(n - k)).min(room);
+            let a = &self.active[at];
+            let chain = a.left().min(room.div_ceil(n - k)).min(room);
+            let chain = self.kv.span(&a.track, chain);
             room -= chain;
             if chain > 0 {
                 parts.push(Part {
@@ -724,16 +736,20 @@ impl Scheduler {
             }
             taken.push(path);
         }
+        let mut saves = Vec::new();
         for (p, path) in parts.iter().zip(&taken) {
             let t = &mut self.active[p.at].track;
             self.kv.grow(t, t.len() + path.len())?;
+            saves.push(self.kv.save(t, path.len()));
         }
         let commits: Vec<_> = parts
             .iter()
             .zip(&taken)
-            .map(|(p, tokens)| Commit {
+            .zip(saves)
+            .map(|((p, tokens), save)| Commit {
                 seq: self.active[p.at].track.view(),
                 tokens,
+                save,
             })
             .collect();
         b.commit(ticket, &commits)?;
@@ -746,7 +762,7 @@ impl Scheduler {
             let a = self.active.remove(at);
             let (id, summary) = (a.job.id, a.job.summary(stop));
             events.push(Event::Done { id, summary });
-            self.kv.close(a.track, self.config.reuse);
+            self.kv.close(a.track, self.config.reuse, b)?;
             let mut l = self.shared.live();
             l.jobs.remove(&id);
             l.cancelled.remove(&id);

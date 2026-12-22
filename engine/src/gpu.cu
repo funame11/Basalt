@@ -326,26 +326,27 @@ __global__ void k_copy(const int* a, int* b, int n) {
 __global__ void k_signal(volatile int* f, int v) { *f = v; }
 
 // ---- Attention ----
-// 1 ブロック = 1 ヘッド × 1 トークン。QK-norm、RoPE(ローカル層だけ)、KV への書き込みを行う。
-constexpr int HD = HEAD_DIM;
+// 1 ブロック = 1 ヘッド × 1 トークン。QK-norm、RoPE(ローカル層だけ)、KV への書き込みを行う。HD はヘッドの次元。
 struct KvArgs {
   uint8_t *k, *v, *tk, *tv;
   float *ks, *vs, *tks, *tvs;
   int kv_heads, window;
 };
+template <int HD>
 __device__ void store_q8(float x, int8_t* q, float* scale, float* sh) {
   float m = fabsf(x);
   for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
   if (threadIdx.x % 32 == 0) sh[threadIdx.x / 32] = m;
   __syncthreads();
-  m = fmaxf(fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3])), 1e-20f);
+  m = 1e-20f;
+  for (int i = 0; i < HD / 32; ++i) m = fmaxf(m, sh[i]);
   __syncthreads();
   q[threadIdx.x] = int8_t(__float2int_rn(x * (127.f / m)));
   if (threadIdx.x == 0) *scale = m / 127.f;
 }
-template <bool Q8>
-__global__ void k_qkv(const float* in, const float* qn, const float* kn, float eps, const float2* rope, bool halves, KvArgs c, int heads, int T, float* q) {
-  __shared__ float s[HD], sh[4];
+template <bool Q8, int HD>
+__global__ void k_qkv(const float* in, const float* qn, const float* kn, float eps, const float2* rope, int rope_dims, bool halves, KvArgs c, int heads, int T, float* q) {
+  __shared__ float s[HD], sh[HD / 32];
   const int d = threadIdx.x, t = blockIdx.x % T, h = blockIdx.x / T;
   const bool isq = h < heads;
   // Q、K、V は縦に並ぶので、K のヘッドは Q の続きの番号になる
@@ -353,12 +354,16 @@ __global__ void k_qkv(const float* in, const float* qn, const float* kn, float e
   for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(~0u, e, o);
   if (d % 32 == 0) sh[d / 32] = e;
   __syncthreads();
-  if (qn || kn) x *= rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / HD + eps) * (isq ? qn[d] : kn[d]);
+  if (qn || kn) {
+    e = sh[0];
+    for (int i = 1; i < HD / 32; ++i) e += sh[i];
+    x *= rsqrtf(e / HD + eps) * (isq ? qn[d] : kn[d]);
+  }
   s[d] = x;
   __syncthreads();
-  if (rope) {
-    const int gap = halves ? HD / 2 : 1;  // 組になる要素までの間隔
-    const float2 r = rope[t * (HD / 2) + (halves ? d % (HD / 2) : d / 2)];
+  if (rope && d < rope_dims) {
+    const int half = rope_dims / 2, gap = halves ? half : 1;  // gap は、組になる要素までの間隔
+    const float2 r = rope[t * half + (halves ? d % half : d / 2)];
     x = d & gap ? s[d - gap] * r.y + x * r.x : x * r.x - s[d + gap] * r.y;
   }
   if (isq) {
@@ -369,16 +374,16 @@ __global__ void k_qkv(const float* in, const float* qn, const float* kn, float e
   const float v = in[size_t((h + c.kv_heads) * HD + d) * T + t];
   const size_t at = size_t(kh) * MAX_BATCH + t;
   if constexpr (Q8) {
-    store_q8(x, reinterpret_cast<int8_t*>(c.tk) + at * HD, c.tks + at, sh);
+    store_q8<HD>(x, reinterpret_cast<int8_t*>(c.tk) + at * HD, c.tks + at, sh);
     __syncthreads();
-    store_q8(v, reinterpret_cast<int8_t*>(c.tv) + at * HD, c.tvs + at, sh);
+    store_q8<HD>(v, reinterpret_cast<int8_t*>(c.tv) + at * HD, c.tvs + at, sh);
   } else {
     reinterpret_cast<half*>(c.tk)[at * HD + d] = __float2half(x);
     reinterpret_cast<half*>(c.tv)[at * HD + d] = __float2half(v);
   }
 }
 // 1 ブロック = 層 × KV ヘッド × トークン。
-template <bool Q8>
+template <bool Q8, int HD>
 __global__ void k_kv_store(KvArgs c, size_t layer_rows, const TokenRef* token, const uint32_t* table, int stride, const uint32_t* src, int n) {
   const int d = threadIdx.x, i = blockIdx.x % n, h = blockIdx.x / n % c.kv_heads, l = blockIdx.x / n / c.kv_heads;
   const int p = token[i].pos;
@@ -393,7 +398,7 @@ __global__ void k_kv_store(KvArgs c, size_t layer_rows, const TokenRef* token, c
 
 // 1 ブロック = 同じ KV を使う NQ ヘッド × 1 トークン。256 位置ずつ読み、softmax は途中の最大値で補正しながら進める。
 // 確定した位置はブロックから、同じステップの祖先は scratch から読む。順序はどちらにあっても変わらない。
-template <bool Q8, int NQ>
+template <bool Q8, int NQ, int HD>
 __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const uint32_t* tables, int stride, const float* gate, int heads, int per_kv, int T, float* out) {
   alignas(16) __shared__ float q[NQ][HD];
   __shared__ float sc[NQ][256], rd[NQ][8];
@@ -407,16 +412,15 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
     if (i >= kept) return SCRATCH | (size_t(kh) * MAX_BATCH + batch->path[t][i - kept]);
     return (size_t(table[(lo + i) / KV_BLOCK]) * c.kv_heads + kh) * KV_BLOCK + (lo + i) % KV_BLOCK;
   };
-  for (int i = tid; i < NQ * HD; i += 256) q[i / HD][i % HD] = qo[(size_t(t) * heads + h0 + i / HD) * HD + i % HD] * 0.08838834764f;  // 1 / sqrt(128)
+  for (int i = tid; i < NQ * HD; i += 256) q[i / HD][i % HD] = qo[(size_t(t) * heads + h0 + i / HD) * HD + i % HD] * (HD == 128 ? 0.08838834764f : 0.0625f);  // 1 / sqrt(HD)
   __syncthreads();
   float M[NQ], Z[NQ];
-  float4 acc[NQ];  // 1 スレッドが 4 要素を受け持つ
+  constexpr int W = HD / 128;
+  float4 acc[NQ * W];  // 1 スレッドが 1 ヘッドにつき 4 * W 要素を受け持つ
 #pragma unroll
-  for (int h = 0; h < NQ; ++h) {
-    M[h] = -1e30f;
-    Z[h] = 0;
-    acc[h] = make_float4(0, 0, 0, 0);
-  }
+  for (int h = 0; h < NQ; ++h) M[h] = -1e30f, Z[h] = 0;
+#pragma unroll
+  for (int h = 0; h < NQ * W; ++h) acc[h] = make_float4(0, 0, 0, 0);
   for (int b = 0; b < n; b += 256) {
     const int m = min(256, n - b);
     float s[NQ];
@@ -474,10 +478,11 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
       const float f = expf(M[h] - x);
       M[h] = x;
       Z[h] *= f;
-      acc[h].x *= f;
-      acc[h].y *= f;
-      acc[h].z *= f;
-      acc[h].w *= f;
+#pragma unroll
+      for (int w = 0; w < W; ++w) {
+        float4& a = acc[h * W + w];
+        a.x *= f, a.y *= f, a.z *= f, a.w *= f;
+      }
       e[h] = expf(s[h] - x);
     }
     __syncthreads();
@@ -497,24 +502,27 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
       const bool fresh = at & SCRATCH;
       at &= ~SCRATCH;
       const uint8_t* values = fresh ? c.tv : c.v;
-      float4 v;
-      float vs = 1;
-      if constexpr (Q8) {
-        const int w = reinterpret_cast<const int*>(values + at * HD)[lane];
-        v = make_float4(int8_t(w), int8_t(w >> 8), int8_t(w >> 16), int8_t(w >> 24));
-        vs = (fresh ? c.tvs : c.vs)[at];
-      } else {
-        const uint2 w = reinterpret_cast<const uint2*>(values + at * HD * 2)[lane];
-        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&w.x)), b2 = __half22float2(*reinterpret_cast<const half2*>(&w.y));
-        v = make_float4(a.x, a.y, b2.x, b2.y);
-      }
+      const float vs = Q8 ? (fresh ? c.tvs : c.vs)[at] : 1;
 #pragma unroll
-      for (int h = 0; h < NQ; ++h) {
-        const float w = sc[h][i] * vs;
-        acc[h].x = fmaf(w, v.x, acc[h].x);
-        acc[h].y = fmaf(w, v.y, acc[h].y);
-        acc[h].z = fmaf(w, v.z, acc[h].z);
-        acc[h].w = fmaf(w, v.w, acc[h].w);
+      for (int part = 0; part < W; ++part) {
+        float4 v;
+        if constexpr (Q8) {
+          const int w = reinterpret_cast<const int*>(values + at * HD)[part * 32 + lane];
+          v = make_float4(int8_t(w), int8_t(w >> 8), int8_t(w >> 16), int8_t(w >> 24));
+        } else {
+          const uint2 w = reinterpret_cast<const uint2*>(values + at * HD * 2)[part * 32 + lane];
+          const float2 a = __half22float2(*reinterpret_cast<const half2*>(&w.x)), b2 = __half22float2(*reinterpret_cast<const half2*>(&w.y));
+          v = make_float4(a.x, a.y, b2.x, b2.y);
+        }
+#pragma unroll
+        for (int h = 0; h < NQ; ++h) {
+          const float w = sc[h][i] * vs;
+          float4& a = acc[h * W + part];
+          a.x = fmaf(w, v.x, a.x);
+          a.y = fmaf(w, v.y, a.y);
+          a.z = fmaf(w, v.z, a.z);
+          a.w = fmaf(w, v.w, a.w);
+        }
       }
     }
     __syncthreads();
@@ -522,8 +530,8 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
   for (int k = 0; k < 8; ++k) {  // 8 組の部分和を順に足す
     if (k == wi)
 #pragma unroll
-      for (int h = 0; h < NQ; ++h) {
-        float4& r = *reinterpret_cast<float4*>(&q[h][lane * 4]);
+      for (int h = 0; h < NQ * W; ++h) {
+        float4& r = *reinterpret_cast<float4*>(&q[h / W][(h % W * 32 + lane) * 4]);
         if (!k) {
           r = acc[h];
         } else {
@@ -542,6 +550,149 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
       const float v = q[h][tid] / Z[h];
       out[o] = gate ? v / (1.f + expf(-gate[o])) : v;
     }
+}
+
+// ---- 線形 Attention(Gated DeltaNet)----
+// ヘッドごとに 128 × 128 の行列 S を持ち、トークンごとに次を行う。S の列(V の要素)は互いに独立。
+//   S = S * g、δ = (v - Sᵀk) * β、S = S + k δᵀ、出力 = Sᵀq
+constexpr int LD = HEAD_DIM;
+struct LinearArgs {
+  const uint8_t* slots;
+  size_t slot, matrix;  // 1 枠の大きさと、層の中で畳み込みの入力が始まる位置
+  half *tc, *tk, *td;
+  float *tg, *q, *v;
+  int heads, keys, kernel, channels;
+};
+// 1 ブロック = 128 チャンネル × 1 トークン。畳み込みと SiLU。Q と K は長さを 1 にする
+__global__ void k_linear_conv(LinearArgs a, const float* conv, float eps, const Batch* batch, const float* in, int T) {
+  __shared__ float sh[4];
+  const int d = threadIdx.x, t = blockIdx.x % T, c = blockIdx.x / T, ch = c * LD + d, K = a.kernel;
+  const TokenRef ref = batch->token[t];
+  const half* hist = reinterpret_cast<const half*>(a.slots + batch->state[ref.seq] * a.slot + a.matrix) + size_t(ch) * (K - 1);
+  a.tc[size_t(t) * a.channels + ch] = __float2half(in[size_t(ch) * T + t]);
+  float s = 0;
+  for (int j = 0; j < K; ++j) {
+    // いまから back 個前の入力。同じステップの祖先か、確定した列の最後の部分
+    const int back = K - 1 - j, own = ref.visible - 1 - back;
+    const half x = own >= 0 ? __float2half(in[size_t(ch) * T + batch->path[t][own]]) : hist[K - 1 + own];
+    s = fmaf(conv[size_t(ch) * K + j], __half2float(x), s);
+  }
+  float x = s / (1.f + expf(-s));
+  if (c >= 2 * a.keys) {
+    a.v[(size_t(t) * a.heads + c - 2 * a.keys) * LD + d] = x;
+    return;
+  }
+  float e = x * x;
+  for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(~0u, e, o);
+  if (d % 32 == 0) sh[d / 32] = e;
+  __syncthreads();
+  x *= rsqrtf(sh[0] + sh[1] + sh[2] + sh[3] + eps);
+  if (c < a.keys) a.q[(size_t(t) * a.keys + c) * LD + d] = x * 0.08838834764f;  // 1 / sqrt(128)
+  else a.tk[(size_t(t) * a.keys + c - a.keys) * LD + d] = __float2half(x);
+}
+// S の 8 列分。1 warp が受け持ち、1 スレッドは各列の 4 要素を持つ。16 warp で 1 ヘッドになる
+constexpr int LW = 16, LC = LD / LW;
+struct Columns {
+  float4 s[LC];
+  __device__ void load(const float4* p) {
+#pragma unroll
+    for (int c = 0; c < LC; ++c) s[c] = p[(threadIdx.x / 32 * LC + c) * 32 + threadIdx.x % 32];
+  }
+  __device__ void store(float4* p) const {
+#pragma unroll
+    for (int c = 0; c < LC; ++c) p[(threadIdx.x / 32 * LC + c) * 32 + threadIdx.x % 32] = s[c];
+  }
+  __device__ void scale(float g) {
+#pragma unroll
+    for (int c = 0; c < LC; ++c) s[c].x *= g, s[c].y *= g, s[c].z *= g, s[c].w *= g;
+  }
+  __device__ float dot(int c, float4 k) const {
+    float r = fmaf(s[c].w, k.w, fmaf(s[c].z, k.z, fmaf(s[c].y, k.y, s[c].x * k.x)));
+    for (int o = 16; o; o >>= 1) r += __shfl_xor_sync(~0u, r, o);
+    return r;
+  }
+  __device__ void add(int c, float4 k, float d) { s[c] = make_float4(fmaf(k.x, d, s[c].x), fmaf(k.y, d, s[c].y), fmaf(k.z, d, s[c].z), fmaf(k.w, d, s[c].w)); }
+};
+__device__ float4 load_key(const half* k) {
+  const half2* p = reinterpret_cast<const half2*>(k) + threadIdx.x % 32 * 2;
+  const float2 a = __half22float2(p[0]), b = __half22float2(p[1]);
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+// scratch にあるトークン t の更新を、もう一度行う。最初に計算したときと同じ値になる
+__device__ void replay(Columns& s, const LinearArgs& a, int h, int t) {
+  s.scale(a.tg[size_t(t) * a.heads + h]);
+  const float4 k = load_key(a.tk + (size_t(t) * a.keys + h % a.keys) * LD);
+#pragma unroll
+  for (int c = 0; c < LC; ++c) s.add(c, k, __half2float(a.td[(size_t(t) * a.heads + h) * LD + threadIdx.x / 32 * LC + c]));
+}
+// 1 ブロック = 1 ヘッド × 1 系列。系列のトークンを順に進める
+__global__ void k_linear(LinearArgs a, const float* decay, const float* bias, const float* norm, float eps, const Batch* batch, const float* gate, const float* ctl, int T, float* out) {
+  __shared__ float sh[LW];
+  const int h = blockIdx.x % a.heads, seq = blockIdx.x / a.heads, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const float4* base = reinterpret_cast<const float4*>(a.slots + batch->state[seq] * a.slot) + size_t(h) * LD * (LD / 4);
+  Columns s;
+  int at = -2;  // s が表す位置。-1 は確定した列の終わり
+  for (int t = 0; t < T; ++t) {
+    const TokenRef ref = batch->token[t];
+    if (ref.seq != seq) continue;
+    const int depth = ref.visible - 1, parent = depth ? batch->path[t][depth - 1] : -1;
+    if (parent != at) {
+      s.load(base);
+      for (int i = 0; i < depth; ++i) replay(s, a, h, batch->path[t][i]);
+    }
+    const float beta = 1.f / (1.f + expf(-ctl[size_t(h) * T + t])), x = ctl[size_t(a.heads + h) * T + t] + bias[h];
+    const float g = expf(decay[h] * (x > 0 ? x + log1pf(expf(-x)) : log1pf(expf(x))));
+    if (!threadIdx.x) a.tg[size_t(t) * a.heads + h] = g;
+    const float4 k = load_key(a.tk + (size_t(t) * a.keys + h % a.keys) * LD);
+    const float4 q = reinterpret_cast<const float4*>(a.q + (size_t(t) * a.keys + h % a.keys) * LD)[lane];
+    const size_t row = (size_t(t) * a.heads + h) * LD + warp * LC;
+    s.scale(g);
+    float o[LC], e = 0;
+#pragma unroll
+    for (int c = 0; c < LC; ++c) {
+      const half d = __float2half((a.v[row + c] - s.dot(c, k)) * beta);
+      if (lane == c) a.td[row + c] = d;
+      s.add(c, k, __half2float(d));
+      o[c] = s.dot(c, q);
+      e += o[c] * o[c];
+    }
+    if (!lane) sh[warp] = e;
+    __syncthreads();
+    e = 0;
+    for (int i = 0; i < LW; ++i) e += sh[i];
+    __syncthreads();
+    const float r = rsqrtf(e / LD + eps);
+    if (lane < LC) {
+      const int c = warp * LC + lane;
+      const size_t to = size_t(h * LD + c) * T + t;
+      float mine = 0;
+#pragma unroll
+      for (int i = 0; i < LC; ++i)
+        if (i == lane) mine = o[i];
+      out[to] = mine * r * norm[c] * (gate[to] / (1.f + expf(-gate[to])));
+    }
+    at = t;
+  }
+}
+// 1 ブロック = 1 ヘッド × 1 層
+__global__ void k_linear_commit(LinearArgs a, size_t layer, uint8_t* slot, const uint32_t* src, int n) {
+  const int h = blockIdx.x % a.heads, l = blockIdx.x / a.heads;
+  const size_t skip = size_t(l) * MAX_BATCH;
+  a.tk += skip * a.keys * LD, a.td += skip * a.heads * LD, a.tg += skip * a.heads;
+  float4* p = reinterpret_cast<float4*>(slot + l * layer) + size_t(h) * LD * (LD / 4);
+  Columns s;
+  s.load(p);
+  for (int i = 0; i < n; ++i) replay(s, a, h, int(src[i]));
+  s.store(p);
+}
+__global__ void k_linear_shift(LinearArgs a, size_t layer, uint8_t* slot, const uint32_t* src, int n, int layers) {
+  const int H = a.kernel - 1;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < layers * a.channels; i += gridDim.x * blockDim.x) {
+    const int l = i / a.channels, ch = i % a.channels;
+    half* hist = reinterpret_cast<half*>(slot + l * layer + a.matrix) + size_t(ch) * H;
+    // 前から順に詰めるので、まだ読んでいない値を上書きしない
+    for (int j = 0; j < H; ++j) hist[j] = n + j < H ? hist[n + j] : a.tc[(size_t(l) * MAX_BATCH + src[n + j - H]) * a.channels + ch];
+  }
 }
 
 // ---- ドラフター ----
@@ -961,38 +1112,16 @@ void Gpu::upload(void* dst, const void* src, size_t n) { CK(cudaMemcpy(dst, src,
 void Gpu::download(void* dst, const void* src, size_t n) { CK(cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost)); }
 
 void Gpu::upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool) {
-  const int G = src.groups(), chunk = int(STAGE / Mat::bytes(32, src.cols)) * 32;
+  const Mat::Parts z = Mat::parts(src.enc);
+  const int G = src.groups(), chunk = int(STAGE / Mat::bytes(32, src.cols, src.enc)) * 32;
   cudaEvent_t done[2];
   for (auto& e : done) CK(cudaEventCreate(&e));
   for (int r = 0, i = 0; r < src.rows; r += chunk, i ^= 1) {
     CK(cudaEventSynchronize(done[i]));
     const int n = std::min(chunk, src.rows - r);
-    const Mat m = Mat::at(d->stage[i], n, src.cols);
-    pool.each(n, 32, [&](int a, int b) {
-      const Mat part{src.codes + size_t(r) * G * 128, src.aux + size_t(r) * G * 4, src.mul + size_t(r) * G, n, src.cols};
-      to_gpu_layout(part, a, b, m, 0);
-    });
+    const Mat m = Mat::at(d->stage[i], n, src.cols, src.enc);
+    pool.each(n, 32, [&](int a, int b) { to_gpu_layout(src, r + a, r + b, m, -r); });
     const size_t o = size_t(at + r) * G, k = size_t(n) * G;
-    CK(cudaMemcpyAsync(dst.codes + o * 128, m.codes, k * 128, cudaMemcpyHostToDevice, d->c));
-    CK(cudaMemcpyAsync(dst.aux + o * 4, m.aux, k * 4, cudaMemcpyHostToDevice, d->c));
-    CK(cudaMemcpyAsync(dst.mul + o, m.mul, k, cudaMemcpyHostToDevice, d->c));
-    CK(cudaEventRecord(done[i], d->c));
-  }
-  CK(cudaStreamSynchronize(d->c));
-  for (auto e : done) cudaEventDestroy(e);
-}
-
-void Gpu::upload_blocks(const uint8_t* src, const Mat& dst, Pool& pool) {
-  const Mat::Parts z = Mat::parts(dst.enc);
-  const int G = dst.groups(), chunk = int(STAGE / Mat::bytes(32, dst.cols, dst.enc)) * 32;
-  cudaEvent_t done[2];
-  for (auto& e : done) CK(cudaEventCreate(&e));
-  for (int r = 0, i = 0; r < dst.rows; r += chunk, i ^= 1) {
-    CK(cudaEventSynchronize(done[i]));
-    const int n = std::min(chunk, dst.rows - r);
-    const Mat m = Mat::at(d->stage[i], n, dst.cols, dst.enc);
-    pool.each(n, 32, [&](int a, int b) { blocks_to_gpu_layout(src + size_t(r) * G * z.all(), a, b, m); });
-    const size_t o = size_t(r) * G, k = size_t(n) * G;
     CK(cudaMemcpyAsync(dst.codes + o * z.codes, m.codes, k * z.codes, cudaMemcpyHostToDevice, d->c));
     CK(cudaMemcpyAsync(dst.aux + o * z.aux, m.aux, k * z.aux, cudaMemcpyHostToDevice, d->c));
     if (z.mul) CK(cudaMemcpyAsync(dst.mul + o * z.mul, m.mul, k * z.mul, cudaMemcpyHostToDevice, d->c));
@@ -1068,33 +1197,51 @@ static KvArgs args(const KvPool& p, int layer, int window) {
   const size_t rows = p.layer_rows() * layer, scratch = size_t(layer) * p.heads * MAX_BATCH;
   return {p.k + rows * p.row(), p.v + rows * p.row(), p.tk + scratch * p.row(), p.tv + scratch * p.row(), p.ks + rows, p.vs + rows, p.tks + scratch, p.tvs + scratch, p.heads, window};
 }
+// ヘッドの次元ごとに作ったカーネルを選ぶ
+template <class F>
+static void by_dim(int dim, F&& f) {
+  if (dim == 256) f(std::integral_constant<int, 256>{});
+  else f(std::integral_constant<int, 128>{});
+}
 void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
   const auto run = [&](auto kernel) {
-    kernel<<<(a.heads + a.kv->heads) * T, HD, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.halves, args(*a.kv, a.layer, a.window), a.heads, T, q);
+    kernel<<<(a.heads + a.kv->heads) * T, a.kv->dim, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.rope_dims, a.halves, args(*a.kv, a.layer, a.window), a.heads, T, q);
   };
-  if (a.kv->q8) run(k_qkv<true>);
-  else run(k_qkv<false>);
+  by_dim(a.kv->dim, [&](auto dim) {
+    if (a.kv->q8) run(k_qkv<true, decltype(dim)::value>);
+    else run(k_qkv<false, decltype(dim)::value>);
+  });
   LAUNCHED();
 }
 void Gpu::attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out) {
-  const int per = a.heads / a.kv->heads, nq = !(per % 8) ? 8 : !(per % 4) ? 4 : 1;
+  const int per = a.heads / a.kv->heads, nq = !(per % 8) ? 8 : !(per % 4) ? 4 : !(per % 6) ? 6 : 1;
   const auto run = [&](auto kernel) {
     kernel<<<a.heads / nq * T, 256, 0, d->s>>>(q, args(*a.kv, a.layer, a.window), r.batch, a.kv->q8 ? r.global : r.local, r.stride, gate, a.heads, per, T, out);
   };
-  const auto pick = [&](auto q8) {
-    if (nq == 8) run(k_attend<q8(), 8>);
-    else if (nq == 4) run(k_attend<q8(), 4>);
-    else run(k_attend<q8(), 1>);
-  };
-  if (a.kv->q8) pick(std::true_type{});
-  else pick(std::false_type{});
+  by_dim(a.kv->dim, [&](auto dim) {
+    constexpr int N = decltype(dim)::value;
+    if (a.kv->q8) {
+      if (nq == 8) run(k_attend<true, 8, N>);
+      else if (nq == 6) run(k_attend<true, 6, N>);
+      else if (nq == 4) run(k_attend<true, 4, N>);
+      else run(k_attend<true, 1, N>);
+    } else {
+      if (nq == 8) run(k_attend<false, 8, N>);
+      else if (nq == 6) run(k_attend<false, 6, N>);
+      else if (nq == 4) run(k_attend<false, 4, N>);
+      else run(k_attend<false, 1, N>);
+    }
+  });
   LAUNCHED();
 }
 void Gpu::kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n) {
   const int blocks = p.layers * p.heads * n;
   if (!blocks) return;
-  if (p.q8) k_kv_store<true><<<blocks, HD / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.global, r.stride, src, n);
-  else k_kv_store<false><<<blocks, HD / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.local, r.stride, src, n);
+  by_dim(p.dim, [&](auto dim) {
+    constexpr int N = decltype(dim)::value;
+    if (p.q8) k_kv_store<true, N><<<blocks, N / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.global, r.stride, src, n);
+    else k_kv_store<false, N><<<blocks, N / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.local, r.stride, src, n);
+  });
   LAUNCHED();
 }
 void Gpu::kv_copy(const KvPool& p, uint32_t from, uint32_t to) {
@@ -1106,6 +1253,33 @@ void Gpu::kv_copy(const KvPool& p, uint32_t from, uint32_t to) {
   copy(p.k, p.row()), copy(p.v, p.row());
   copy(reinterpret_cast<uint8_t*>(p.ks), 4), copy(reinterpret_cast<uint8_t*>(p.vs), 4);
 }
+
+void Gpu::reserve_states(StatePool& p, int slots) {
+  const size_t rows = size_t(p.layers) * MAX_BATCH;
+  reserve(&p.slots, p.slot_bytes() * slots);
+  reserve(&p.tc, rows * p.channels() * 2), reserve(&p.tk, rows * p.keys * LD * 2), reserve(&p.td, rows * p.heads * LD * 2), reserve(&p.tg, rows * p.heads * 4);
+  reserve(&p.q, size_t(MAX_BATCH) * p.keys * LD * 4), reserve(&p.v, size_t(MAX_BATCH) * p.heads * LD * 4);
+}
+static LinearArgs args(const StatePool& p, int layer) {
+  const size_t skip = size_t(layer) * MAX_BATCH;
+  const auto at = [&](uint8_t* b, size_t each) { return reinterpret_cast<half*>(b) + skip * each; };
+  return {p.slots + layer * p.layer_bytes(), p.slot_bytes(), p.matrix(), at(p.tc, p.channels()), at(p.tk, p.keys * LD), at(p.td, p.heads * LD), p.tg + skip * p.heads, p.q, p.v, p.heads, p.keys, p.kernel, p.channels()};
+}
+void Gpu::linear(const StatePool& p, int layer, const Linear& w, const Refs& r, int seqs, const float* in, const float* ctl, int T, float* out) {
+  const LinearArgs a = args(p, layer);
+  k_linear_conv<<<p.channels() / LD * T, LD, 0, d->s>>>(a, w.conv, w.eps, r.batch, in, T);
+  k_linear<<<p.heads * seqs, LW * 32, 0, d->s>>>(a, w.decay, w.bias, w.norm, w.eps, r.batch, in + size_t(p.channels()) * T, ctl, T, out);
+  LAUNCHED();
+}
+void Gpu::linear_commit(const StatePool& p, int slot, const uint32_t* src, int n) {
+  const LinearArgs a = args(p, 0);
+  uint8_t* to = p.slots + p.slot_bytes() * slot;
+  k_linear_commit<<<p.layers * p.heads, LW * 32, 0, d->s>>>(a, p.layer_bytes(), to, src, n);
+  k_linear_shift<<<256, 256, 0, d->s>>>(a, p.layer_bytes(), to, src, n, p.layers);
+  LAUNCHED();
+}
+void Gpu::copy(void* dst, const void* src, size_t n) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, d->s)); }
+void Gpu::clear(void* p, size_t n) { CK(cudaMemsetAsync(p, 0, n, d->s)); }
 
 void Gpu::normalize(const float* x, const float* w, float eps, int n, int T, float* out) {
   k_normalize<<<T, VB, 0, d->s>>>(x, w, eps, n, T, out);

@@ -120,6 +120,7 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
     Ok(match ty {
         0 => Encoding::F32,
         1 => Encoding::F16,
+        8 => Encoding::Q80,
         12 => Encoding::Q4K,
         14 => Encoding::Q6K,
         30 => Encoding::Bf16,

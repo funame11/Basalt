@@ -132,6 +132,13 @@ fn show(p: &Prepared) {
             mib(ram.attn)
         );
     }
+    if ram.states > 0 {
+        println!(
+            "  使い回す線形 Attention の状態 {} 個 {}",
+            plan.saved_states,
+            mib(ram.states)
+        );
+    }
     println!("  入力の埋め込みと候補選択表 {}", mib(ram.embedding));
     let s = &p.shape;
     println!(

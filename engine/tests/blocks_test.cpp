@@ -1,9 +1,10 @@
 // ggml の Q4_K と Q6_K を使うモデル(Llama 系、Qwen3)。すべて VRAM に置く。
 #include "basalt_abi.h"
+#include "blocks.hpp"
 #include "cpu.hpp"
 #include "engine.hpp"
 #include "gpu.hpp"
-#include "reference.hpp"
+#include "igpu.hpp"
 
 #include <gtest/gtest.h>
 
@@ -13,83 +14,6 @@
 using namespace basalt;
 
 namespace {
-
-// ggml と同じ並びの行列。
-struct Blocks {
-  Enc enc;
-  int rows, cols;
-  std::vector<uint8_t> b;
-  size_t size() const { return Mat::parts(enc).all(); }
-  const uint8_t* block(int r, int g) const { return &b[(size_t(r) * (cols / GROUP) + g) * size()]; }
-  Mat raw() const { return Mat::at(const_cast<uint8_t*>(b.data()), rows, cols, enc); }
-
-  // 各要素の標準偏差が 1 / sqrt(cols) 程度になる乱数。
-  static Blocks random(Enc e, int r, int c, std::mt19937& rng) {
-    Blocks m{e, r, c, std::vector<uint8_t>(Mat::bytes(r, c, e))};
-    for (auto& x : m.b) x = uint8_t(rng());
-    std::uniform_real_distribution<float> u(.5f, 1.5f);
-    for (size_t i = 0; i < m.b.size(); i += m.size()) {
-      const float s = u(rng) / std::sqrt(float(c));
-      if (e == Enc::Q4K) {
-        const uint16_t h[2] = {ref::float_to_half(s / 145), ref::float_to_half(s / 19)};  // 係数は平均 31、符号は平均 7.5
-        std::memcpy(&m.b[i], h, 4);
-      } else {
-        const auto h = uint16_t(std::lround(s / 1370 * (1 << 24)));  // 実際のモデルと同じく、非正規化数になる
-        std::memcpy(&m.b[i + 208], &h, 2);
-      }
-    }
-    return m;
-  }
-  // 小ブロックの係数と、下限の係数(Q4_K だけ)
-  std::pair<int, int> scale(const uint8_t* p, int i) const {
-    if (enc == Enc::Q6K) return {int8_t(p[192 + i / 16]), 0};
-    const int k = i / 32, j = k % 4;
-    if (k < 4) return {p[4 + j] & 63, p[8 + j] & 63};
-    return {(p[12 + j] & 15) | (p[4 + j] >> 6) << 4, p[12 + j] >> 4 | (p[8 + j] >> 6) << 4};
-  }
-  int code(const uint8_t* p, int i) const {
-    if (enc == Enc::Q4K) return p[16 + i / 64 * 32 + i % 32] >> (i % 64 / 32 * 4) & 15;
-    const int h = i / 128, r = i % 128;
-    return ((p[h * 64 + r % 64] >> (r / 64 * 4) & 15) | (p[128 + h * 32 + r % 32] >> (r / 32 * 2) & 3) << 4) - 32;
-  }
-  std::pair<float, float> base(const uint8_t* p) const {
-    uint16_t h[2]{};
-    std::memcpy(h, enc == Enc::Q4K ? p : p + 208, enc == Enc::Q4K ? 4 : 2);
-    return {ref::half_to_float(h[0]), ref::half_to_float(h[1])};
-  }
-  ref::Vec row(int r) const {
-    ref::Vec v(cols);
-    for (int i = 0; i < cols; ++i) {
-      const uint8_t* p = block(r, i / GROUP);
-      const auto [d, dmin] = base(p);
-      const auto [s, m] = scale(p, i % GROUP);
-      v[i] = d * float(s) * float(code(p, i % GROUP)) - dmin * float(m);
-    }
-    return v;
-  }
-  // docs/NUMERICS.md の「Q4_K と Q6_K の行列積」
-  ref::Vec mul(const ref::Vec& x) const {
-    const auto q = ref::quantize(x);
-    ref::Vec out(rows);
-    for (int r = 0; r < rows; ++r) {
-      float acc = 0;
-      for (int g = 0; g < cols / GROUP; ++g) {
-        const uint8_t* p = block(r, g);
-        const auto [d, dmin] = base(p);
-        int s = 0, m = 0;
-        for (int i = 0; i < GROUP; ++i) {
-          const auto [a, b] = scale(p, i);
-          const int v = q.q[size_t(g) * GROUP + i];
-          s += a * code(p, i) * v, m += b * v;
-        }
-        acc = std::fma(float(s) * q.scale[g], d, acc);
-        if (enc == Enc::Q4K) acc = std::fma(-(float(m) * q.scale[g]), dmin, acc);
-      }
-      out[r] = acc;
-    }
-    return out;
-  }
-};
 
 constexpr int D = 512, FF = 1024, HEADS = 4, QD = HEADS * HEAD_DIM, V = 256, LAYERS = 3, CONTEXT = 768;
 using Id = std::pair<uint32_t, uint32_t>;
@@ -220,7 +144,7 @@ ref::Vec run(basalt_engine* e, const std::vector<uint32_t>& tokens, const std::v
     std::vector<basalt_output> out(n);
     ref::Vec l(size_t(n) * V);
     ok(basalt_step_wait(e, t, out.data(), l.data()));
-    const basalt_commit c{seq, taken.data(), n, 0};
+    const basalt_commit c{seq, taken.data(), n, 0, BASALT_NONE, 0};
     ok(basalt_step_commit(e, t, &c, 1));
     all.insert(all.end(), l.begin(), l.end());
     length += n;
@@ -245,7 +169,7 @@ TEST(Blocks, MatmulMatchesTheReference) {
   for (const Enc enc : {Enc::Q4K, Enc::Q6K}) {
     const auto m = Blocks::random(enc, rows, cols, rng);
     const Mat d = Mat::at(g.alloc(m.b.size()), rows, cols, enc);
-    g.upload_blocks(m.b.data(), d, pool);
+    g.upload_matrix(m.raw(), d, 0, pool);
     for (const int T : {1, 2, 3, 5, 8, 16, 21, 64}) {
       std::normal_distribution<float> n;
       const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(cols / GROUP) * T), scale = g.share<float>(size_t(cols / GROUP) * T), tmp = g.share<float>(1);
@@ -263,6 +187,64 @@ TEST(Blocks, MatmulMatchesTheReference) {
         for (int r = 0; r < rows; ++r) ASSERT_EQ(out.host[size_t(r) * T + t], want[r]) << "形式 " << int(enc) << " T=" << T << " 行 " << r;
       }
     }
+  }
+}
+
+// Q4_K は、CPU と内蔵 GPU でも同じ結果になる。CPU の INT8 化は、32 要素ごとの和も GPU と同じ値にする。
+TEST(Blocks, EveryDeviceMatchesTheReference) {
+  std::mt19937 rng(9);
+  const int rows = 128, cols = 4096 + 512, groups = cols / GROUP;
+  Gpu g;
+  Pool pool({0, 0});
+  const auto m = Blocks::random(Enc::Q4K, rows, cols, rng);
+  HostMem w(m.b.size());
+  std::memcpy(w.data(), m.b.data(), m.b.size());
+  std::string why;
+  const auto ig = Igpu::open(cols, why);
+  if (!ig) std::printf("内蔵 GPU なし: %s\n", why.c_str());
+  const int wid = ig ? ig->share(w.data(), w.size()) : 0;
+  // GPU 用の並びへは、離れた行へ分けて書いても同じになる
+  const Mat d = Mat::at(g.alloc(m.b.size()), rows, cols, Enc::Q4K);
+  g.upload_matrix(Mat::at(w.data() + 64 * groups * m.size(), 64, cols, Enc::Q4K), d, 64, pool);
+  g.upload_matrix(Mat::at(w.data(), 64, cols, Enc::Q4K), d, 0, pool);
+  for (int T = 1; T <= 64; T += T < 18 ? 1 : 23) {
+    std::normal_distribution<float> n;
+    const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8), tmp = g.share<float>(1);
+    const auto q = g.share<int8_t>(size_t(cols) * T);
+    const auto sub = g.share<int>(size_t(groups) * T * 8);
+    std::vector<ref::Vec> x(T, ref::Vec(cols)), want;
+    for (int t = 0; t < T; ++t) {
+      for (int i = 0; i < cols; ++i) h.host[size_t(i) * T + t] = x[t][i] = t % 5 == 3 && i < GROUP ? 0 : n(rng) * std::pow(10.f, float(t % 7 - 3));
+      want.push_back(m.mul(x[t]));
+    }
+    const Act a{q.dev, sum.dev, scale.dev, sub.dev};
+    g.vec({.h = h.dev, .n = cols, .T = T}, a, tmp.dev);
+    g.matmul(d, a, T, out.dev);
+    g.sync();
+    const auto check = [&](const char* who) {
+      for (int r = 0; r < rows; ++r)
+        for (int t = 0; t < T; ++t) ASSERT_EQ(out.host[size_t(r) * T + t], want[t][r]) << who << " T=" << T << " 行 " << r << " 番目 " << t;
+      std::fill_n(out.host, size_t(rows) * T, 0.f);
+    };
+    check("NVIDIA GPU");
+    std::vector<int8_t> q2(size_t(cols) * T);
+    std::vector<int> sub2(size_t(groups) * T * 8);
+    ref::Vec sum2(size_t(groups) * T + 8), scale2(sum2.size());
+    cpu_quantize(0, groups, T, h.host, {q2.data(), sum2.data(), scale2.data(), sub2.data()});
+    EXPECT_FALSE(std::memcmp(sub2.data(), sub.host, sub2.size() * 4));
+    EXPECT_FALSE(std::memcmp(q2.data(), q.host, q2.size()));
+    for (bool vnni : {false, true}) {
+      if (vnni && !cpu_has_vnni()) continue;
+      const Act c{q.host, sum.host, scale.host, sub.host};
+      cpu_matmul(m.raw(), 0, 61, T, c, out.host, vnni);
+      cpu_matmul(m.raw(), 61, rows, T, c, out.host, vnni);
+      check(vnni ? "CPU(VNNI)" : "CPU");
+    }
+    if (!ig) continue;
+    const Igpu::Input in{ig->share(q.host, size_t(cols) * T), ig->share(sub.host, size_t(groups) * T * 32), ig->share(scale.host, (size_t(groups) * T + 8) * 4), groups, T, Enc::Q4K};
+    ig->submit(in, {{wid, 0, rows, 0, ig->share(out.host, size_t(rows) * T * 4)}});
+    ig->wait();
+    check("内蔵 GPU");
   }
 }
 

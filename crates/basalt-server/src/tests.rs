@@ -103,6 +103,8 @@ impl Server {
             global_blocks: 64,
             local_blocks: 64,
             window: 300,
+            states: 0,
+            saved_states: 0,
             draft: None,
         };
         let b = MockBackend::new(l, Box::new(echo), Box::new(|_| Duration::from_millis(1)));

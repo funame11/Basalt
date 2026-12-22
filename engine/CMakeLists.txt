@@ -58,7 +58,7 @@ if(BASALT_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
 
-  add_executable(basalt_engine_tests src/abi.cpp tests/blocks_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
+  add_executable(basalt_engine_tests src/abi.cpp tests/blocks_test.cpp tests/linear_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
   target_link_libraries(basalt_engine_tests PRIVATE engine_objects GTest::gtest_main)
   target_compile_options(basalt_engine_tests PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W3>")
   gtest_discover_tests(basalt_engine_tests DISCOVERY_TIMEOUT 60 PROPERTIES RUN_SERIAL ON)

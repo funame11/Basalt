@@ -99,11 +99,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let commit = Commit {
                 seq: track.view(),
                 tokens: &all,
+                save: None,
             };
             r.engine.commit(ticket, &[commit])?;
             kv.advance(&mut track, chunk.iter().copied());
         }
-        kv.close(track, false);
+        kv.close(track, false, &mut r.engine)?;
         let sec = start.elapsed().as_secs_f64();
         println!("sequence {s}: {} tokens, {sec:.0} s", t.len());
     }

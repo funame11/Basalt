@@ -17,10 +17,22 @@ fn limits(context: u32, blocks: u32) -> Limits {
         global_blocks: blocks,
         local_blocks: blocks,
         window: 300,
+        states: 0,
+        saved_states: 0,
         draft: Some(DraftLimits {
             depth: 15,
             top_k: 4,
         }),
+    }
+}
+
+/// 途中の長さへ戻せない状態を持つモデル。
+fn linear(l: Limits, saved_states: u32) -> Limits {
+    Limits {
+        window: 0,
+        states: l.max_seqs,
+        saved_states,
+        ..l
     }
 }
 
@@ -187,10 +199,13 @@ proptest! {
         requests in prop::collection::vec(
             (0u32..3, 1usize..620, 1u32..40, any::<bool>(), 0usize..6, 0u32..12, any::<bool>()), 1..12),
         levels in prop::collection::vec((0usize..6, 0usize..5), 0..4),
+        saved in prop::sample::select(vec![None, Some(0u32), Some(1), Some(4)]),
     ) {
         const CONTEXT: usize = 640;
         let c = Config { max_active: active, speculation, ..Config::default() };
-        let mut w = World::with(limits(CONTEXT as u32, 14), c, hashed);
+        let l = limits(CONTEXT as u32, 14);
+        let l = saved.map_or(l, |n| linear(l, n));
+        let mut w = World::with(l, c, hashed);
         let mut want = Vec::new();
         let mut levels = levels.into_iter();
         for (family, n, most, random, wait, stop, picky) in requests {
@@ -344,6 +359,37 @@ fn a_shared_system_prompt_is_computed_once() {
     let id = w.s.submit(request(p, 1)).unwrap();
     w.finish();
     assert_eq!(w.done[&id].reused, 1023);
+}
+
+/// 線形 Attention の状態も、同じ書き出しと、会話の続きで使い回す。
+#[test]
+fn saved_states_are_shared_like_the_cache() {
+    let c = || Config {
+        max_active: 4,
+        speculation: Speculation::Off,
+        ..Config::default()
+    };
+    let mut w = World::with(linear(limits(4096, 64), 8), c(), hashed);
+    let system: Vec<u32> = (0..1000).map(|i| i % 97).collect();
+    let prompt = |i: u32| [&system[..], &[200 + i; 20]].concat();
+    let ids: Vec<_> = (0..4)
+        .map(|i| w.s.submit(request(prompt(i), 4)).unwrap())
+        .collect();
+    w.finish();
+    let reused: Vec<_> = ids.iter().map(|i| w.done[i].reused).collect();
+    assert_eq!(reused, [0, 1000, 1000, 1000]);
+    let next = [prompt(3), w.out[&ids[3]].clone(), vec![9; 5]].concat();
+    let id = w.s.submit(request(next, 1)).unwrap();
+    w.finish();
+    assert_eq!(w.done[&id].reused, 1023);
+
+    // 残す場所がなければ、待たずにそれぞれ計算する
+    let mut w = World::with(linear(limits(4096, 64), 0), c(), hashed);
+    let ids: Vec<_> = (0..4)
+        .map(|i| w.s.submit(request(prompt(i), 4)).unwrap())
+        .collect();
+    w.finish();
+    assert!(ids.iter().all(|i| w.done[i].reused == 0));
 }
 
 #[test]

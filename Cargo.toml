@@ -33,7 +33,7 @@ safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
-tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "regex"] }
+tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "normalizers", "regex"] }
 tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 windows = { version = "0.101", features = ["Win32_Graphics_Dxgi", "Win32_System_SystemInformation"] }
 

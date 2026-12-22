@@ -4,7 +4,7 @@ use crate::pressure::{Level, Memory, Pressure};
 use crate::sched::{Config, Event, Request, Scheduler, Summary};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
-use basalt_core::{Error, Result};
+use basalt_core::{Error, ModelConfig, Result};
 use basalt_engine::{
     Backend, LayerTime, NONE, Native, NativeConfig, Output, Pick, Sampling, SeqView, Stats, Step,
     Token,
@@ -93,9 +93,11 @@ impl Prepared {
                 false
             }
         });
-        let draft = draft.filter(|_| !file.index.block_weights());
+        let draft = draft.filter(|_| file.index.encodings().is_some());
         if draft.is_none() && file.index.draft.is_some() && o.draft && notes.is_empty() {
-            notes.push("Q4_K と Q6_K の重みでは、ドラフターを使わずに動かします".into());
+            notes.push(
+                "行列の形式がそろっていないモデルなので、ドラフターを使わずに動かします".into(),
+            );
         }
         if o.draft && file.index.draft.is_none() {
             notes.push("このモデルにはドラフターがないため、使わずに動かします".into());
@@ -103,7 +105,8 @@ impl Prepared {
         let config = draft.map(|d| &d.config);
         let shape = Shape::new(model, config, context, o.parallel, o.kv_tokens)?;
         let sizes = Sizes::new(&file.index, draft, shape);
-        let saved = Calibration::path().and_then(|p| Calibration::load(&p, &key(&machine, o)));
+        let saved = Calibration::path(&name(model))
+            .and_then(|p| Calibration::load(&p, &key(&machine, o, model)));
         let calibrated = saved.is_some();
         let calibration = saved.unwrap_or_default();
         let budget = machine.budget(Reserve::default(), o.vram_limit, o.ram_limit);
@@ -182,6 +185,8 @@ impl Prepared {
             copies: p.copies(),
             attn_streamed: p.attn_streamed.clone(),
             draft: p.draft,
+            states: s.sequences,
+            saved_states: p.saved_states,
         };
         let engine = Native::load(&self.file, &native, progress)?;
         let config = Config {
@@ -214,10 +219,20 @@ impl Prepared {
     }
 }
 
+/// 計算の量が同じモデルに、同じ名前を付ける。
+fn name(c: &ModelConfig) -> String {
+    format!("{}-{}x{}", c.arch, c.n_layer(), c.d_model)
+}
+
 /// 較正した値を使い回せる条件。
-fn key(m: &Machine, o: &Options) -> String {
+fn key(m: &Machine, o: &Options, c: &ModelConfig) -> String {
     let gpu = m.gpu.as_ref().map_or("", |g| &g.name);
-    format!("v4 / {gpu} / threads {} / igpu {}", o.threads, !o.no_igpu)
+    format!(
+        "v5 / {} / {gpu} / threads {} / igpu {}",
+        name(c),
+        o.threads,
+        !o.no_igpu
+    )
 }
 
 /// 空きメモリ(VRAM、RAM)のバイト数を調べる関数。
@@ -390,6 +405,9 @@ impl Runtime {
             masks: 0,
             logits: false,
         };
+        if self.engine.limits().states > 0 {
+            self.engine.copy_states(&[[NONE, 0]])?;
+        }
         let before = self.engine.stats()?.step_ns;
         self.engine.run(&step)?;
         Ok((self.engine.stats()?.step_ns - before) as f64 / 1e9)
@@ -445,8 +463,12 @@ impl Runtime {
             .collect();
         self.engine.set_places(&start)?;
         let p = &self.prepared;
-        let c = Calibration::measured(key(&p.machine, &p.options), &samples, &p.calibration)?;
-        if let Some(path) = Calibration::path() {
+        let c = Calibration::measured(
+            key(&p.machine, &p.options, &p.file.index.model),
+            &samples,
+            &p.calibration,
+        )?;
+        if let Some(path) = Calibration::path(&name(&p.file.index.model)) {
             c.save(&path)?;
         }
         self.prepared.calibration = c;

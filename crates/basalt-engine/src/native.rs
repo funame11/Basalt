@@ -2,8 +2,8 @@
 
 use crate::ffi::{self, Api};
 use crate::{
-    Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, Output, SeqView,
-    Stats, Step, StepResult, Ticket, check, check_seq,
+    Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, NONE, Output,
+    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_states,
 };
 use basalt_core::{
     DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, Structure, TensorRole,
@@ -34,6 +34,9 @@ pub struct NativeConfig {
     /// Attention の重みを転送する層。
     pub attn_streamed: Vec<bool>,
     pub draft: bool,
+    /// 線形 Attention の状態を、VRAM と RAM に置く数。線形 Attention のないモデルでは使わない。
+    pub states: u32,
+    pub saved_states: u32,
 }
 
 /// 起動後に分かる値。
@@ -141,6 +144,17 @@ fn features(s: &Structure, blocks: bool) -> u32 {
     .sum()
 }
 
+fn abi_encoding(e: Encoding) -> Option<u32> {
+    match e {
+        Encoding::F32 => Some(ffi::ENC_F32),
+        Encoding::Int4Group => Some(ffi::ENC_INT4_GROUP),
+        Encoding::Bf16 => Some(ffi::ENC_BF16),
+        Encoding::Q4K => Some(ffi::ENC_Q4_K),
+        Encoding::Q6K => Some(ffi::ENC_Q6_K),
+        Encoding::F16 | Encoding::Q80 => None,
+    }
+}
+
 fn text(s: &[c_char]) -> String {
     let b: Vec<u8> = s.iter().map(|&c| c as u8).take_while(|&c| c != 0).collect();
     String::from_utf8_lossy(&b).into_owned()
@@ -178,7 +192,15 @@ impl Native {
     pub fn load(d: &Dnst, c: &NativeConfig, progress: &mut dyn FnMut(u64)) -> Result<Self> {
         let m = &d.index.model;
         let draft = d.index.draft.as_ref().filter(|_| c.draft);
-        let mut n = Self::create(m, draft.map(|d| &d.config), c, d.index.block_weights())?;
+        let draft_encoding = match draft {
+            Some(d) => Some(
+                d.encoding()
+                    .ok_or_else(|| Error::unsupported("行列の形式がそろっていないドラフター"))?,
+            ),
+            None => None,
+        };
+        let drafter = draft.map(|d| &d.config).zip(draft_encoding);
+        let mut n = Self::create(m, drafter, c, d.index.encodings())?;
         for t in &d.index.tensors {
             let role = TensorRole::parse(&t.name)
                 .ok_or_else(|| Error::unsupported(format!("テンソル {}", t.name)))?;
@@ -200,15 +222,19 @@ impl Native {
 
     fn create(
         m: &ModelConfig,
-        d: Option<&DraftConfig>,
+        d: Option<(&DraftConfig, Encoding)>,
         c: &NativeConfig,
-        blocks: bool,
+        encodings: Option<(Encoding, Encoding)>,
     ) -> Result<Self> {
         let n = m.layers.len();
         if [c.places.len(), c.copies.len(), c.attn_streamed.len()] != [n; 3] {
             return Err(Error::invalid("担当の数が層数と一致しません"));
         }
         let (lib, api) = open()?;
+        let (states, saved_states) = match m.linear {
+            Some(_) => (c.states, c.saved_states),
+            None => (0, 0),
+        };
         let layers: Vec<_> = (0..n)
             .map(|i| ffi::Layer {
                 ffn_place: c.places[i],
@@ -216,9 +242,10 @@ impl Native {
                 attn_place: c.attn_streamed[i].into(),
                 window: m.layers[i].window.unwrap_or(0),
                 rope_theta: m.layers[i].rope_theta.unwrap_or(0.0),
+                linear: m.layers[i].linear.into(),
             })
             .collect();
-        let draft = d.map(|d| ffi::DraftConfig {
+        let draft = d.map(|(d, encoding)| ffi::DraftConfig {
             n_layer: d.n_layer,
             d_ff: d.d_ff,
             n_head: d.n_head,
@@ -233,8 +260,13 @@ impl Native {
             n_targets: d.target_layers.len() as u32,
             rope_theta: d.rope_theta,
             norm_eps: d.norm_eps,
+            matrix_encoding: abi_encoding(encoding).unwrap_or(ffi::NONE),
+            reserved: 0,
             targets: d.target_layers.as_ptr(),
         });
+        let d = d.map(|d| d.0);
+        // 形式がそろっていなければ、エンジンは行列ごとの形式を見る
+        let same = |e: Option<Encoding>| e.map_or(Some(0), abi_encoding).unwrap_or(ffi::NONE);
         let config = ffi::Config {
             struct_size: size_of::<ffi::Config>() as u32,
             n_layer: m.n_layer(),
@@ -256,8 +288,8 @@ impl Native {
             post_norm_eps: m.post_norm_eps,
             logit_scale: m.logit_scale,
             logit_softcap: m.logit_softcap.unwrap_or(0.0),
-            features: features(&m.structure, blocks),
-            reserved: 0,
+            features: features(&m.structure, encodings.is_none()),
+            matrix_encoding: same(encodings.map(|e| e.0)),
             vram_budget: c.vram_budget,
             pinned_budget: c.pinned_budget,
             layers: layers.as_ptr(),
@@ -266,6 +298,14 @@ impl Native {
                 true => std::ptr::null(),
                 false => m.rope_factors.as_ptr(),
             },
+            head_encoding: same(encodings.map(|e| e.1)),
+            rope_dims: m.rope_dims.unwrap_or(0),
+            linear_heads: m.linear.map_or(0, |l| l.heads),
+            linear_key_heads: m.linear.map_or(0, |l| l.key_heads),
+            linear_kernel: m.linear.map_or(0, |l| l.kernel),
+            states,
+            saved_states,
+            reserved: 0,
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
         let limits = Limits {
@@ -277,6 +317,8 @@ impl Native {
             global_blocks: c.global_blocks,
             local_blocks: c.local_blocks,
             window: windows.chain(d.map(|d| d.window)).max().unwrap_or(0),
+            states,
+            saved_states,
             draft: d.map(|d| DraftLimits {
                 depth: d.block - 1,
                 top_k: d.top_k,
@@ -320,21 +362,14 @@ impl Native {
         t: &Entry,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
-        let encoding = match t.encoding {
-            Encoding::F32 => ffi::ENC_F32,
-            Encoding::Int4Group => ffi::ENC_INT4_GROUP,
-            Encoding::Bf16 => ffi::ENC_BF16,
-            Encoding::Q4K => ffi::ENC_Q4_K,
-            Encoding::Q6K => ffi::ENC_Q6_K,
-            e => {
-                return Err(Error::unsupported(format!(
-                    "{} の形式 {}(計算できるのは {}、Q4_K、Q6_K だけです)",
-                    t.name,
-                    e.name(),
-                    Encoding::Int4Group.name()
-                )));
-            }
-        };
+        let encoding = abi_encoding(t.encoding).ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} の形式 {}(計算できるのは {}、Q4_K、Q6_K だけです)",
+                t.name,
+                t.encoding.name(),
+                Encoding::Int4Group.name()
+            ))
+        })?;
         let desc = ffi::Tensor {
             kind,
             layer: layer.unwrap_or(ffi::NO_LAYER),
@@ -398,6 +433,8 @@ fn seq(s: &SeqView) -> ffi::Seq {
         local_blocks: s.local.as_ptr(),
         n_blocks: s.global.len() as u32,
         length: s.length,
+        state: s.state,
+        reserved: 0,
     }
 }
 
@@ -473,7 +510,7 @@ impl Backend for Native {
 
     fn commit(&mut self, ticket: Ticket, commits: &[Commit]) -> Result<()> {
         for c in commits {
-            check_seq(&c.seq, c.seq.length + c.tokens.len() as u32, self.limits)?;
+            check_commit(c, self.limits)?;
         }
         let v: Vec<_> = commits
             .iter()
@@ -481,6 +518,8 @@ impl Backend for Native {
                 seq: seq(&c.seq),
                 tokens: c.tokens.as_ptr(),
                 n_tokens: c.tokens.len() as u32,
+                save_at: c.save.map_or(0, |s| s.at),
+                save_to: c.save.map_or(NONE, |s| s.to),
                 reserved: 0,
             })
             .collect();
@@ -535,6 +574,13 @@ impl Backend for Native {
                 local.len() as u32,
             )
         })
+    }
+
+    fn copy_states(&mut self, pairs: &[[u32; 2]]) -> Result<()> {
+        check_states(pairs, self.limits)?;
+        let p = pairs.as_flattened();
+        // SAFETY: 組の数だけの大きさがある。
+        self.ok(unsafe { (self.h.api.state_copy)(self.h.e, p.as_ptr(), pairs.len() as u32) })
     }
 
     fn set_places(&mut self, places: &[u32]) -> Result<()> {
