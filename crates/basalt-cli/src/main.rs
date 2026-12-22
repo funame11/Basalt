@@ -1,6 +1,9 @@
 //! `basalt` コマンド。
 
+mod chat;
+mod doctor;
 mod model;
+mod open;
 
 use basalt_core::Error;
 use clap::{Parser, Subcommand};
@@ -19,12 +22,21 @@ enum Command {
     Convert(model::Convert),
     /// .dnst の構造、精度、容量を表示する
     Inspect(model::Inspect),
+    /// モデルと対話する。--prompt を付けると 1 回だけ答える
+    Run(chat::Run),
+    /// 決まった 8 つの質問で速度を測る(docs/BASELINE.md と同じ条件)
+    Bench(chat::Bench),
+    /// この PC の環境と、モデルの配置計画を表示する
+    Doctor(doctor::Doctor),
 }
 
 fn main() -> ExitCode {
     let r = match Cli::parse().command {
         Command::Convert(a) => model::convert(a),
         Command::Inspect(a) => model::inspect(a),
+        Command::Run(a) => chat::run(a),
+        Command::Bench(a) => chat::bench(a),
+        Command::Doctor(a) => doctor::doctor(a),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

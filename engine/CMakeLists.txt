@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 4.0)
+# RTX 20、30、40、50 シリーズ
+set(CMAKE_CUDA_ARCHITECTURES 75 86 89 120 CACHE STRING "対象の GPU")
 project(basalt_engine VERSION 0.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -7,18 +9,41 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+find_package(CUDAToolkit REQUIRED)
 
 if(MSVC)
   # 日本語 Windows では、CUDA のヘッダーが既定の文字コードで読めない(docs/SETUP.md)。
-  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8>" "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>")
+  # CUB は、規格に沿ったプリプロセッサを求める。
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus>")
+  add_compile_definitions(NOMINMAX)
+endif()
+
+# テストからも内部の関数を呼べるよう、まずオブジェクトとしてまとめる。
+add_library(engine_objects OBJECT src/cpu.cpp src/engine.cpp src/gpu.cu src/host.cpp src/igpu.cpp)
+target_include_directories(engine_objects PUBLIC include src)
+target_compile_definitions(engine_objects PRIVATE CL_TARGET_OPENCL_VERSION=300 PUBLIC BASALT_BUILDING_ENGINE)
+# 積和への自動の縮約を止め、計算の順序と丸めを固定する(docs/NUMERICS.md)。
+target_compile_options(engine_objects PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>"
+  "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4;/WX;/wd4324>"
+  "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wall;-Wextra;-Werror;-ffp-contract=off>")
+if(MSVC)
+  set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+else()
+  set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+endif()
+target_link_libraries(engine_objects PUBLIC CUDA::cudart_static CUDA::OpenCL)
+if(WIN32)
+  # OpenCL のない PC でも起動できるようにする。
+  target_link_libraries(engine_objects PUBLIC delayimp)
+  target_link_options(engine_objects PUBLIC /DELAYLOAD:OpenCL.dll)
 endif()
 
 add_library(basalt_engine SHARED src/abi.cpp)
+target_link_libraries(basalt_engine PRIVATE engine_objects)
 target_include_directories(basalt_engine PUBLIC include)
-target_compile_definitions(basalt_engine PRIVATE BASALT_BUILDING_ENGINE)
-target_compile_options(basalt_engine PRIVATE
-  "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4;/WX>"
-  "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wall;-Wextra;-Werror>")
 
 option(BASALT_BUILD_TESTS "テストをビルドする" ON)
 if(BASALT_BUILD_TESTS)
@@ -33,11 +58,8 @@ if(BASALT_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
 
-  add_executable(basalt_engine_tests tests/abi_test.cpp)
-  target_link_libraries(basalt_engine_tests PRIVATE basalt_engine GTest::gtest_main)
-  if(WIN32)
-    add_custom_command(TARGET basalt_engine_tests POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:basalt_engine> $<TARGET_FILE_DIR:basalt_engine_tests>)
-  endif()
-  gtest_discover_tests(basalt_engine_tests)
+  add_executable(basalt_engine_tests src/abi.cpp tests/engine_test.cpp tests/kernel_test.cpp)
+  target_link_libraries(basalt_engine_tests PRIVATE engine_objects GTest::gtest_main)
+  target_compile_options(basalt_engine_tests PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W3>")
+  gtest_discover_tests(basalt_engine_tests DISCOVERY_TIMEOUT 60 PROPERTIES RUN_SERIAL ON)
 endif()

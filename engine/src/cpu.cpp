@@ -1,0 +1,215 @@
+// FFN の CPU カーネル。計算の順序は docs/NUMERICS.md で決めている。
+// このファイルだけを AVX2 向けにコンパイルする。AVX-VNNI の命令は、対応を確かめた場合だけ通る。
+#include "cpu.hpp"
+
+#include <immintrin.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <utility>
+#include <vector>
+#ifdef _MSC_VER
+#  include <intrin.h>
+#else
+#  include <cpuid.h>
+#endif
+
+namespace basalt {
+namespace {
+
+std::array<int, 4> cpuid(int leaf, int sub) {
+  std::array<int, 4> r{};
+#ifdef _MSC_VER
+  __cpuidex(r.data(), leaf, sub);
+#else
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  __get_cpuid_count(leaf, sub, &a, &b, &c, &d);
+  r = {int(a), int(b), int(c), int(d)};
+#endif
+  return r;
+}
+
+// 1 行と N 本(1〜8)の活性値の積。x は先頭のトークンを指す。
+template <bool VNNI, int N>
+__m256 row_kernel(const uint8_t* w, const float* scale, const float* min, int G, int T, const int8_t* x,
+                  const float* sum, const float* xs) {
+  const __m256i mask = _mm256_set1_epi8(15);
+  __m256 acc = _mm256_setzero_ps();
+  for (int g = 0; g < G; ++g, w += 128, x += size_t(T) * GROUP, sum += T, xs += T) {
+    // 行は RAM 上で連続している。8 群先を読んでおく
+    _mm_prefetch(reinterpret_cast<const char*>(w + 1024), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(w + 1088), _MM_HINT_T0);
+    __m256i s0 = _mm256_setzero_si256(), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+    for (int k = 0; k < 4; ++k) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k * 32));
+      const __m256i lo = _mm256_and_si256(v, mask), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+      const auto one = [&](__m256i& s, int j) {
+        const auto* p = reinterpret_cast<const __m256i*>(x + j * GROUP + k * 64);
+        const __m256i a = _mm256_loadu_si256(p), b = _mm256_loadu_si256(p + 1);
+        if constexpr (VNNI) {
+          s = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(s, lo, a), hi, b);
+        } else {
+          // 16 ビットのまま 1 群を足しても 8 * 2 * 15 * 127 = 30480 で、あふれない
+          s = _mm256_add_epi16(s, _mm256_add_epi16(_mm256_maddubs_epi16(lo, a), _mm256_maddubs_epi16(hi, b)));
+        }
+      };
+      one(s0, 0);
+      if constexpr (N > 1) one(s1, 1);
+      if constexpr (N > 2) one(s2, 2);
+      if constexpr (N > 3) one(s3, 3);
+      if constexpr (N > 4) one(s4, 4);
+      if constexpr (N > 5) one(s5, 5);
+      if constexpr (N > 6) one(s6, 6);
+      if constexpr (N > 7) one(s7, 7);
+    }
+    if constexpr (!VNNI) {
+      const __m256i ones = _mm256_set1_epi16(1);
+      for (__m256i* s : {&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7}) *s = _mm256_madd_epi16(*s, ones);
+    }
+    const __m256i t0 = _mm256_hadd_epi32(_mm256_hadd_epi32(s0, s1), _mm256_hadd_epi32(s2, s3));
+    const __m256i t1 = _mm256_hadd_epi32(_mm256_hadd_epi32(s4, s5), _mm256_hadd_epi32(s6, s7));
+    const __m256i s = _mm256_add_epi32(_mm256_permute2x128_si256(t0, t1, 0x20), _mm256_permute2x128_si256(t0, t1, 0x31));
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(s), _mm256_loadu_ps(xs)), _mm256_broadcast_ss(scale + g), acc);
+    acc = _mm256_fnmadd_ps(_mm256_loadu_ps(sum), _mm256_broadcast_ss(min + g), acc);
+  }
+  return acc;
+}
+
+using Kernel = decltype(&row_kernel<true, 1>);
+template <bool VNNI, int... I>
+constexpr std::array<Kernel, 8> kernels(std::integer_sequence<int, I...>) {
+  return {row_kernel<VNNI, I + 1>...};
+}
+constexpr auto SEQ = std::make_integer_sequence<int, 8>{};
+constexpr std::array<Kernel, 8> KERNELS[2] = {kernels<false>(SEQ), kernels<true>(SEQ)};
+
+// 1 行分の係数を単精度にする。
+void row_aux(const Mat& m, int row, float* scale, float* min) {
+  const int G = m.groups();
+  const uint8_t *a = m.aux + size_t(row) * G * 4, *b = m.mul + size_t(row) * G;
+  for (int g = 0; g < G; ++g) {
+    int32_t pair;
+    std::memcpy(&pair, a + g * 4, 4);
+    const __m128 f = _mm_cvtph_ps(_mm_cvtsi32_si128(pair));
+    scale[g] = _mm_cvtss_f32(f);
+    min[g] = _mm_cvtss_f32(_mm_movehdup_ps(f)) * float(b[g]);
+  }
+}
+
+__m256 exp8(__m256 x) {
+  x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.f)), _mm256_set1_ps(87.f));
+  const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(1.42860677e-6f), _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693145752f), x));
+  __m256 p = _mm256_set1_ps(1.f / 720);
+  for (float c : {1.f / 120, 1.f / 24, 1.f / 6, .5f, 1.f, 1.f}) p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
+  const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+  return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+
+}  // namespace
+
+bool cpu_supported() {
+  const auto a = cpuid(1, 0), b = cpuid(7, 0);
+  const int need = 1 << 12 | 1 << 27 | 1 << 28 | 1 << 29;  // FMA、OSXSAVE、AVX、F16C
+  return (a[2] & need) == need && (b[1] >> 5 & 1) && (_xgetbv(0) & 6) == 6;
+}
+bool cpu_has_vnni() { return cpu_supported() && cpuid(7, 0)[0] >= 1 && (cpuid(7, 1)[0] >> 4 & 1); }
+
+void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, bool vnni) {
+  const int G = m.groups();
+  thread_local std::vector<float> aux;
+  aux.resize(size_t(G) * 2);
+  float *scale = aux.data(), *min = scale + G;
+  for (int r = r0; r < r1; ++r) {
+    row_aux(m, r, scale, min);
+    const uint8_t* w = m.codes + size_t(r) * G * 128;
+    float* o = out + size_t(r) * T;
+    for (int t = 0; t < T; t += 8) {
+      const int n = std::min(8, T - t);
+      const __m256 v = KERNELS[vnni][n - 1](w, scale, min, G, T, x.q + size_t(t) * GROUP, x.sum + t, x.scale + t);
+      if (n == 8) {
+        _mm256_storeu_ps(o + t, v);
+      } else {
+        alignas(32) float b[8];
+        _mm256_store_ps(b, v);
+        std::memcpy(o + t, b, size_t(n) * 4);
+      }
+    }
+  }
+}
+
+void cpu_swiglu(size_t n, const float* g, const float* u, float* p) {
+  const __m256 one = _mm256_set1_ps(1.f), sign = _mm256_set1_ps(-0.f);
+  for (size_t i = 0; i < n; i += 8) {
+    const __m256 x = _mm256_loadu_ps(g + i);
+    const __m256 s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_xor_ps(x, sign))));
+    _mm256_storeu_ps(p + i, _mm256_mul_ps(s, _mm256_loadu_ps(u + i)));
+  }
+}
+
+void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x) {
+  alignas(32) float v[GROUP];
+  const __m256 abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  for (int g = g0; g < g1; ++g)
+    for (int t = 0; t < T; ++t) {
+      const float* src = p + size_t(g) * GROUP * T + t;
+      for (int i = 0; i < GROUP; ++i) v[i] = src[size_t(i) * T];
+      __m256 a = _mm256_set1_ps(1e-20f);
+      for (int i = 0; i < GROUP; i += 8) a = _mm256_max_ps(a, _mm256_and_ps(_mm256_load_ps(v + i), abs));
+      alignas(32) float peak[8];
+      _mm256_store_ps(peak, a);
+      const float m = *std::max_element(peak, peak + 8), xs = m / 127.f;
+      const __m256 inv = _mm256_set1_ps(127.f / m);
+      __m256i sum = _mm256_setzero_si256();
+      int8_t* q = x.q + (size_t(g) * T + t) * GROUP;
+      for (int i = 0; i < GROUP; i += 32) {
+        __m256i r[4];
+        for (int k = 0; k < 4; ++k) {
+          r[k] = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(v + i + k * 8), inv));
+          sum = _mm256_add_epi32(sum, r[k]);
+        }
+        const __m256i b = _mm256_packs_epi16(_mm256_packs_epi32(r[0], r[1]), _mm256_packs_epi32(r[2], r[3]));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + i), _mm256_permutevar8x32_epi32(b, order));
+      }
+      alignas(32) int32_t s[8];
+      _mm256_store_si256(reinterpret_cast<__m256i*>(s), sum);
+      int total = 0;
+      for (int k : s) total += k;
+      x.scale[size_t(g) * T + t] = xs;
+      x.sum[size_t(g) * T + t] = float(total) * xs;
+    }
+}
+
+void cpu_embed(const Mat& m, int row, float eps, float* out, int stride) {
+  const int G = m.groups();
+  std::vector<float> aux(size_t(G) * 2), v(size_t(m.cols));
+  row_aux(m, row, aux.data(), aux.data() + G);
+  double s = 0;
+  for (int i = 0; i < m.cols; ++i) {
+    const int g = i / GROUP, e = i % GROUP;
+    const uint8_t b = m.codes[(size_t(row) * G + g) * 128 + e / 64 * 32 + e % 32];
+    v[i] = aux[g] * float(e % 64 < 32 ? b & 15 : b >> 4) - aux[G + g];
+    s += double(v[i]) * v[i];
+  }
+  const auto r = float(1 / std::sqrt(s / m.cols + eps));
+  for (int i = 0; i < m.cols; ++i) out[size_t(i) * stride] = v[i] * r;
+}
+
+void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
+  const int G = src.groups();
+  for (int b = r0 / 32; b < r1 / 32; ++b)
+    for (int g = 0; g < G; ++g) {
+      const size_t d = (size_t(b) + at / 32) * G + g;
+      for (int r = 0; r < 32; ++r) {
+        const size_t s = size_t(b * 32 + r) * G + g;
+        for (int u = 0; u < 8; ++u) std::memcpy(dst.codes + ((d * 8 + u) * 32 + r) * 16, src.codes + s * 128 + u * 16, 16);
+        std::memcpy(dst.aux + (d * 32 + r) * 4, src.aux + s * 4, 4);
+        dst.mul[d * 32 + r] = src.mul[s];
+      }
+    }
+}
+
+}  // namespace basalt

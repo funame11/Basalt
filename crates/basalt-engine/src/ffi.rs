@@ -127,6 +127,48 @@ pub struct Stats {
     pub igpu_share: [f32; 2],
 }
 
+impl Stats {
+    /// `before` からの増分。割合は現在の値。
+    pub fn since(&self, b: &Self) -> Self {
+        Self {
+            steps: self.steps - b.steps,
+            tokens: self.tokens - b.tokens,
+            step_ns: self.step_ns - b.step_ns,
+            gpu_busy_ns: self.gpu_busy_ns - b.gpu_busy_ns,
+            gpu_wait_ns: self.gpu_wait_ns - b.gpu_wait_ns,
+            ram_ns: self.ram_ns - b.ram_ns,
+            ram_bytes: self.ram_bytes - b.ram_bytes,
+            cpu_bytes: self.cpu_bytes - b.cpu_bytes,
+            igpu_bytes: self.igpu_bytes - b.igpu_bytes,
+            copy_ns: self.copy_ns - b.copy_ns,
+            copy_bytes: self.copy_bytes - b.copy_bytes,
+            resident_bytes: self.resident_bytes - b.resident_bytes,
+            streamed_bytes: self.streamed_bytes - b.streamed_bytes,
+            igpu_share: self.igpu_share,
+        }
+    }
+
+    /// PCIe の実効利用率。転送量 ÷(実測上限帯域 × 経過時間)。
+    pub fn pcie_utilization(&self, peak: f64) -> f64 {
+        ratio(self.copy_bytes as f64, peak * self.step_ns as f64 / 1e9)
+    }
+
+    /// GPU が計算していた時間の割合。
+    pub fn gpu_utilization(&self) -> f64 {
+        ratio(self.gpu_busy_ns as f64, self.step_ns as f64)
+    }
+
+    /// FFN の重みのうち、VRAM に常駐する層で済んだ割合。
+    pub fn tier3_hit_rate(&self) -> f64 {
+        let all = self.resident_bytes + self.streamed_bytes + self.ram_bytes;
+        ratio(self.resident_bytes as f64, all as f64)
+    }
+}
+
+fn ratio(a: f64, b: f64) -> f64 {
+    if b > 0.0 { a / b } else { 0.0 }
+}
+
 /// RAM 側の 1 層の時刻。ステップの開始からのナノ秒。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
