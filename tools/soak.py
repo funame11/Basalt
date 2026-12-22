@@ -1,14 +1,17 @@
 """起動中の `basalt serve` に混ざった負荷をかけ続け、漏れ、停止、減速がないことを確かめる。
 
-    uv run --no-project --python 3.12 --with psutil tools/soak.py --minutes 30 [--connections 8] [--drop 0.7] [--pid PID] [--log 出力.jsonl]
+    uv run --no-project --python 3.12 --with psutil tools/soak.py --minutes 30 [--connections 8] [--drop 0.7]
+        [--pressure 600] [--pid PID] [--log 出力.jsonl]
 
 - `--drop` の割合の依頼は、ランダムな時点で接続を切る。
+- `--pressure` 秒おきに、別のプロセスが 30 秒間 VRAM の空きを埋める。縮退し、元に戻ることを確かめる。
 - 1 分ごとに、進んだ量、プロセスのメモリ、VRAM を記録する。
 - 始めと終わりに同じ質問をして、答えが変わらないことを確かめる。
 - 最後に、KV の大半が必要な長い入力を送り、使えないブロックが残っていないことを確かめる。
 """
 
 import argparse
+import ctypes
 import http.client
 import json
 import random
@@ -129,6 +132,32 @@ class Load:
         return v["choices"][0]["message"]
 
 
+def hold(seconds):
+    """VRAM の空きを、残り 24 MiB まで埋めて待つ。終わると、確保した分はすべて返る。"""
+    cuda = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+
+    def ok(code):
+        if code:
+            raise RuntimeError(f"CUDA のエラー {code}")
+    device, context = ctypes.c_int(), ctypes.c_void_p()
+    ok(cuda.cuInit(0))
+    ok(cuda.cuDeviceGet(ctypes.byref(device), 0))
+    ok(cuda.cuCtxCreate_v2(ctypes.byref(context), 0, device))
+    end, step = time.time() + seconds, 8 << 20
+    held = 0
+    while time.time() < end:
+        s = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"], capture_output=True, text=True, check=True)
+        if float(s.stdout) <= 24 or held >= 2 << 30:
+            time.sleep(0.5)
+            continue
+        at = ctypes.c_uint64()
+        if cuda.cuMemAlloc_v2(ctypes.byref(at), ctypes.c_size_t(step)):
+            time.sleep(0.5)
+            continue
+        ok(cuda.cuMemsetD8_v2(at, ctypes.c_ubyte(1), ctypes.c_size_t(step)))
+        held += step
+
+
 def vram():
     s = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,temperature.gpu", "--format=csv,noheader,nounits"],
                        capture_output=True, text=True, check=True).stdout
@@ -143,8 +172,12 @@ def main():
     p.add_argument("--drop", type=float, default=0.7)
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--pid", type=int, help="省略すると、basalt という名前のプロセス")
+    p.add_argument("--pressure", type=float, default=0, help="VRAM を埋める間隔(秒)。0 なら埋めない")
+    p.add_argument("--hold", type=float, help="VRAM を埋めるだけの、内部用の指定(秒)")
     p.add_argument("--log", help="1 分ごとの記録の書き出し先")
     a = p.parse_args()
+    if a.hold:
+        return hold(a.hold)
     pids = [a.pid] if a.pid else [q.pid for q in psutil.process_iter(["name"]) if q.info["name"] in ("basalt.exe", "basalt")]
     process = psutil.Process(pids[0])
     load = Load(a)
@@ -169,6 +202,22 @@ def main():
     threads = [threading.Thread(target=load.worker, args=(i,), daemon=True) for i in range(a.connections)]
     for t in threads:
         t.start()
+    peaks = []
+
+    def squeeze():
+        while time.time() + a.pressure + 60 < load.end and not load.errors:
+            time.sleep(a.pressure)
+            h = subprocess.Popen([sys.executable, __file__, "--hold", "30"])
+            top = 0
+            while h.poll() is None:
+                top = max(top, load.metrics()["basalt_pressure_level"])
+                time.sleep(0.5)
+            peaks.append((h.returncode, top))
+            print("VRAM を埋めた: 縮退の段階の最大", top, flush=True)
+
+    presser = threading.Thread(target=squeeze, daemon=True)
+    if a.pressure:
+        presser.start()
     while any(t.is_alive() for t in threads):
         sample()
         until = time.time() + min(60, a.minutes * 15)
@@ -183,6 +232,15 @@ def main():
         if time.time() > limit:
             sys.exit("失敗: 接続がないのに、進行中の依頼が残っている")
         time.sleep(0.2)
+    if a.pressure:
+        presser.join()
+        if not peaks or any(code or top < 1 for code, top in peaks):
+            sys.exit(f"失敗: VRAM を埋めても縮退しなかった {peaks}")
+        limit = time.time() + 120
+        while load.metrics()["basalt_pressure_level"] > 0:
+            if time.time() > limit:
+                sys.exit("失敗: 空きが戻っても、縮退したままになっている")
+            time.sleep(1)
     sample()
     if load.fixed() != before:
         sys.exit("失敗: 同じ質問の答えが変わった")
