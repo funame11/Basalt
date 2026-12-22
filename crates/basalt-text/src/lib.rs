@@ -1,9 +1,11 @@
-//! トークナイズ、チャットテンプレート、出力の区切りの解釈。文法制約は Phase 3 で加える。
+//! トークナイズ、チャットテンプレート、出力の区切りの解釈、文法による制約。
 
 pub mod channel;
 pub mod chat;
+pub mod grammar;
 pub mod tokenizer;
 
 pub use channel::{Channel, Channels, Piece};
 pub use chat::ChatTemplate;
+pub use grammar::{Grammar, Grammars, Rules};
 pub use tokenizer::{Decoder, Tokenizer};

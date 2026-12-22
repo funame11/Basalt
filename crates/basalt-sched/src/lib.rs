@@ -1,5 +1,6 @@
 //! 推論の進行。複数のリクエストの相乗り、投機、KV の管理、縮退を行う。
 
+pub mod constraint;
 pub mod kv;
 pub mod pressure;
 pub mod runtime;
@@ -8,6 +9,7 @@ pub mod spec;
 pub mod timing;
 pub mod tuner;
 
+pub use constraint::Constraint;
 pub use runtime::{Options, Prepared, Runtime, Timing};
 pub use sched::{
     Canceller, Config, Counters, Event, Id, Params, Request, Scheduler, Speculation, Stop, Summary,
