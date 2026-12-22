@@ -1,7 +1,9 @@
 //! `.dnst` v1 の読み書き。形式の定義は docs/FORMAT.md にある。
 
 use crate::tokenizer::TokenizerSpec;
-use basalt_core::{DraftConfig, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole};
+use basalt_core::{
+    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::File;
@@ -49,6 +51,32 @@ pub struct Draft {
     pub tensors: Vec<Entry>,
 }
 
+impl Draft {
+    /// 本体と組み合わせて計算できるかを確かめる。できなくても、本体だけなら動かせる。
+    pub fn check(&self, c: &ModelConfig) -> Result<()> {
+        self.config.check_target(c)?;
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.tensors {
+            let role = DraftKind::parse(&t.name)
+                .filter(|(_, l)| l.is_none_or(|l| l < self.config.n_layer))
+                .ok_or_else(|| Error::unsupported(format!("ドラフターのテンソル {}", t.name)))?;
+            if (t.rows, t.cols) != self.config.shape(role.0) {
+                return Err(Error::format(format!(
+                    "ドラフターのテンソル {} の寸法が不正です",
+                    t.name
+                )));
+            }
+            seen.insert(role);
+        }
+        let layers = self.config.n_layer as usize;
+        let each = DraftKind::ALL.iter().filter(|k| k.0.per_layer()).count();
+        if seen.len() != DraftKind::ALL.len() - each + layers * each {
+            return Err(Error::format("ドラフターのテンソルが足りません"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Index {
     pub name: String,
@@ -91,9 +119,6 @@ impl Index {
                     return Err(Error::format(format!("テンソル {name} の寸法が不正です")));
                 }
             }
-        }
-        if let Some(d) = &self.draft {
-            d.config.check_target(&self.model)?;
         }
         for t in self
             .tensors

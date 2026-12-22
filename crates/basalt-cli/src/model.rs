@@ -137,6 +137,9 @@ pub fn inspect(a: Inspect) -> Result<()> {
             dr.config.n_layer, dr.config.block
         );
         line("合計", &dr.tensors.iter().collect::<Vec<_>>());
+        if let Err(e) = dr.check(c) {
+            println!("  このドラフターは使えません({e})");
+        }
     }
     if a.verify {
         let draft = i.draft.iter().flat_map(|d| &d.tensors);

@@ -1,24 +1,37 @@
 //! 共有ライブラリの計算エンジンを使う実装。
 
 use crate::ffi::{self, Api};
-use crate::{Backend, LayerTime, Limits, Output, Stats, Step, StepResult, Ticket, check};
-use basalt_core::{Encoding, Error, ModelConfig, Result, TensorRole};
+use crate::{
+    Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, Output, SeqView,
+    Stats, Step, StepResult, Ticket, check, check_seq,
+};
+use basalt_core::{DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorRole};
 use basalt_format::dnst::{Dnst, Entry};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 起動時に決める設定。担当の値は `basalt_plan::Place` と同じ。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeConfig {
     pub context: u32,
     pub max_batch: u32,
-    pub max_outputs: u32,
+    pub max_picks: u32,
+    pub max_seqs: u32,
+    pub global_blocks: u32,
+    pub local_blocks: u32,
     /// 0 なら自動。
     pub threads: u32,
     pub igpu: bool,
     pub vram_budget: u64,
     pub pinned_budget: u64,
     pub places: Vec<u32>,
+    /// 層ごとの、FFN の重みを置いておく場所(1 << 担当 のビット)。
+    pub copies: Vec<u32>,
+    /// Attention の重みを転送する層。
+    pub attn_streamed: Vec<bool>,
+    pub draft: bool,
 }
 
 /// 起動後に分かる値。
@@ -38,26 +51,53 @@ pub struct Info {
     pub avx_vnni: bool,
 }
 
-pub struct Native {
+/// 計算エンジン本体。別のスレッドから取り消せるよう、共有して持つ。
+struct Handle {
     e: *mut ffi::Engine,
     api: Api,
-    limits: Limits,
-    length: u32,
-    pending: Option<Pending>,
+    /// 計算中のステップの番号。なければ 0。
+    running: AtomicU64,
     // api の関数より後に解放されるよう、最後に置く
     _lib: libloading::Library,
+}
+
+// SAFETY: エンジンは特定のスレッドに結び付かず、内部で排他する。取り消し以外を同時に呼ばないことは、
+// Native の &mut self が保証する。
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Interrupt for Handle {
+    fn interrupt(&self) {
+        let t = self.running.load(Ordering::Acquire);
+        if t != 0 {
+            // SAFETY: e は有効。すでに終わったステップの番号は、エンジンが断る。
+            unsafe { (self.api.cancel)(self.e, t) };
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.e.is_null() {
+            // SAFETY: create が返したポインタを 1 度だけ渡す。
+            unsafe { (self.api.destroy)(self.e) }
+        }
+    }
+}
+
+pub struct Native {
+    h: Arc<Handle>,
+    limits: Limits,
+    pending: Option<Pending>,
 }
 
 #[derive(Clone, Copy)]
 struct Pending {
     ticket: Ticket,
-    outputs: usize,
+    picks: usize,
     logits: bool,
     needs_mask: bool,
 }
-
-// SAFETY: エンジンは特定のスレッドに結び付かない。同時に呼ばないことは &mut self が保証する。
-unsafe impl Send for Native {}
 
 const LIB: &str = if cfg!(windows) {
     "basalt_engine.dll"
@@ -121,33 +161,59 @@ impl Native {
     /// エンジンを作り、`.dnst` の重みを読み込む。`progress` には読み込んだバイト数を渡す。
     pub fn load(d: &Dnst, c: &NativeConfig, progress: &mut dyn FnMut(u64)) -> Result<Self> {
         let m = &d.index.model;
-        let mut n = Self::create(m, c)?;
+        let draft = d.index.draft.as_ref().filter(|_| c.draft);
+        let mut n = Self::create(m, draft.map(|d| &d.config), c)?;
         for t in &d.index.tensors {
             let role = TensorRole::parse(&t.name)
                 .ok_or_else(|| Error::unsupported(format!("テンソル {}", t.name)))?;
-            n.tensor(role, t, |b| d.read_into(&t.name, &t.blob, b))?;
+            let id = (role.kind as u32, role.layer, false);
+            n.tensor(id, t, |b| d.read_into(&t.name, &t.blob, b))?;
+            progress(t.blob.len);
+        }
+        for t in draft.iter().flat_map(|d| &d.tensors) {
+            let (kind, layer) = DraftKind::parse(&t.name)
+                .ok_or_else(|| Error::unsupported(format!("ドラフターのテンソル {}", t.name)))?;
+            let id = (kind as u32, layer, true);
+            n.tensor(id, t, |b| d.read_into(&t.name, &t.blob, b))?;
             progress(t.blob.len);
         }
         // SAFETY: e は有効。
-        n.ok(unsafe { (n.api.ready)(n.e) })?;
+        n.ok(unsafe { (n.h.api.ready)(n.h.e) })?;
         Ok(n)
     }
 
-    fn create(m: &ModelConfig, c: &NativeConfig) -> Result<Self> {
-        if c.places.len() != m.layers.len() {
+    fn create(m: &ModelConfig, d: Option<&DraftConfig>, c: &NativeConfig) -> Result<Self> {
+        let n = m.layers.len();
+        if [c.places.len(), c.copies.len(), c.attn_streamed.len()] != [n; 3] {
             return Err(Error::invalid("担当の数が層数と一致しません"));
         }
         let (lib, api) = open()?;
-        let layers: Vec<_> = m
-            .layers
-            .iter()
-            .zip(&c.places)
-            .map(|(l, &place)| ffi::Layer {
-                place,
-                window: l.window.unwrap_or(0),
-                rope_theta: l.rope_theta.unwrap_or(0.0),
+        let layers: Vec<_> = (0..n)
+            .map(|i| ffi::Layer {
+                ffn_place: c.places[i],
+                ffn_copies: c.copies[i],
+                attn_place: c.attn_streamed[i].into(),
+                window: m.layers[i].window.unwrap_or(0),
+                rope_theta: m.layers[i].rope_theta.unwrap_or(0.0),
             })
             .collect();
+        let draft = d.map(|d| ffi::DraftConfig {
+            n_layer: d.n_layer,
+            d_ff: d.d_ff,
+            n_head: d.n_head,
+            n_kv_head: d.n_kv_head,
+            block: d.block,
+            top_k: d.top_k,
+            rank: d.rank,
+            conv_kernel: d.conv_kernel,
+            conv_group: d.conv_group,
+            window: d.window,
+            mask_token: d.mask_token,
+            n_targets: d.target_layers.len() as u32,
+            rope_theta: d.rope_theta,
+            norm_eps: d.norm_eps,
+            targets: d.target_layers.as_ptr(),
+        });
         let config = ffi::Config {
             struct_size: size_of::<ffi::Config>() as u32,
             n_layer: m.n_layer(),
@@ -159,35 +225,50 @@ impl Native {
             vocab: m.vocab,
             context: c.context,
             max_batch: c.max_batch,
-            max_outputs: c.max_outputs,
+            max_picks: c.max_picks,
+            max_seqs: c.max_seqs,
+            global_blocks: c.global_blocks,
+            local_blocks: c.local_blocks,
             threads: c.threads,
             use_igpu: c.igpu.into(),
             norm_eps: m.norm_eps,
             post_norm_eps: m.post_norm_eps,
             logit_scale: m.logit_scale,
             logit_softcap: m.logit_softcap.unwrap_or(0.0),
-            reserved: 0,
             vram_budget: c.vram_budget,
             pinned_budget: c.pinned_budget,
             layers: layers.as_ptr(),
+            draft: draft.as_ref().map_or(std::ptr::null(), |d| d),
         };
-        let mut n = Self {
-            e: std::ptr::null_mut(),
-            api,
-            limits: Limits {
-                vocab: m.vocab,
-                context: c.context,
-                max_batch: c.max_batch,
-                max_outputs: c.max_outputs,
-                window: m.layers.iter().filter_map(|l| l.window).max().unwrap_or(0),
-            },
-            length: 0,
+        let windows = m.layers.iter().filter_map(|l| l.window);
+        let limits = Limits {
+            vocab: m.vocab,
+            context: c.context,
+            max_batch: c.max_batch,
+            max_picks: c.max_picks,
+            max_seqs: c.max_seqs,
+            global_blocks: c.global_blocks,
+            local_blocks: c.local_blocks,
+            window: windows.chain(d.map(|d| d.window)).max().unwrap_or(0),
+            draft: d.map(|d| DraftLimits {
+                depth: d.block - 1,
+                top_k: d.top_k,
+            }),
+        };
+        let mut e = std::ptr::null_mut();
+        // SAFETY: config が指す領域は、呼び出しの間有効。
+        let status = unsafe { (api.create)(&config, &mut e) };
+        let n = Self {
+            h: Arc::new(Handle {
+                e,
+                api,
+                running: AtomicU64::new(0),
+                _lib: lib,
+            }),
+            limits,
             pending: None,
-            _lib: lib,
         };
-        // SAFETY: config と layers は呼び出しの間有効。
-        let s = unsafe { (n.api.create)(&config, &mut n.e) };
-        n.ok(s)?;
+        n.ok(status)?;
         Ok(n)
     }
 
@@ -196,10 +277,11 @@ impl Native {
             return Ok(());
         }
         // SAFETY: 戻り値は 0 終端の文字列で、次の呼び出しまで有効。
-        let m = unsafe { CStr::from_ptr((self.api.last_error)()) };
+        let m = unsafe { CStr::from_ptr((self.h.api.last_error)()) };
         let m = m.to_string_lossy().into_owned();
         Err(match s {
             ffi::UNSUPPORTED => Error::Unsupported(m),
+            ffi::CANCELLED => Error::Cancelled,
             ffi::NO_MEMORY => Error::Engine(format!("メモリを確保できません: {m}")),
             _ => Error::Engine(m),
         })
@@ -207,13 +289,14 @@ impl Native {
 
     fn tensor(
         &mut self,
-        role: TensorRole,
+        (kind, layer, draft): (u32, Option<u32>, bool),
         t: &Entry,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
         let encoding = match t.encoding {
             Encoding::F32 => ffi::ENC_F32,
             Encoding::Int4Group => ffi::ENC_INT4_GROUP,
+            Encoding::Bf16 => ffi::ENC_BF16,
             e => {
                 return Err(Error::unsupported(format!(
                     "{} の形式 {}(計算できるのは {} だけです)",
@@ -224,28 +307,28 @@ impl Native {
             }
         };
         let desc = ffi::Tensor {
-            kind: role.kind as u32,
-            layer: role.layer.unwrap_or(ffi::NO_LAYER),
+            kind,
+            layer: layer.unwrap_or(ffi::NO_LAYER),
             encoding,
             rows: t.rows,
             cols: t.cols,
-            reserved: 0,
+            draft: draft.into(),
             bytes: t.blob.len,
         };
         let mut dst: *mut c_void = std::ptr::null_mut();
         // SAFETY: 引数はすべて有効。成功すれば dst は bytes バイト以上の書き込める領域を指す。
-        self.ok(unsafe { (self.api.tensor_begin)(self.e, &desc, &mut dst) })?;
+        self.ok(unsafe { (self.h.api.tensor_begin)(self.h.e, &desc, &mut dst) })?;
         // SAFETY: 領域は commit まで、このスレッドだけが使う。
         fill(unsafe { std::slice::from_raw_parts_mut(dst.cast(), t.blob.len as usize) })?;
         // SAFETY: e は有効。
-        self.ok(unsafe { (self.api.tensor_commit)(self.e) })
+        self.ok(unsafe { (self.h.api.tensor_commit)(self.h.e) })
     }
 
     pub fn info(&self) -> Result<Info> {
         let mut i = std::mem::MaybeUninit::<ffi::Info>::zeroed();
         // SAFETY: Info は 0 で埋めた状態が有効な値。
         let i = unsafe {
-            self.ok((self.api.info)(self.e, i.as_mut_ptr()))?;
+            self.ok((self.h.api.info)(self.h.e, i.as_mut_ptr()))?;
             i.assume_init()
         };
         Ok(Info {
@@ -266,7 +349,7 @@ impl Native {
     pub fn set_igpu_share(&mut self, share: Option<(f32, f32)>) -> Result<()> {
         let (a, b) = share.unwrap_or((-1.0, -1.0));
         // SAFETY: e は有効。
-        self.ok(unsafe { (self.api.set_igpu_share)(self.e, a, b) })
+        self.ok(unsafe { (self.h.api.set_igpu_share)(self.h.e, a, b) })
     }
 
     /// 直近のステップでの、RAM 側の層ごとの時刻。
@@ -274,9 +357,18 @@ impl Native {
         let mut v = vec![LayerTime::default(); 1024];
         let mut n = 0;
         // SAFETY: v は 1024 個分ある。
-        self.ok(unsafe { (self.api.timeline)(self.e, v.as_mut_ptr(), 1024, &mut n) })?;
+        self.ok(unsafe { (self.h.api.timeline)(self.h.e, v.as_mut_ptr(), 1024, &mut n) })?;
         v.truncate(n as usize);
         Ok(v)
+    }
+}
+
+fn seq(s: &SeqView) -> ffi::Seq {
+    ffi::Seq {
+        global_blocks: s.global.as_ptr(),
+        local_blocks: s.local.as_ptr(),
+        n_blocks: s.global.len() as u32,
+        length: s.length,
     }
 }
 
@@ -289,40 +381,37 @@ impl Backend for Native {
         if self.pending.is_some() {
             return Err(Error::invalid("前のステップが終わっていません"));
         }
-        check(step, self.limits, self.length)?;
-        let s = step.sampling;
+        check(step, self.limits)?;
+        let seqs: Vec<_> = step.seqs.iter().map(seq).collect();
         let c = ffi::Step {
+            seqs: seqs.as_ptr(),
             tokens: step.tokens.as_ptr(),
-            outputs: step.outputs.as_ptr(),
+            picks: step.picks.as_ptr(),
+            n_seqs: seqs.len() as u32,
             n_tokens: step.tokens.len() as u32,
-            n_outputs: step.outputs.len() as u32,
-            position: step.position,
-            flags: if step.masked { ffi::STEP_MASK } else { 0 }
-                | if step.logits { ffi::STEP_LOGITS } else { 0 },
-            sampling: ffi::Sampling {
-                seed: s.seed,
-                temperature: s.temperature,
-                top_p: s.top_p,
-                min_p: s.min_p,
-                top_k: s.top_k,
-            },
+            n_picks: step.picks.len() as u32,
+            n_masks: step.masks,
+            flags: if step.logits { ffi::STEP_LOGITS } else { 0 },
+            reserved: 0,
         };
         let mut t = 0;
-        // SAFETY: エンジンは戻る前にトークン列と位置を写し取る。
-        self.ok(unsafe { (self.api.submit)(self.e, &c, &mut t) })?;
-        self.length = step.position + c.n_tokens;
+        // SAFETY: エンジンは戻る前に、渡した内容をすべて写し取る。
+        self.ok(unsafe { (self.h.api.submit)(self.h.e, &c, &mut t) })?;
+        self.h.running.store(t, Ordering::Release);
         self.pending = Some(Pending {
             ticket: Ticket(t),
-            outputs: step.outputs.len(),
+            picks: step.picks.len(),
             logits: step.logits,
-            needs_mask: step.masked,
+            needs_mask: step.masks > 0,
         });
         Ok(Ticket(t))
     }
 
     fn set_mask(&mut self, ticket: Ticket, bits: &[u32]) -> Result<()> {
         // SAFETY: 長さはエンジンが確かめる。
-        self.ok(unsafe { (self.api.mask)(self.e, ticket.0, bits.as_ptr(), bits.len() as u32) })?;
+        self.ok(unsafe {
+            (self.h.api.mask)(self.h.e, ticket.0, bits.as_ptr(), bits.len() as u32)
+        })?;
         if let Some(p) = &mut self.pending {
             p.needs_mask = false;
         }
@@ -336,40 +425,102 @@ impl Backend for Native {
         if p.needs_mask {
             return Err(Error::invalid("マスクを渡す前に完了を待っています"));
         }
-        let (n, logits) = (p.outputs, p.logits);
+        let logits = if p.logits { p.picks } else { 0 };
         let mut r = StepResult {
-            outputs: vec![Output::default(); n],
-            logits: if logits {
-                vec![0.0; n * self.limits.vocab as usize]
-            } else {
-                Vec::new()
-            },
+            outputs: vec![Output::default(); p.picks],
+            logits: vec![0.0; logits * self.limits.vocab as usize],
         };
-        let to = if logits {
-            r.logits.as_mut_ptr()
-        } else {
-            std::ptr::null_mut()
+        let to = match logits {
+            0 => std::ptr::null_mut(),
+            _ => r.logits.as_mut_ptr(),
         };
         // SAFETY: outputs と logits は、投入時に指定した個数分ある。
-        let s = unsafe { (self.api.wait)(self.e, ticket.0, r.outputs.as_mut_ptr(), to) };
+        let s = unsafe { (self.h.api.wait)(self.h.e, ticket.0, r.outputs.as_mut_ptr(), to) };
+        self.h.running.store(0, Ordering::Release);
         self.pending = None;
         self.ok(s)?;
         Ok(r)
     }
 
+    fn commit(&mut self, ticket: Ticket, commits: &[Commit]) -> Result<()> {
+        for c in commits {
+            check_seq(&c.seq, c.seq.length + c.tokens.len() as u32, self.limits)?;
+        }
+        let v: Vec<_> = commits
+            .iter()
+            .map(|c| ffi::Commit {
+                seq: seq(&c.seq),
+                tokens: c.tokens.as_ptr(),
+                n_tokens: c.tokens.len() as u32,
+                reserved: 0,
+            })
+            .collect();
+        // SAFETY: v が指す領域は、呼び出しの間有効。
+        self.ok(unsafe { (self.h.api.commit)(self.h.e, ticket.0, v.as_ptr(), v.len() as u32) })
+    }
+
+    fn draft(&mut self, drafts: &[Draft]) -> Result<Vec<Lattice>> {
+        let Some(l) = self.limits.draft else {
+            return Err(Error::invalid("ドラフターを読み込んでいません"));
+        };
+        let (d, k) = (l.depth as usize, l.top_k as usize);
+        let v: Vec<_> = drafts
+            .iter()
+            .map(|d| ffi::Draft {
+                seq: seq(&d.seq),
+                token: d.token,
+                reserved: 0,
+            })
+            .collect();
+        let mut ids = vec![0; v.len() * d * k];
+        let mut scores = vec![0.0; v.len() * d * k * k];
+        // SAFETY: ids と scores は、系列の数だけの大きさがある。
+        self.ok(unsafe {
+            (self.h.api.draft)(
+                self.h.e,
+                v.as_ptr(),
+                v.len() as u32,
+                ids.as_mut_ptr(),
+                scores.as_mut_ptr(),
+            )
+        })?;
+        let parts = ids.chunks(d * k).zip(scores.chunks(d * k * k));
+        Ok(parts
+            .map(|(i, s)| Lattice {
+                top_k: k,
+                ids: i.to_vec(),
+                scores: s.to_vec(),
+            })
+            .collect())
+    }
+
+    fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()> {
+        let (g, l) = (global.as_flattened(), local.as_flattened());
+        // SAFETY: 組の数だけの大きさがある。番号はエンジンが確かめる。
+        self.ok(unsafe {
+            (self.h.api.kv_copy)(
+                self.h.e,
+                g.as_ptr(),
+                global.len() as u32,
+                l.as_ptr(),
+                local.len() as u32,
+            )
+        })
+    }
+
+    fn set_places(&mut self, places: &[u32]) -> Result<()> {
+        // SAFETY: 数はエンジンが確かめる。
+        self.ok(unsafe { (self.h.api.set_places)(self.h.e, places.as_ptr(), places.len() as u32) })
+    }
+
+    fn interrupter(&self) -> Arc<dyn Interrupt> {
+        self.h.clone()
+    }
+
     fn stats(&self) -> Result<Stats> {
         let mut s = Stats::default();
         // SAFETY: e は有効。
-        self.ok(unsafe { (self.api.stats)(self.e, &mut s) })?;
+        self.ok(unsafe { (self.h.api.stats)(self.h.e, &mut s) })?;
         Ok(s)
-    }
-}
-
-impl Drop for Native {
-    fn drop(&mut self) {
-        if !self.e.is_null() {
-            // SAFETY: create が返したポインタを 1 度だけ渡す。
-            unsafe { (self.api.destroy)(self.e) }
-        }
     }
 }

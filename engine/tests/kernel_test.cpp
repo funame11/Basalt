@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
+
 using namespace basalt;
 
 namespace {
@@ -176,9 +178,12 @@ TEST(Activation, CpuAndGpuMatchTheReference) {
 TEST(Embedding, RowIsDecodedAndNormalized) {
   const auto m = ref::Matrix::random(64, 512, rng());
   ref::Vec out(512 * 3);
-  cpu_embed(m.mat(), 37, 1e-5f, out.data() + 1, 3);
-  const auto want = ref::rms_norm(m.row(37), nullptr, 1e-5);
+  const float eps = 1e-5f;
+  cpu_embed(m.mat(), 37, &eps, out.data() + 1, 3);
+  const auto raw = m.row(37), want = ref::rms_norm(raw, nullptr, 1e-5);
   for (int i = 0; i < 512; ++i) EXPECT_NEAR(out[i * 3 + 1], want[i], 1e-6);
+  cpu_embed(m.mat(), 37, nullptr, out.data() + 1, 3);
+  for (int i = 0; i < 512; ++i) EXPECT_EQ(out[i * 3 + 1], raw[i]);
 }
 
 TEST(Norm, ResidualAndSelection) {
@@ -215,73 +220,244 @@ TEST(Norm, ResidualAndSelection) {
   }
 }
 
-// 位置を少しずつ進め、ローカル層の循環バッファを一周させる。
-static void check_attention(int window, double tolerance) {
-  const int heads = 16, kvh = 2, context = 640, batch = 64, dim = HEAD_DIM, QD = heads * dim, KD = kvh * dim;
+// 木の形のステップを重ね、毎回 1 本の枝だけを確定する。ブロックは、位置と関係のない順に割り当てる。
+// draft なら、ドラフターと同じ形(組にする要素が半分離れた RoPE、ゲートなし、前後の両方を見る)にする。
+static void check_attention(int window, bool draft) {
+  const int heads = draft ? 32 : 16, kvh = draft ? 8 : 2, dim = HEAD_DIM, QD = heads * dim, KD = kvh * dim, stride = 4, layer = 1;
   const double theta = 5e5;
   Gpu g;
-  Kv kv = Kv::shape(window, context, batch);
-  g.reserve(&kv.k, kv.bytes(kvh)), g.reserve(&kv.v, kv.bytes(kvh));
-  g.reserve(&kv.k_scale, kv.scale_bytes(kvh)), g.reserve(&kv.v_scale, kv.scale_bytes(kvh));
-  g.commit(1 << 26);
+  KvPool kv{.layers = 2, .heads = kvh, .blocks = 7, .q8 = !window};
+  g.reserve_kv(kv);
+  g.commit(1 << 27);
+  const auto batch = gpu().share<Batch>(1), kept = gpu().share<Batch>(1);
+  const auto table = gpu().share<uint32_t>(2 * stride), src = gpu().share<uint32_t>(MAX_BATCH);
+  // 系列 1 だけを使う。範囲から外れたブロックは返したものとし、番号を無効にする
+  const uint32_t blocks[] = {5, 0, 6, 2};
+  for (int i = 0; i < 2 * stride; ++i) table.host[i] = i < stride ? BASALT_NONE : blocks[i - stride];
+  const Refs refs{batch.dev, table.dev, table.dev, stride}, store{kept.dev, table.dev, table.dev, stride};
   ref::Vec qn(dim), kn(dim);
   const auto qns = gpu().share<float>(dim), kns = gpu().share<float>(dim);
   for (int i = 0; i < dim; ++i) qns.host[i] = qn[i] = 1 + noise(.2f), kns.host[i] = kn[i] = 1 + noise(.2f);
-  std::vector<ref::Vec> keys, values;  // 位置ごと
+  std::vector<ref::Vec> keys, values;  // 確定した位置ごと
   double worst = 0;
-  const auto run = [&](int p0, int T) {
-    const int rows = 2 * QD + 2 * KD;
-    const auto v = tokens(T, rows);
-    const auto in = gpu().share<float>(size_t(rows) * T), rope = gpu().share<float>(T * dim), q = gpu().share<float>(QD * T), out = gpu().share<float>(QD * T);
+  std::vector<double> all;
+  const auto run = [&](int T, bool tree) {
+    const int rows = 2 * QD + 2 * KD, length = int(keys.size());
+    for (int i = 0; window && i < (length + 1 - window) / KV_BLOCK; ++i) table.host[stride + i] = BASALT_NONE;
+    std::vector<std::vector<int>> path(T);
+    for (int t = 0; t < T; ++t) {
+      const int parent = tree ? int(rng()() % unsigned(t + 1)) - 1 : t - 1;
+      if (parent >= 0) path[t] = path[parent];
+      path[t].push_back(t);
+      int pos = length + int(path[t].size()) - 1;
+      if (draft) {
+        path[t].resize(T), pos = length + t;
+        for (int i = 0; i < T; ++i) path[t][i] = i;
+      }
+      batch.host->token[t] = {1, pos, length, int(path[t].size())};
+      for (size_t i = 0; i < path[t].size(); ++i) batch.host->path[t][i] = uint8_t(path[t][i]);
+    }
+    const auto pos = [&](int t) { return batch.host->token[t].pos; };
+    auto v = tokens(T, rows);
+    const auto head = [&](const ref::Vec& x, int at, const ref::Vec* norm, int p) {
+      ref::Vec h(x.begin() + at, x.begin() + at + dim);
+      if (norm) h = ref::rms_norm(h, norm, 1e-5);
+      if (norm && window) ref::rope(h.data(), dim, p, theta, draft);
+      return h;
+    };
+    // KV を丸める境目に近い値があると、単精度の誤差で 1 目盛りずれる。境目を避けて、丸めを一意にする
+    const auto clear = [&](const ref::Vec& h) {
+      float m = 0;
+      for (float x : h) m = std::max(m, std::fabs(x));
+      for (int i = 0; i < dim; ++i) {
+        const double unit = window ? std::ldexp(1., std::max(std::ilogb(h[i]), -14) - 10) : m / 127.;
+        const double f = std::fabs(h[i]) / unit;
+        if (std::fabs(f - std::floor(f) - .5) < 2e-3) return i;
+      }
+      return -1;
+    };
+    for (int t = 0; t < T; ++t)
+      for (int h = 0; h < 2 * kvh; ++h) {
+        const int at = QD + h * dim;
+        int i, tries = 0;
+        while ((i = clear(head(v[t], at, h < kvh ? &kn : nullptr, pos(t)))) >= 0) {
+          v[t][at + i] += .001f;
+          ASSERT_LT(++tries, 1000);
+        }
+      }
+    const auto in = g.share<float>(size_t(rows) * T), rope = g.share<float>(T * dim), q = g.share<float>(QD * T), out = g.share<float>(QD * T);
     const auto flat = interleave(v);
     std::copy(flat.begin(), flat.end(), in.host);
     for (int t = 0; t < T; ++t)
       for (int k = 0; k < dim / 2; ++k) {
-        const double a = (p0 + t) * std::pow(theta, -2.0 * k / dim);
+        const double a = pos(t) * std::pow(theta, -2.0 * k / dim);
         rope.host[t * dim + k * 2] = float(std::cos(a)), rope.host[t * dim + k * 2 + 1] = float(std::sin(a));
       }
-    gpu().qkv(in.dev, qns.dev, kns.dev, 1e-5f, window ? rope.dev : nullptr, kv, heads, kvh, p0, T, q.dev);
-    gpu().attend(q.dev, kv, in.dev + size_t(QD + 2 * KD) * T, heads, kvh, p0, T, out.dev);
-    gpu().sync();
-    const auto head = [&](const ref::Vec& x, int at, const ref::Vec* norm, int pos) {
-      ref::Vec h(x.begin() + at, x.begin() + at + dim);
-      if (norm) h = ref::rms_norm(h, norm, 1e-5);
-      if (norm && window) ref::rope(h.data(), dim, pos, theta);
-      return h;
-    };
-    keys.resize(p0), values.resize(p0);
+    const Gpu::Attn a{&kv, layer, window, heads, 1e-5f, qns.dev, kns.dev, window ? rope.dev : nullptr, draft};
+    g.qkv(a, in.dev, T, q.dev);
+    g.attend(a, refs, q.dev, draft ? nullptr : in.dev + size_t(QD + 2 * KD) * T, T, out.dev);
+    g.sync();
+    std::vector<ref::Vec> nk, nv;
     for (int t = 0; t < T; ++t) {
       ref::Vec k, val;
       for (int h = 0; h < kvh; ++h) {
-        auto a = head(v[t], QD + h * dim, &kn, p0 + t), b = head(v[t], QD + KD + h * dim, nullptr, 0);
-        for (auto* x : {&a, &b}) window ? ref::f16(x->data(), dim) : ref::q8(x->data(), dim);
-        k.insert(k.end(), a.begin(), a.end()), val.insert(val.end(), b.begin(), b.end());
+        auto x = head(v[t], QD + h * dim, &kn, pos(t)), y = head(v[t], QD + KD + h * dim, nullptr, 0);
+        for (auto* z : {&x, &y}) window ? ref::f16(z->data(), dim) : ref::q8(z->data(), dim);
+        k.insert(k.end(), x.begin(), x.end()), val.insert(val.end(), y.begin(), y.end());
       }
-      keys.push_back(k), values.push_back(val);
+      nk.push_back(k), nv.push_back(val);
     }
     for (int t = 0; t < T; ++t)
       for (int h = 0; h < heads; ++h) {
-        const int p = p0 + t, lo = window ? std::max(0, p - window + 1) : 0, off = h / (heads / kvh) * dim;
+        const int lo = window ? std::max(0, pos(t) - window + 1) : 0, off = h / (heads / kvh) * dim;
         std::vector<const float*> ks, vs;
-        for (int i = lo; i <= p; ++i) ks.push_back(keys[i].data() + off), vs.push_back(values[i].data() + off);
-        const auto a = ref::attend(head(v[t], h * dim, &qn, p).data(), ks, vs, dim);
-        ref::Vec got(dim), want(dim);
+        for (int i = lo; i < length; ++i) ks.push_back(keys[i].data() + off), vs.push_back(values[i].data() + off);
+        for (int i : path[t]) ks.push_back(nk[i].data() + off), vs.push_back(nv[i].data() + off);
+        std::vector<double> mass;
+        const auto r = ref::attend(head(v[t], h * dim, &qn, pos(t)).data(), ks, vs, dim, &mass);
+        // 値どうしが打ち消し合うと、出力に対する誤差はいくらでも大きくなる。打ち消す前の大きさに対して測る
+        double e = 0, size = 0;
         for (int d = 0; d < dim; ++d) {
-          want[d] = float(a[d] / (1 + std::exp(-double(v[t][QD + 2 * KD + h * dim + d]))));
-          got[d] = out.host[(h * dim + d) * T + t];
+          const double g = draft ? 1 : 1 / (1 + std::exp(-double(v[t][QD + 2 * KD + h * dim + d])));
+          e += std::pow(out.host[(h * dim + d) * T + t] - r[d] * g, 2), size += std::pow(mass[d] * g, 2);
         }
-        worst = std::max(worst, error(got, want));
+        all.push_back(std::sqrt(e / size));
+        worst = std::max(worst, all.back());
       }
+    // 最も深い枝を確定する
+    int leaf = 0;
+    for (int t = 0; t < T; ++t)
+      if (path[t].size() >= path[leaf].size()) leaf = t;
+    int n = 0;
+    for (int t : path[leaf]) {
+      src.host[n] = uint32_t(t), kept.host->token[n++] = {1, pos(t), 0, 0};
+      keys.push_back(nk[t]), values.push_back(nv[t]);
+    }
+    g.kv_store(kv, store, src.dev, n);
+    g.sync();
   };
-  int p = 0;
-  for (int T : {1, 7, 64, 64, 64, 3, 64, 64, 1, 64, 64, 64, 1, 16}) run(p, T), p += T;
-  run(p - 5, 9);  // 少し戻ってやり直す
-  EXPECT_LT(worst, tolerance);
-  std::printf("相対誤差の最大 %.2e\n", worst);
+  for (int T : {1, 7, 64, 64, 64}) run(T, false);
+  for (int T : {3, 16, 64, 33, 64, 8, 64}) run(T, !draft);
+  for (int T : {64, 64, 64, 64, 64}) run(T, false);
+  EXPECT_GT(keys.size(), size_t(2 * KV_BLOCK));
+  std::sort(all.begin(), all.end());
+  std::printf("長さ %zu、相対誤差の中央値 %.2e、99.9%% 点 %.2e、最大 %.2e\n", keys.size(), all[all.size() / 2], all[all.size() * 999 / 1000], worst);
+  EXPECT_LT(all[all.size() / 2], 1e-6);
+  EXPECT_LT(worst, 1e-5);
 }
-// f16 の丸めの境目では、単精度の誤差で 1 要素が 1 目盛りずれる。その影響は 2^-11 / √128 = 4.3e-5 程度
-TEST(Attention, LocalLayerWrapsAround) { check_attention(192, 1e-4); }
-TEST(Attention, GlobalLayerUsesInt8) { check_attention(0, 1e-5); }
+TEST(Attention, LocalLayerReleasesOldBlocks) { check_attention(192, false); }
+TEST(Attention, GlobalLayerUsesInt8) { check_attention(0, false); }
+TEST(Attention, DrafterSeesTheWholeBlock) { check_attention(300, true); }
+
+TEST(Kv, BlocksAreCopiedInEveryLayer) {
+  for (bool q8 : {false, true}) {
+    Gpu g;
+    KvPool kv{.layers = 3, .heads = 2, .blocks = 4, .q8 = q8};
+    g.reserve_kv(kv);
+    g.commit(1 << 26);
+    const size_t bytes = kv.layer_rows() * kv.layers * kv.row(), block = kv.block_rows() * kv.row();
+    std::vector<uint8_t> want(bytes), got(bytes);
+    for (auto& b : want) b = uint8_t(rng()());
+    g.upload(kv.v, want.data(), bytes);
+    g.kv_copy(kv, 1, 3);
+    g.sync();
+    for (int l = 0; l < 3; ++l) std::memcpy(&want[(l * 4 + 3) * block], &want[(l * 4 + 1) * block], block);
+    g.download(got.data(), kv.v, bytes);
+    EXPECT_TRUE(got == want);
+  }
+}
+
+// --- ドラフターだけが使う計算 ---
+TEST(Draft, NormalizeMatmulAndConvolution) {
+  const int n = 1024, rows = 70, group = 16, block = 5, kernel = 2;
+  for (int T : {5, 15, 40}) {
+    const auto put = [&](const ref::Vec& v) {
+      const auto s = gpu().share<float>(v.size());
+      std::copy(v.begin(), v.end(), s.host);
+      return s;
+    };
+    const auto x = tokens(T, n);
+    ref::Vec w(n), base(kernel * n);
+    for (float& f : w) f = noise();
+    for (float& f : base) f = noise();
+    const auto xs = put(interleave(x)), out = gpu().share<float>(n * T), prod = gpu().share<float>(rows * T);
+    gpu().normalize(xs.dev, put(w).dev, 1e-5f, n, T, out.dev);
+    // BF16 は単精度の上位 16 ビット
+    std::vector<uint16_t> m(rows * n);
+    for (auto& e : m) e = uint16_t(std::bit_cast<uint32_t>(noise()) >> 16);
+    const auto ms = gpu().share<uint16_t>(m.size());
+    std::copy(m.begin(), m.end(), ms.host);
+    gpu().matmul_bf16(reinterpret_cast<const uint8_t*>(ms.dev), rows, n, xs.dev, T, prod.dev);
+    const auto dyn = tokens(T, kernel * (n / group));
+    const auto conv = gpu().share<float>(n * T);
+    std::fill_n(conv.host, n * T, 1.f);
+    gpu().convolve(xs.dev, put(interleave(dyn)).dev, put(base).dev, kernel, group, block, n, T, conv.dev, true);
+    gpu().sync();
+    for (int t = 0; t < T; ++t) {
+      const auto pick = [&](const Shared<float>& s, int r) {
+        ref::Vec v(r);
+        for (int i = 0; i < r; ++i) v[i] = s.host[i * T + t];
+        return v;
+      };
+      EXPECT_LT(error(pick(out, n), ref::rms_norm(x[t], &w, 1e-5)), 1e-6);
+      ref::Vec p(rows), c(n, 1.f);
+      for (int r = 0; r < rows; ++r) {
+        double a = 0;
+        for (int i = 0; i < n; ++i) a += double(std::bit_cast<float>(uint32_t(m[r * n + i]) << 16)) * x[t][i];
+        p[r] = float(a);
+      }
+      EXPECT_LT(error(pick(prod, rows), p), 1e-5);
+      for (int i = 0; i < n; ++i)
+        for (int tap = 0; tap < kernel && tap <= t % block; ++tap) c[i] += (base[tap * n + i] + dyn[t][tap * (n / group) + i / group]) * x[t - tap][i];
+      EXPECT_LT(error(pick(conv, n), c), 1e-5) << t;
+    }
+  }
+}
+
+TEST(Draft, TopCandidatesAreOrderedAndStable) {
+  const int V = 202048, O = 3;
+  Gpu g;
+  uint8_t* work;
+  g.reserve(&work, Gpu::top_k_bytes(O, 64));
+  g.commit(1 << 24);
+  const auto l = g.share<float>(size_t(V) * O);
+  const auto ids = g.share<uint32_t>(O * 64);
+  const auto values = g.share<float>(O * 64);
+  for (int i = 0; i < V * O; ++i) l.host[i] = std::round(noise(3) * (i < V ? 4 : 1000)) / 4 - (i / V == 2 ? 100 : 0);  // 1 つ目は同点が多い
+  for (int k : {1, 16, 64}) {
+    g.top_k(l.dev, V, O, k, work, ids.dev, values.dev);
+    g.sync();
+    for (int o = 0; o < O; ++o) {
+      const float* v = l.host + size_t(o) * V;
+      std::vector<uint32_t> order(V);
+      for (int i = 0; i < V; ++i) order[i] = uint32_t(i);
+      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return v[a] > v[b]; });
+      for (int i = 0; i < k; ++i) {
+        ASSERT_EQ(ids.host[o * k + i], order[i]) << o << " の " << i << " 番目";
+        ASSERT_EQ(values.host[o * k + i], v[order[i]]);
+      }
+    }
+  }
+}
+
+TEST(Draft, PairScores) {
+  const int R = 64, n = 5;
+  std::vector<uint16_t> before(R), after(R * n);
+  for (auto* v : {&before, &after})
+    for (auto& e : *v) e = uint16_t(std::bit_cast<uint32_t>(noise()) >> 16);
+  ref::Vec gate(R), bias(n), out(n);
+  for (float& g : gate) g = noise();
+  for (float& b : bias) b = noise();
+  std::vector<const uint16_t*> rows;
+  for (int c = 0; c < n; ++c) rows.push_back(&after[c * R]);
+  cpu_pair_scores(before.data(), rows.data(), n, gate.data(), R, bias.data(), out.data());
+  const auto f = [](uint16_t h) { return double(std::bit_cast<float>(uint32_t(h) << 16)); };
+  for (int c = 0; c < n; ++c) {
+    double s = bias[c];
+    for (int i = 0; i < R; ++i) s += f(before[i]) * gate[i] * f(after[c * R + i]);
+    EXPECT_NEAR(out[c], s, 1e-4);
+  }
+}
 
 namespace {
 struct Sampler {
@@ -290,19 +466,23 @@ struct Sampler {
   uint8_t* work;
   Shared<float> raw, logits;
   Shared<basalt_output> out;
-  Shared<uint32_t> mask;
-  std::vector<uint32_t> map;
+  Shared<uint32_t> masks;
+  Shared<Draw> draws;
   Sampler(int v, int o) : V(v), O(o) {
     g.reserve(&work, Gpu::sampler_bytes(V, O));
     g.commit(1 << 26);
-    raw = g.share<float>(size_t(V) * O), logits = g.share<float>(size_t(V) * O), out = g.share<basalt_output>(O), mask = g.share<uint32_t>(V / 32);
-    for (int i = 0; i < O; ++i) map.push_back(i);
+    raw = g.share<float>(size_t(V) * O), logits = g.share<float>(size_t(V) * O), out = g.share<basalt_output>(O);
+    masks = g.share<uint32_t>(V / 32 * 2), draws = g.share<Draw>(O);
   }
-  void run(basalt_sampling s, uint32_t position = 0, bool masked = false, float cap = 0) {
-    const Gpu::Head h{V, O, 1, cap, masked ? mask.dev : nullptr, s, position, map.data()};
+  void run(float cap = 0) {
+    const Gpu::Head h{V, O, 1, cap, masks.dev, draws};
     g.logits(raw.dev, h, logits.dev);
     g.sample(h, logits.dev, work, out.dev);
     g.sync();
+  }
+  void run(basalt_sampling s, uint32_t position = 0, uint32_t mask = BASALT_NONE, float cap = 0) {
+    for (int o = 0; o < O; ++o) draws.host[o] = {s, mask, position + uint32_t(o)};
+    run(cap);
   }
 };
 }  // namespace
@@ -311,7 +491,7 @@ TEST(Sampling, GreedyMaskAndLogprob) {
   Sampler s(4096, 3);
   for (int i = 0; i < s.V * s.O; ++i) s.raw.host[i] = noise(3);
   s.raw.host[900 * 3 + 1] = s.raw.host[17 * 3 + 1] = s.raw.host[3000 * 3 + 1] = 50;  // 同点
-  s.run({0, 0, 1, 0, 0}, 0, false, 20);
+  s.run({0, 0, 1, 0, 0}, 0, BASALT_NONE, 20);
   for (int o = 0; o < 3; ++o) {
     int best = 0;
     double z = 0;
@@ -324,15 +504,47 @@ TEST(Sampling, GreedyMaskAndLogprob) {
     EXPECT_NEAR(s.out.host[o].logprob, l(best) - std::log(z), 2e-5);
   }
   EXPECT_EQ(s.out.host[1].token, 17u);
-  std::fill_n(s.mask.host, s.V / 32, ~0u);
-  s.mask.host[0] &= ~(1u << 17);
-  s.run({0, 0, 1, 0, 0}, 0, true);
+  uint32_t* const second = s.masks.host + s.V / 32;
+  std::fill_n(second, s.V / 32, ~0u);
+  second[0] &= ~(1u << 17);
+  s.run({0, 0, 1, 0, 0}, 0, 1);
   EXPECT_EQ(s.out.host[1].token, 900u);
-  std::fill_n(s.mask.host, s.V / 32, 0u);
-  for (float t : {0.f, 1.f}) {
-    s.run({1, t, .9f, 0, 0}, 0, true);
+  s.draws.host[1].mask = BASALT_NONE;  // マスクは出力ごとに選べる
+  s.run();
+  EXPECT_EQ(s.out.host[1].token, 17u);
+  std::fill_n(second, s.V / 32, 0u);
+  for (const basalt_sampling c : {basalt_sampling{0, 0, 1, 0, 0}, {1, 1, .9f, 0, 0}, {1, 1, .9f, 0, 20}}) {
+    s.run(c, 0, 1);
     EXPECT_EQ(s.out.host[0].token, ~0u);
   }
+}
+
+// 候補が少ないときの速い経路は、語彙全体を整列する経路と同じトークンを選ぶ。
+TEST(Sampling, ShortcutMatchesTheFullSort) {
+  Sampler s(8192, 16);
+  for (int i = 0; i < s.V * s.O; ++i) s.raw.host[i] = std::round(noise(2) * 8) / 8;  // 同点を多くする
+  std::fill_n(s.masks.host, s.V / 32, 0x5A5A5A5Au);
+  // 上位 k 個だけを許すマスクを使えば、遅い経路でも候補が同じになる
+  for (int k : {1, 5, 64})
+    for (const basalt_sampling c : {basalt_sampling{7, 1, 1, 0, 0}, {8, .6f, .8f, 0, 0}, {9, 1.4f, .95f, .1f, 0}}) {
+      for (int o = 1; o < s.O; ++o)
+        for (int i = 0; i < s.V; ++i) s.raw.host[i * s.O + o] = s.raw.host[i * s.O];
+      std::vector<int> order;
+      for (int i = 0; i < s.V; ++i)
+        if (0x5A5A5A5Au >> (i % 32) & 1) order.push_back(i);
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return s.raw.host[a * s.O] > s.raw.host[b * s.O]; });
+      uint32_t* const only = s.masks.host + s.V / 32;
+      std::fill_n(only, s.V / 32, 0u);
+      for (int i = 0; i < k; ++i) only[order[i] / 32] |= 1u << (order[i] % 32);
+      for (uint32_t p = 0; p < 320; p += 16) {
+        auto fast = c;
+        fast.top_k = uint32_t(k);
+        s.run(fast, p, 0);
+        const std::vector<basalt_output> got(s.out.host, s.out.host + s.O);
+        s.run(c, p, 1);
+        for (int o = 0; o < s.O; ++o) ASSERT_EQ(got[o].token, s.out.host[o].token) << "k=" << k << " 位置 " << p + o;
+      }
+    }
 }
 
 // 抽選の結果が、絞り込んだ分布に従うことをカイ二乗検定で確かめる。
@@ -372,10 +584,9 @@ TEST(Sampling, FollowsTheFilteredDistribution) {
     EXPECT_LT(chi, cells + 4 * std::sqrt(2.0 * cells)) << n << " 候補";
     // 同じシードと位置なら、同じトークンになる
     const auto last = s.out.host[3].token;
-    s.map[0] = 3;
-    s.run(c, (rounds - 1) * s.O);
+    s.draws.host[0].position = s.draws.host[3].position;
+    s.run();
     EXPECT_EQ(s.out.host[0].token, last);
-    s.map[0] = 0;
   }
 }
 

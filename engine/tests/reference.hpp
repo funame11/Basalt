@@ -135,11 +135,13 @@ inline Vec rms_norm(const Vec& v, const Vec* w, double eps) {
   for (size_t i = 0; i < v.size(); ++i) o[i] = float(v[i] * r * (w ? (*w)[i] : 1.f));
   return o;
 }
-inline void rope(float* v, int dim, int pos, double theta) {
+// 隣どうしの要素を組にして回す。halves なら、前半と後半の同じ番号の要素を組にする。
+inline void rope(float* v, int dim, int pos, double theta, bool halves = false) {
   for (int i = 0; i < dim; i += 2) {
-    const double a = pos * std::pow(theta, -double(i) / dim), c = std::cos(a), s = std::sin(a), x = v[i], y = v[i + 1];
-    v[i] = float(x * c - y * s);
-    v[i + 1] = float(x * s + y * c);
+    float &u = v[halves ? i / 2 : i], &w = v[halves ? i / 2 + dim / 2 : i + 1];
+    const double a = pos * std::pow(theta, -double(i) / dim), c = std::cos(a), s = std::sin(a), x = u, y = w;
+    u = float(x * c - y * s);
+    w = float(x * s + y * c);
   }
 }
 // f16 にして戻した値(ローカル層の KV)。
@@ -157,21 +159,23 @@ inline void q8(float* v, int n) {
   for (int i = 0; i < n; ++i) m = std::max(m, std::fabs(v[i]));
   for (int i = 0; i < n; ++i) v[i] = std::nearbyint(v[i] * (127.f / m)) * (m / 127.f);
 }
-// 1 つの問い合わせ。keys と values は見える範囲の [位置][dim]。
-inline std::vector<double> attend(const float* q, const std::vector<const float*>& keys, const std::vector<const float*>& values, int dim) {
+// 1 つの問い合わせ。keys と values は見える範囲の [位置][dim]。mass には、値の絶対値で同じ平均を取ったものが入る。
+inline std::vector<double> attend(const float* q, const std::vector<const float*>& keys, const std::vector<const float*>& values, int dim, std::vector<double>* mass = nullptr) {
   std::vector<double> s(keys.size());
   double top = -1e300, z = 0;
   for (size_t i = 0; i < keys.size(); ++i) {
     for (int d = 0; d < dim; ++d) s[i] += double(q[d]) * keys[i][d];
     top = std::max(top, s[i] /= std::sqrt(double(dim)));
   }
-  std::vector<double> o(dim);
+  std::vector<double> o(dim), m(dim);
   for (size_t i = 0; i < keys.size(); ++i) {
     const double w = std::exp(s[i] - top);
     z += w;
-    for (int d = 0; d < dim; ++d) o[d] += w * values[i][d];
+    for (int d = 0; d < dim; ++d) o[d] += w * values[i][d], m[d] += w * std::fabs(values[i][d]);
   }
   for (double& x : o) x /= z;
+  for (double& x : m) x /= z;
+  if (mass) *mass = m;
   return o;
 }
 

@@ -14,7 +14,7 @@ struct Error {
 };
 [[noreturn]] inline void fail(basalt_status s, std::string what) { throw Error{s, std::move(what)}; }
 
-constexpr int GROUP = 256, HEAD_DIM = 128, KV_BLOCK = 256, MAX_BATCH = 64;
+constexpr int GROUP = 256, HEAD_DIM = 128, KV_BLOCK = BASALT_KV_BLOCK, MAX_BATCH = 64;
 constexpr size_t PAGE = 4096;
 constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 
@@ -32,6 +32,11 @@ struct Mat {
     return {b, b + n * 128, b + n * 132, rows, cols};
   }
   size_t bytes() const { return bytes(rows, cols); }
+  // 行 [r, r + n)。GPU 用の並びでは、どちらも 32 の倍数にする。
+  Mat slice(int r, int n) const {
+    const size_t o = size_t(r) * groups();
+    return {codes + o * 128, aux + o * 4, mul + o, n, cols};
+  }
 };
 
 // INT8 化した活性値。q は [群][トークン][256]、sum と scale は [群][トークン]。

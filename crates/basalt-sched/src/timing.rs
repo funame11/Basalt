@@ -1,0 +1,96 @@
+//! 1 ステップの時間の見積もり。コストモデルの予測を、実測で直し続ける。
+
+#[derive(Debug, Clone)]
+pub struct StepTimes {
+    /// T = 1 から順に、コストモデルが予測した秒数。
+    model: Vec<f64>,
+    /// 全体の遅れ。発熱などで変わる。
+    scale: f64,
+    /// T ごとの癖。測っていない T では 1。
+    bias: Vec<f64>,
+    /// 1 系列分のドラフトにかかる秒数。
+    draft: f64,
+}
+
+impl StepTimes {
+    pub fn new(model: Vec<f64>, draft: f64) -> Self {
+        assert!(!model.is_empty());
+        Self {
+            bias: vec![1.0; model.len()],
+            model,
+            scale: 1.0,
+            draft,
+        }
+    }
+
+    /// 配置が変わったとき、予測だけを差し替える。
+    pub fn replace(&mut self, model: Vec<f64>) {
+        assert_eq!(model.len(), self.model.len());
+        self.model = model;
+    }
+
+    pub fn max_tokens(&self) -> usize {
+        self.model.len()
+    }
+
+    /// T トークンのステップの秒数。
+    pub fn step(&self, t: usize) -> f64 {
+        let i = t.clamp(1, self.model.len()) - 1;
+        self.model[i] * self.scale * self.bias[i]
+    }
+
+    pub fn draft(&self, sequences: usize) -> f64 {
+        self.draft * sequences as f64
+    }
+
+    pub fn observe_step(&mut self, t: usize, seconds: f64) {
+        let i = t.clamp(1, self.model.len()) - 1;
+        // 他のアプリなどによる一時的な遅れに引きずられないよう、1 回の影響を抑える
+        let r = (seconds / self.step(t)).clamp(0.5, 2.0);
+        self.scale *= r.powf(0.1);
+        self.bias[i] *= r.powf(0.2);
+    }
+
+    pub fn observe_draft(&mut self, sequences: usize, seconds: f64) {
+        if sequences > 0 {
+            let each = seconds / sequences as f64;
+            self.draft += 0.2 * (each.min(4.0 * self.draft + 1e-3) - self.draft);
+        }
+    }
+
+    /// `limit` 秒に収まる最大のトークン数。1 つも収まらなければ 0。
+    pub fn largest(&self, limit: f64) -> usize {
+        (1..=self.model.len())
+            .take_while(|&t| self.step(t) <= limit)
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_the_machine() {
+        // 実際は、全体に 3 割遅く、T = 8 だけさらに 2 割遅い
+        let model: Vec<f64> = (1..=16).map(|t| 0.1 + 0.01 * f64::from(t)).collect();
+        let truth = |t: usize| model[t - 1] * 1.3 * if t == 8 { 1.2 } else { 1.0 };
+        let mut s = StepTimes::new(model.clone(), 0.01);
+        for i in 0..200 {
+            let t = [2, 4, 8, 12][i % 4];
+            s.observe_step(t, truth(t));
+            s.observe_draft(2, 0.05);
+        }
+        for t in [2, 4, 8, 12] {
+            assert!((s.step(t) / truth(t) - 1.0).abs() < 0.03, "T = {t}");
+        }
+        assert!((s.step(3) / truth(3) - 1.0).abs() < 0.1, "測っていない T");
+        assert!((s.draft(2) - 0.05).abs() < 1e-3);
+        assert_eq!(s.largest(0.0), 0);
+        let n = s.largest(0.2);
+        assert!(s.step(n) <= 0.2 && s.step(n + 1) > 0.2);
+        let before = s.step(4);
+        s.observe_step(4, 100.0);
+        assert!(s.step(4) < before * 1.3, "1 回の異常値では大きく変えない");
+    }
+}

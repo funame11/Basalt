@@ -26,6 +26,11 @@ pub struct Point {
     pub tokens: f64,
     pub ram_side: f64,
     pub pcie: f64,
+    /// 転送による遅れ。1 GB を送る間に、RAM 側の計算が何 GB 分遅れるか。
+    ///
+    /// T が小さいと RAM の帯域を取り合うので 1 に近づき、計算が律速になると 0 に近づく。
+    #[serde(default)]
+    pub drag: f64,
     /// RAM 側の計算と重ならない時間(秒)。FFN を GPU で計算する時間は含まない。
     pub serial_s: f64,
 }
@@ -38,26 +43,27 @@ pub struct Calibration {
 }
 
 /// GPU が FFN 1 層を計算する時間(秒)。T に比例する分と固定分に分ける。
-fn gpu_ffn_s(tokens: f64) -> f64 {
+pub fn gpu_ffn_s(tokens: f64) -> f64 {
     0.0009 + 0.00004 * tokens
 }
 
 impl Default for Calibration {
     /// 補正の前に使う値。docs/DESIGN.md 3.5 の試作の実測から求めた。
     fn default() -> Self {
-        let p = |tokens, ram_side, pcie, serial_s| Point {
+        let p = |tokens, ram_side, pcie, drag, serial_s| Point {
             tokens,
             ram_side,
             pcie,
+            drag,
             serial_s,
         };
         Self {
             key: String::new(),
             points: vec![
-                p(1.0, 46.0, 11.0, 0.040),
-                p(8.0, 40.5, 10.8, 0.050),
-                p(16.0, 23.3, 9.9, 0.070),
-                p(64.0, 7.0, 9.9, 0.180),
+                p(1.0, 52.0, 11.0, 0.8, 0.030),
+                p(8.0, 48.0, 10.8, 0.6, 0.040),
+                p(16.0, 24.0, 9.9, 0.1, 0.060),
+                p(64.0, 7.0, 9.9, 0.0, 0.180),
             ],
         }
     }
@@ -77,58 +83,107 @@ impl Calibration {
         tokens: f64,
     ) -> Result<Prediction> {
         const GB: f64 = 1e9;
-        let rates = self.points.iter().map(|p| Rates {
-            tokens: p.tokens,
+        let p = self.at(tokens);
+        let rates = Rates {
+            tokens,
             ram_side: p.ram_side,
             pcie: p.pcie,
-        });
-        // 直列時間も、帯域と同じ方法で補間する
-        let serial = self.points.iter().map(|p| Rates {
-            tokens: p.tokens,
-            ram_side: p.serial_s,
-            pcie: 1.0,
-        });
-        let rates = Profile::new(rates.collect()).map_err(wrap)?.at(tokens);
-        let serial = Profile::new(serial.collect()).map_err(wrap)?.at(tokens);
+        };
         let streamed = streamed_bytes as f64 / GB;
         Workload {
-            ram_gb: (ram_bytes + streamed_bytes) as f64 / GB,
-            serial_s: serial.ram_side + f64::from(gpu_ffn) * gpu_ffn_s(tokens),
+            ram_gb: ram_bytes as f64 / GB + streamed * (1.0 + p.drag),
+            serial_s: p.serial_s + f64::from(gpu_ffn) * gpu_ffn_s(tokens),
             efficiency: 1.0,
         }
         .with_streamed(rates, streamed)
         .map_err(wrap)
     }
 
-    /// 実測から係数を求める。RAM 側や転送の実測がない T では、元の値を残す。
+    /// 点が 1 つ以上あり、T の順に並び、値がすべて正であることを確かめる。
+    fn check(&self) -> Result<()> {
+        let of = |f: fn(&Point) -> f64| {
+            let v = self.points.iter().map(|p| Rates {
+                tokens: p.tokens,
+                ram_side: f(p),
+                pcie: p.pcie,
+            });
+            Profile::new(v.collect()).map_err(wrap)
+        };
+        // drag は 0 でもよいので、ずらして確かめる
+        of(|p| p.ram_side)
+            .and(of(|p| p.serial_s))
+            .and(of(|p| p.drag + 1e-9))
+            .map(|_| ())
+    }
+
+    /// T トークンでの係数。測った点の間は、1 トークンあたりの時間を直線で補間する。
+    pub fn at(&self, tokens: f64) -> Point {
+        let v = &self.points;
+        let i = v
+            .partition_point(|p| p.tokens < tokens)
+            .clamp(1, v.len().max(2) - 1);
+        let (a, b) = match (v.get(i - 1), v.get(i)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return Point { tokens, ..v[0] },
+        };
+        let w = ((tokens - a.tokens) / (b.tokens - a.tokens)).clamp(0.0, 1.0);
+        // 帯域は、同じ量を処理する時間(逆数)で補間する
+        let time = |f: fn(&Point) -> f64| 1.0 / ((1.0 - w) / f(a) + w / f(b));
+        Point {
+            tokens,
+            ram_side: time(|p| p.ram_side),
+            pcie: time(|p| p.pcie),
+            drag: a.drag + w * (b.drag - a.drag),
+            serial_s: a.serial_s + w * (b.serial_s - a.serial_s),
+        }
+    }
+
+    /// 転送が少ない配置と多い配置の実測から、係数を求める。実測がない分は、元の値を残す。
     ///
-    /// 転送が律速の測定では、転送待ちが直列時間に混ざる。転送する層を少なめにして測ること。
-    pub fn measured(key: String, samples: &[(f64, Sample)], base: &Self) -> Result<Self> {
+    /// 転送が律速の測定では、転送待ちが直列時間に混ざる。多いほうでも、律速にならない範囲で測ること。
+    pub fn measured(key: String, samples: &[(f64, [Sample; 2])], base: &Self) -> Result<Self> {
         let mut points = Vec::new();
-        for (tokens, s) in samples {
-            if s.steps == 0 {
+        for (tokens, both) in samples {
+            if both.iter().any(|s| s.steps == 0) {
                 continue;
             }
             let old = base.nearest(*tokens);
-            let rate = |b: u64, t: f64, old: f64| {
-                if b > 0 && t > 0.0 {
-                    b as f64 / 1e9 / t
-                } else {
-                    old
-                }
+            let each = |s: &Sample, x: f64| x / s.steps as f64;
+            let gb = |s: &Sample, b: u64| each(s, b as f64 / 1e9);
+            let [a, b] = both;
+            let (ram, sent) = (
+                [gb(a, a.ram_bytes), gb(b, b.ram_bytes)],
+                [gb(a, a.copy_bytes), gb(b, b.copy_bytes)],
+            );
+            let time = [each(a, a.ram_s), each(b, b.ram_s)];
+            // time = (ram + drag * sent) / ram_side を 2 点で解く
+            let q = time[0] / time[1].max(1e-9);
+            let slope = sent[0] - q * sent[1];
+            let drag = match (q * ram[1] - ram[0]) / slope {
+                d if time[1] > 0.0 && slope.abs() > 1e-3 => d.clamp(0.0, 1.5),
+                _ => old.drag,
             };
-            let serial =
-                (s.step_s - s.ram_s) / s.steps as f64 - f64::from(s.gpu_ffn) * gpu_ffn_s(*tokens);
+            let total = time[0] + time[1];
+            let copy_s = a.copy_s + b.copy_s;
+            let serial = both
+                .map(|s| each(&s, s.step_s - s.ram_s) - f64::from(s.gpu_ffn) * gpu_ffn_s(*tokens));
             points.push(Point {
                 tokens: *tokens,
-                ram_side: rate(s.ram_bytes, s.ram_s, old.ram_side),
-                pcie: rate(s.copy_bytes, s.copy_s, old.pcie),
-                serial_s: serial.max(1e-4),
+                ram_side: match total {
+                    0.0 => old.ram_side,
+                    t => (ram[0] + ram[1] + drag * (sent[0] + sent[1])) / t,
+                },
+                pcie: match copy_s {
+                    0.0 => old.pcie,
+                    t => (a.copy_bytes + b.copy_bytes) as f64 / 1e9 / t,
+                },
+                drag,
+                serial_s: ((serial[0] + serial[1]) / 2.0).max(1e-4),
             });
         }
         points.sort_by(|a, b| a.tokens.total_cmp(&b.tokens));
         let c = Self { key, points };
-        c.predict(0, 0, 0, 1.0)?;
+        c.check()?;
         Ok(c)
     }
 
@@ -162,7 +217,7 @@ impl Calibration {
     /// 同じ条件で測った値があれば読む。壊れている場合や条件が違う場合は `None`。
     pub fn load(path: &Path, key: &str) -> Option<Self> {
         let c: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        (c.key == key && c.predict(0, 0, 0, 1.0).is_ok()).then_some(c)
+        (c.key == key && c.check().is_ok()).then_some(c)
     }
 }
 
@@ -175,39 +230,39 @@ mod tests {
     /// 真の係数から作った実測値を与えると、別の配置の時間も当てられる。
     #[test]
     fn calibration_recovers_the_machine() {
+        let p = |tokens, ram_side, pcie, drag, serial_s| Point {
+            tokens,
+            ram_side,
+            pcie,
+            drag,
+            serial_s,
+        };
         let truth = Calibration {
             key: String::new(),
             points: vec![
-                Point {
-                    tokens: 1.0,
-                    ram_side: 52.0,
-                    pcie: 12.0,
-                    serial_s: 0.030,
-                },
-                Point {
-                    tokens: 8.0,
-                    ram_side: 44.0,
-                    pcie: 11.0,
-                    serial_s: 0.045,
-                },
+                p(1.0, 52.0, 12.0, 0.8, 0.030),
+                p(8.0, 44.0, 11.0, 0.3, 0.045),
             ],
         };
-        let sample = |t: f64, i: usize| {
-            let (ram, copy, gpu) = (30 * LAYER, 6 * LAYER, 22);
+        let sample = |t: f64, i: usize, streamed: u64| {
+            let (ram, copy, gpu) = (
+                (42 - streamed) * LAYER,
+                streamed * LAYER,
+                10 + streamed as u32,
+            );
             let p = &truth.points[i];
             let step = truth.predict(ram, copy, gpu, t).unwrap().step_s;
-            let s = Sample {
+            Sample {
                 steps: 4,
                 step_s: 4.0 * step,
-                ram_s: 4.0 * ram as f64 / 1e9 / p.ram_side,
+                ram_s: 4.0 * (ram as f64 + p.drag * copy as f64) / 1e9 / p.ram_side,
                 ram_bytes: 4 * ram,
                 copy_s: 4.0 * copy as f64 / 1e9 / p.pcie,
                 copy_bytes: 4 * copy,
                 gpu_ffn: gpu,
-            };
-            (t, s)
+            }
         };
-        let samples = [sample(8.0, 1), sample(1.0, 0)];
+        let samples = [(8.0, 1), (1.0, 0)].map(|(t, i)| (t, [sample(t, i, 1), sample(t, i, 7)]));
         let got = Calibration::measured("k".into(), &samples, &Calibration::default()).unwrap();
         for (ram, copy, gpu, t) in [(41, 0, 11, 1.0), (25, 15, 27, 8.0), (30, 8, 22, 4.0)] {
             let f = |c: &Calibration| c.predict(ram * LAYER, copy * LAYER, gpu, t).unwrap().step_s;
@@ -222,8 +277,12 @@ mod tests {
             step_s: 0.05,
             ..Sample::default()
         };
-        let c = Calibration::measured("k".into(), &[(8.0, s)], &Calibration::default()).unwrap();
-        assert_eq!((c.points[0].ram_side, c.points[0].pcie), (40.5, 10.8));
+        let c = Calibration::measured("k".into(), &[(8.0, [s; 2])], &Calibration::default());
+        let (p, old) = (c.unwrap().points[0], Calibration::default().points[1]);
+        assert_eq!(
+            (p.ram_side, p.pcie, p.drag),
+            (old.ram_side, old.pcie, old.drag)
+        );
         assert!(Calibration::measured("k".into(), &[], &Calibration::default()).is_err());
     }
 

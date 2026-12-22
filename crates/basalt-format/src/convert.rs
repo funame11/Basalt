@@ -114,7 +114,9 @@ fn finish(
                 tensors.push(copy(&g, t, &mut w)?);
                 progress(tensors.last().map_or(0, |t: &Entry| t.blob.len), &t.name);
             }
-            Some(Draft { config, tensors })
+            let d = Draft { config, tensors };
+            d.check(&model)?;
+            Some(d)
         }
     };
     w.finish(&Index {

@@ -58,6 +58,21 @@ basalt_status basalt_step_submit(basalt_engine* e, const basalt_step* s, uint64_
 basalt_status basalt_step_mask(basalt_engine* e, uint64_t ticket, const uint32_t* bits, uint32_t n) {
   return guard([&] { ref(e).mask(ticket, bits, n); });
 }
+basalt_status basalt_step_cancel(basalt_engine* e, uint64_t ticket) {
+  return guard([&] { ref(e).cancel(ticket); });
+}
+basalt_status basalt_step_commit(basalt_engine* e, uint64_t ticket, const basalt_commit* c, uint32_t n) {
+  return guard([&] { ref(e).commit(ticket, c, n); });
+}
+basalt_status basalt_draft_run(basalt_engine* e, const basalt_draft* d, uint32_t n, uint32_t* ids, float* scores) {
+  return guard([&] { ref(e).draft(d, n, ids, scores); });
+}
+basalt_status basalt_kv_copy(basalt_engine* e, const uint32_t* g, uint32_t ng, const uint32_t* l, uint32_t nl) {
+  return guard([&] { ref(e).kv_copy(g, ng, l, nl); });
+}
+basalt_status basalt_engine_set_places(basalt_engine* e, const uint32_t* places, uint32_t n) {
+  return guard([&] { ref(e).set_places(places, n); });
+}
 basalt_status basalt_step_wait(basalt_engine* e, uint64_t ticket, basalt_output* out, float* logits) {
   return guard([&] { ref(e).wait(ticket, out, logits); });
 }

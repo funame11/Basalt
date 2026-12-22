@@ -154,6 +154,87 @@ impl TensorRole {
     }
 }
 
+/// ドラフターのテンソルの役割。値は C ABI と共有し、本体と同じ役割には同じ値を使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum DraftKind {
+    OutputNorm = 1,
+    AttnNorm = 3,
+    AttnQ = 4,
+    AttnK = 5,
+    AttnV = 6,
+    AttnOutput = 8,
+    AttnQNorm = 9,
+    AttnKNorm = 10,
+    FfnNorm = 12,
+    FfnGate = 13,
+    FfnUp = 14,
+    FfnDown = 15,
+    /// 本体の中間特徴をまとめる行列。
+    FeatureProj = 17,
+    FeatureNorm = 18,
+    SelectorHidden = 19,
+    SelectorPrev = 20,
+    SelectorNext = 21,
+    AttnConvBase = 22,
+    AttnConvProj = 23,
+    FfnConvBase = 24,
+    FfnConvProj = 25,
+}
+
+impl DraftKind {
+    /// 役割と、GGUF での名前。`blk.` で始まる層番号は含まない。
+    pub const ALL: [(Self, &str); 21] = [
+        (Self::OutputNorm, "output_norm.weight"),
+        (Self::FeatureProj, "fc.weight"),
+        (Self::FeatureNorm, "enc.output_norm.weight"),
+        (Self::SelectorHidden, "selector_hidden.weight"),
+        (Self::SelectorPrev, "selector_predecessor.weight"),
+        (Self::SelectorNext, "selector_successor.weight"),
+        (Self::AttnNorm, "attn_norm.weight"),
+        (Self::AttnQ, "attn_q.weight"),
+        (Self::AttnK, "attn_k.weight"),
+        (Self::AttnV, "attn_v.weight"),
+        (Self::AttnOutput, "attn_output.weight"),
+        (Self::AttnQNorm, "attn_q_norm.weight"),
+        (Self::AttnKNorm, "attn_k_norm.weight"),
+        (Self::AttnConvBase, "attn_conv_base"),
+        (Self::AttnConvProj, "attn_conv_proj.weight"),
+        (Self::FfnNorm, "ffn_norm.weight"),
+        (Self::FfnGate, "ffn_gate.weight"),
+        (Self::FfnUp, "ffn_up.weight"),
+        (Self::FfnDown, "ffn_down.weight"),
+        (Self::FfnConvBase, "ffn_conv_base"),
+        (Self::FfnConvProj, "ffn_conv_proj.weight"),
+    ];
+
+    pub fn per_layer(self) -> bool {
+        use DraftKind::*;
+        !matches!(
+            self,
+            OutputNorm | FeatureProj | FeatureNorm | SelectorHidden | SelectorPrev | SelectorNext
+        )
+    }
+
+    /// 候補を選ぶ表。行参照するだけなので RAM に置く。
+    pub fn in_ram(self) -> bool {
+        matches!(self, Self::SelectorPrev | Self::SelectorNext)
+    }
+
+    /// 名前から、役割と層番号を求める。
+    pub fn parse(name: &str) -> Option<(Self, Option<u32>)> {
+        let (layer, stem) = match name.strip_prefix("blk.") {
+            Some(rest) => {
+                let (l, s) = rest.split_once('.')?;
+                (Some(l.parse().ok()?), s)
+            }
+            None => (None, name),
+        };
+        let kind = Self::ALL.iter().find(|k| k.1 == stem)?.0;
+        (kind.per_layer() == layer.is_some()).then_some((kind, layer))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +256,26 @@ mod tests {
             "",
         ] {
             assert_eq!(TensorRole::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn drafter_names() {
+        let p = DraftKind::parse;
+        assert_eq!(p("fc.weight"), Some((DraftKind::FeatureProj, None)));
+        assert_eq!(
+            p("blk.4.attn_conv_base"),
+            Some((DraftKind::AttnConvBase, Some(4)))
+        );
+        for bad in ["attn_q.weight", "blk.1.fc.weight", "blk.0.attn_gate.weight"] {
+            assert_eq!(p(bad), None, "{bad}");
+        }
+        // 本体と同じ名前の役割は、値も同じ
+        for (k, name) in DraftKind::ALL {
+            let same = TensorKind::ALL
+                .into_iter()
+                .find(|t| name.strip_suffix(".weight") == Some(t.stem()));
+            assert!(same.is_none_or(|t| t as u32 == k as u32), "{name}");
         }
     }
 

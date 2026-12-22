@@ -46,6 +46,8 @@ pub enum Error {
     Engine(String),
     /// 呼び出し側の指定が誤っている。
     Invalid(String),
+    /// 呼び出し側が途中で取り消した。
+    Cancelled,
 }
 
 impl Error {
@@ -83,6 +85,7 @@ impl fmt::Display for Error {
             }
             Self::Engine(m) => write!(f, "計算エンジンのエラー: {m}"),
             Self::Invalid(m) => write!(f, "指定が不正です: {m}"),
+            Self::Cancelled => f.write_str("取り消されました"),
         }
     }
 }

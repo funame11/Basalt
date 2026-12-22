@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define BASALT_ABI_VERSION 1u
+#define BASALT_ABI_VERSION 2u
 
 #if defined(_WIN32)
 #  if defined(BASALT_BUILDING_ENGINE)
@@ -31,43 +31,79 @@ typedef int32_t basalt_status;
 #define BASALT_NO_MEMORY 2    // 予算を超えたか、確保できなかった
 #define BASALT_UNSUPPORTED 3  // この PC かモデルでは動かせない
 #define BASALT_DEVICE 4       // GPU の実行エラー。以後このエンジンは使えない
+#define BASALT_CANCELLED 5    // basalt_step_cancel で途中で止めた
 
-// FFN 1 層の担当
+// 重みの担当。copies では 1 << 担当 のビットで表す
 #define BASALT_PLACE_RESIDENT 0u
 #define BASALT_PLACE_STREAMED 1u
 #define BASALT_PLACE_RAM 2u
 
+#define BASALT_NONE 0xFFFFFFFFu
+#define BASALT_KV_BLOCK 256u  // KV を管理する単位(位置の数)
+
 typedef struct basalt_layer {
-  uint32_t place;
-  uint32_t window;   // 直近何トークンまで見るか。0 はグローバル層
-  float rope_theta;  // 0 は RoPE なし
+  uint32_t ffn_place;   // FFN の担当
+  uint32_t ffn_copies;  // 実行中に担当を変えられるよう、重みを置いておく場所の集合。担当を含むこと
+  uint32_t attn_place;  // Attention の担当。常駐か転送
+  uint32_t window;      // 直近何トークンまで見るか。0 はグローバル層
+  float rope_theta;     // 0 は RoPE なし
 } basalt_layer;
+
+// DFlash-2 ドラフター
+typedef struct basalt_draft_config {
+  uint32_t n_layer, d_ff, n_head, n_kv_head;
+  uint32_t block, top_k;  // 1 回に扱う位置の数(先頭は確定済みのトークン)と、位置ごとの候補数
+  uint32_t rank;          // 候補どうしの相性を求める表の幅
+  uint32_t conv_kernel, conv_group;
+  uint32_t window, mask_token, n_targets;
+  float rope_theta, norm_eps;
+  const uint32_t* targets;  // 入力を受け取る本体の層。n_targets 個
+} basalt_draft_config;
 
 typedef struct basalt_config {
   uint32_t struct_size;  // sizeof(basalt_config)
   uint32_t n_layer, d_model, d_ff, n_head, n_kv_head, head_dim, vocab;
-  uint32_t context;
-  uint32_t max_batch;    // 1 ステップのトークン数の上限(64 以下)
-  uint32_t max_outputs;  // 1 ステップでロジットを求める位置の上限
-  uint32_t threads;      // CPU のスレッド数。0 は自動
-  uint32_t use_igpu;     // 0 なら内蔵 GPU を使わない
+  uint32_t context;       // 1 つの系列の長さの上限
+  uint32_t max_batch;     // 1 ステップのトークン数の上限(64 以下)
+  uint32_t max_picks;     // 1 ステップで次のトークンを選ぶ位置の上限
+  uint32_t max_seqs;      // 1 ステップに乗せる系列の上限
+  uint32_t global_blocks, local_blocks;  // グローバル層とローカル層の KV のブロック数
+  uint32_t threads;       // CPU のスレッド数。0 は自動
+  uint32_t use_igpu;      // 0 なら内蔵 GPU を使わない
   float norm_eps, post_norm_eps, logit_scale;
-  float logit_softcap;   // 0 は上限なし
-  uint32_t reserved;
-  uint64_t vram_budget;    // このエンジンが確保してよい VRAM(バイト)
-  uint64_t pinned_budget;  // 転送用に固定してよい RAM(バイト)
-  const basalt_layer* layers;  // n_layer 個。呼び出しの間だけ有効ならよい
+  float logit_softcap;    // 0 は上限なし
+  uint64_t vram_budget;   // このエンジンが確保してよい VRAM(バイト)
+  uint64_t pinned_budget; // 転送用に固定してよい RAM(バイト)
+  const basalt_layer* layers;        // n_layer 個。呼び出しの間だけ有効ならよい
+  const basalt_draft_config* draft;  // NULL ならドラフターなし
 } basalt_config;
 
-// kind は basalt_core::TensorKind、encoding は 0 = F32、1 = INT4_GROUP(docs/FORMAT.md)
+// kind は basalt_core::TensorKind。encoding は 0 = F32、1 = INT4_GROUP(docs/FORMAT.md)、2 = BF16
 #define BASALT_ENC_F32 0u
 #define BASALT_ENC_INT4_GROUP 1u
+#define BASALT_ENC_BF16 2u
 #define BASALT_NO_LAYER 0xFFFFFFFFu
 
 typedef struct basalt_tensor {
-  uint32_t kind, layer, encoding, rows, cols, reserved;
+  uint32_t kind, layer, encoding, rows, cols;
+  uint32_t draft;  // 1 ならドラフターのテンソル
   uint64_t bytes;
 } basalt_tensor;
+
+// 1 つの系列の、確定した KV。表の i 番目は、位置 256i〜256i+255 を持つブロックの番号。
+// ローカル層の範囲から外れた位置は BASALT_NONE でよい。
+typedef struct basalt_seq {
+  const uint32_t* global_blocks;
+  const uint32_t* local_blocks;
+  uint32_t n_blocks;
+  uint32_t length;  // 確定したトークン数
+} basalt_seq;
+
+typedef struct basalt_token {
+  uint32_t id;
+  uint32_t seq;     // seqs の添字
+  uint32_t parent;  // 直前のトークン(tokens の添字。自分より前)。BASALT_NONE なら、確定した列の続き
+} basalt_token;
 
 // temperature が 0 なら greedy。top_k = 0、top_p = 1、min_p = 0 はそれぞれ無効。
 typedef struct basalt_sampling {
@@ -76,22 +112,41 @@ typedef struct basalt_sampling {
   uint32_t top_k;
 } basalt_sampling;
 
-#define BASALT_STEP_MASK 1u    // 抽選の前に basalt_step_mask を待つ
-#define BASALT_STEP_LOGITS 2u  // ロジットを RAM へ書き出す
+// 次のトークンを選ぶ位置
+typedef struct basalt_pick {
+  uint32_t token;  // tokens の添字(昇順)
+  uint32_t mask;   // 使うマスクの番号。BASALT_NONE ならなし
+  basalt_sampling sampling;
+} basalt_pick;
+
+#define BASALT_STEP_LOGITS 1u  // ロジットを RAM へ書き出す
 
 typedef struct basalt_step {
-  const uint32_t* tokens;
-  const uint32_t* outputs;  // ロジットを求める位置(tokens の添字、昇順)
-  uint32_t n_tokens, n_outputs;
-  uint32_t position;        // tokens[0] の位置。KV にある長さ以下なら、その位置まで巻き戻す
-  uint32_t flags;
-  basalt_sampling sampling;
+  const basalt_seq* seqs;
+  const basalt_token* tokens;
+  const basalt_pick* picks;
+  uint32_t n_seqs, n_tokens, n_picks;
+  uint32_t n_masks;  // 1 以上なら、抽選の前に basalt_step_mask を待つ
+  uint32_t flags, reserved;
 } basalt_step;
 
 typedef struct basalt_output {
   uint32_t token;
   float logprob;  // マスクと温度を適用する前の分布での対数確率
 } basalt_output;
+
+// 直前のステップのうち、採用したトークン。seq.length の位置から順に KV へ書く。
+typedef struct basalt_commit {
+  basalt_seq seq;
+  const uint32_t* tokens;  // tokens の添字。親子の順
+  uint32_t n_tokens, reserved;
+} basalt_commit;
+
+typedef struct basalt_draft {
+  basalt_seq seq;
+  uint32_t token;  // まだ本体に渡していない、確定済みの最後のトークン。位置は seq.length
+  uint32_t reserved;
+} basalt_draft;
 
 // 起動時に決まる値
 typedef struct basalt_info {
@@ -106,7 +161,7 @@ typedef struct basalt_info {
 typedef struct basalt_stats {
   uint64_t steps, tokens;
   uint64_t step_ns;       // ステップの所要時間の合計
-  uint64_t gpu_busy_ns;   // NVIDIA GPU が計算していた時間
+  uint64_t gpu_busy_ns;   // NVIDIA GPU が計算していた時間(ドラフトと KV への書き込みを含む)
   uint64_t gpu_wait_ns;   // CPU が GPU の結果を待った時間
   uint64_t ram_ns;        // RAM 側の層の計算
   uint64_t ram_bytes;     // そのうち読んだ重み
@@ -114,6 +169,7 @@ typedef struct basalt_stats {
   uint64_t copy_ns;       // PCIe で重みを送っていた時間
   uint64_t copy_bytes;
   uint64_t resident_bytes, streamed_bytes;  // GPU が計算した FFN の重み
+  uint64_t drafts, draft_ns;  // ドラフトの回数と時間
   float igpu_share[2];    // 直近の割合(gate と up、down)
 } basalt_stats;
 
@@ -123,14 +179,20 @@ typedef struct basalt_layer_time {
   uint64_t begin, cpu_done, igpu_done, end;
 } basalt_layer_time;
 
-static_assert(sizeof(basalt_layer) == 12, "basalt_layer");
-static_assert(sizeof(basalt_config) == 96, "basalt_config");
+static_assert(sizeof(basalt_layer) == 20, "basalt_layer");
+static_assert(sizeof(basalt_draft_config) == 64, "basalt_draft_config");
+static_assert(sizeof(basalt_config) == 112, "basalt_config");
 static_assert(sizeof(basalt_tensor) == 32, "basalt_tensor");
+static_assert(sizeof(basalt_seq) == 24, "basalt_seq");
+static_assert(sizeof(basalt_token) == 12, "basalt_token");
 static_assert(sizeof(basalt_sampling) == 24, "basalt_sampling");
-static_assert(sizeof(basalt_step) == 56, "basalt_step");
+static_assert(sizeof(basalt_pick) == 32, "basalt_pick");
+static_assert(sizeof(basalt_step) == 48, "basalt_step");
 static_assert(sizeof(basalt_output) == 8, "basalt_output");
+static_assert(sizeof(basalt_commit) == 40, "basalt_commit");
+static_assert(sizeof(basalt_draft) == 32, "basalt_draft");
 static_assert(sizeof(basalt_info) == 368, "basalt_info");
-static_assert(sizeof(basalt_stats) == 112, "basalt_stats");
+static_assert(sizeof(basalt_stats) == 128, "basalt_stats");
 static_assert(sizeof(basalt_layer_time) == 40, "basalt_layer_time");
 
 BASALT_API uint32_t basalt_abi_version(void);
@@ -146,13 +208,26 @@ BASALT_API basalt_status basalt_tensor_commit(basalt_engine* e);
 // すべての重みがそろったことを確かめ、計算を始められる状態にする。
 BASALT_API basalt_status basalt_engine_ready(basalt_engine* e);
 
-// 1 ステップを投入してすぐ戻る。同時に投入できるのは 1 つまで。
+// 1 ステップを投入してすぐ戻る。同時に投入できるのは 1 つまで。KV は変わらない。
 BASALT_API basalt_status basalt_step_submit(basalt_engine* e, const basalt_step* step, uint64_t* ticket);
-// 語彙のうち選んでよいトークンのビット列。n_words = ceil(vocab / 32)。
+// 語彙のうち選んでよいトークンのビット列を、n_masks 個続けて渡す。n_words = n_masks * ceil(vocab / 32)。
 BASALT_API basalt_status basalt_step_mask(basalt_engine* e, uint64_t ticket, const uint32_t* bits, uint32_t n_words);
-// 完了を待つ。out は n_outputs 個、logits(NULL 可)は n_outputs * vocab 個。
+// 残りの計算をやめる。wait は BASALT_CANCELLED を返す。すでに終わっていれば何もしない。
+BASALT_API basalt_status basalt_step_cancel(basalt_engine* e, uint64_t ticket);
+// 完了を待つ。out は n_picks 個、logits(NULL 可)は n_picks * vocab 個。
 BASALT_API basalt_status basalt_step_wait(basalt_engine* e, uint64_t ticket, basalt_output* out, float* logits);
+// 完了したステップのトークンを KV に書く。1 ステップに 1 度だけ、次の投入の前に呼ぶ。
+BASALT_API basalt_status basalt_step_commit(basalt_engine* e, uint64_t ticket, const basalt_commit* commits, uint32_t n);
 
+// 続きの候補を求める。ids は [n][block - 1][top_k]、scores は [n][block - 1][前の候補][候補]。
+// 先頭の位置では、前の候補によらず同じ値になる。
+BASALT_API basalt_status basalt_draft_run(basalt_engine* e, const basalt_draft* d, uint32_t n, uint32_t* ids, float* scores);
+
+// KV のブロックを写す。pairs は (元, 先) の組の列。
+BASALT_API basalt_status basalt_kv_copy(basalt_engine* e, const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
+
+// FFN の担当を変える。常駐以外へは、copies に含めた場所にだけ移せる。
+BASALT_API basalt_status basalt_engine_set_places(basalt_engine* e, const uint32_t* places, uint32_t n);
 // 内蔵 GPU が受け持つ行の割合を固定する(0〜1)。負の値で自動調整に戻す。
 BASALT_API basalt_status basalt_engine_set_igpu_share(basalt_engine* e, float gate_up, float down);
 BASALT_API basalt_status basalt_engine_info(basalt_engine* e, basalt_info* out);
