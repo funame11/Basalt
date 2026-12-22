@@ -252,6 +252,13 @@ impl Scheduler {
     pub fn waiting(&self) -> usize {
         self.waiting.len()
     }
+    /// 待たせておける上限に達しているか。
+    pub fn is_full(&self) -> bool {
+        self.waiting.len() >= self.config.max_waiting
+    }
+    pub fn level(&self) -> Level {
+        self.level
+    }
     /// 使用中の KV のブロックの数(グローバル、ローカル)。残してある過去の系列も含む。
     pub fn kv_used(&self) -> (usize, usize) {
         self.kv.used()
