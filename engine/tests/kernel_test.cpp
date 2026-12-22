@@ -74,7 +74,7 @@ const int COUNTS[] = {1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 17, 31, 64};
 TEST(Matmul, EveryDeviceMatchesTheReference) {
   const int rows = 320, cols = 1024;
   const auto m = ref::Matrix::random(rows, cols, rng());
-  Pool pool({0, 2});
+  Pool pool({0, 0});
   Gpu g;
   uint8_t* mem;
   g.reserve(&mem, m.bytes());
@@ -415,4 +415,105 @@ TEST(Igpu, SharedMemoryStaysCoherent) try {
   EXPECT_EQ(wrong, 0) << "そのうち 1 回前の値のまま: " << stale;
 } catch (const Error& e) {
   FAIL() << e.what;
+}
+
+// 各担当を単独で動かしたときの速度。通常のテストでは動かさない:
+//   basalt_engine_tests --gtest_also_run_disabled_tests --gtest_filter=*Throughput
+TEST(Matmul, DISABLED_Throughput) {
+  const int rows = 19968, cols = 6656, G = cols / GROUP, copies = 3;
+  const size_t bytes = Mat::bytes(rows, cols);
+  HostMem w(pages(bytes) * copies);
+  std::vector<uint32_t> seed(1 << 16);
+  for (auto& s : seed) s = rng()();
+  for (size_t i = 0; i < w.size(); i += seed.size() * 4) std::memcpy(w.data() + i, seed.data(), std::min(w.size() - i, seed.size() * 4));
+  const auto at = [&](int c) { return Mat::at(w.data() + pages(bytes) * c, rows, cols); };
+  for (int c = 0; c < copies; ++c) {
+    // 係数は、無限大や非数にならない値にする
+    const Mat m = at(c);
+    const uint16_t h[2] = {0x1000, 0x1400};
+    for (size_t i = 0; i < size_t(rows) * G; ++i) std::memcpy(m.aux + i * 4, h, 4), m.mul[i] &= 63;
+  }
+  Pool pool(physical_cores());
+  pool.pin_caller();
+  Gpu g;
+  uint8_t* mem;
+  Act dx;
+  float* dout;
+  g.reserve(&mem, bytes), g.reserve(&dx.q, cols * 16), g.reserve(&dx.sum, G * 64), g.reserve(&dx.scale, G * 64), g.reserve(&dout, rows * 64);
+  g.commit(size_t(1) << 28);
+  const Mat d = Mat::at(mem, rows, cols);
+  g.upload_matrix(at(0), d, 0, pool);
+  std::string why;
+  const auto ig = Igpu::open(cols, why);
+  const int wid = ig ? ig->share(w.data(), w.size()) : 0;
+  std::printf("  T    CPU         AVX2        内蔵 GPU    NVIDIA GPU (GB/s)\n");
+  for (int T : {1, 2, 3, 4, 6, 8, 16}) {
+    const Input x(tokens(T, cols));
+    HostMem out(size_t(rows) * T * 4);
+    auto* o = reinterpret_cast<float*>(out.data());
+    const auto rate = [&](auto&& f) {
+      std::vector<double> v;
+      for (int i = 0; i < 24; ++i) {
+        const auto t = Clock::now();
+        f(i % copies);
+        v.push_back(double(bytes) / double(ns(t, Clock::now())));
+      }
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    double cpu[2];
+    pool.awake(true);
+    for (bool vnni : {false, true})
+      cpu[vnni] = rate([&](int c) { pool.each(rows, 32, [&](int a, int b) { cpu_matmul(at(c), a, b, T, x.host(), o, vnni); }); });
+    pool.awake(false);
+    double igpu = 0;
+    if (ig) {
+      const Igpu::Input in{ig->share(x.q.host, size_t(cols) * T), ig->share(x.sum.host, size_t(G) * T * 4), ig->share(x.scale.host, size_t(G) * T * 4), G, T};
+      const int oid = ig->share(out.data(), out.size());
+      igpu = rate([&](int c) { ig->submit(in, {{wid, pages(bytes) * c, rows, 0, oid}}), ig->wait(); });
+    }
+    g.upload(dx.q, x.q.host, size_t(cols) * T), g.upload(dx.sum, x.sum.host, size_t(G) * T * 4), g.upload(dx.scale, x.scale.host, size_t(G) * T * 4);
+    const double nv = rate([&](int) { g.matmul(d, dx, T, dout), g.sync(); });
+    std::printf("  %-3d %6.1f      %6.1f      %6.1f      %6.1f\n", T, cpu[1], cpu[0], igpu, nv);
+  }
+  // PCIe 転送と同時に、CPU だけ(T=6)と、CPU と内蔵 GPU(T=8)で行を分けて 15 秒ずつ続ける
+  std::atomic<bool> stop{false};
+  std::thread copier([&] {
+    Gpu c;
+    uint8_t* to;
+    c.reserve(&to, 1 << 24);
+    c.commit(1 << 24);
+    double sum = 0;
+    int n = 0;
+    while (!stop) sum += c.measure_pcie(to, 1 << 24), ++n;
+    std::printf("PCIe %.1f GB/s\n", sum / n / 1e9);
+  });
+  for (int T : {6, 8}) {
+    const Input x(tokens(T, cols));
+    HostMem out(size_t(rows) * T * 4);
+    auto* o = reinterpret_cast<float*>(out.data());
+    const bool both = T == 8 && ig;
+    Igpu::Input in{};
+    int oid = 0;
+    if (both) in = {ig->share(x.q.host, size_t(cols) * T), ig->share(x.sum.host, size_t(G) * T * 4), ig->share(x.scale.host, size_t(G) * T * 4), G, T}, oid = ig->share(out.data(), out.size());
+    pool.awake(true);
+    double f = both ? .4 : 0;
+    const auto start = Clock::now();
+    for (int block = 0; block < 3; ++block) {
+      const auto t = Clock::now();
+      double n = 0;
+      for (; ns(t, Clock::now()) < 5'000'000'000ull; ++n) {
+        const int c = int(n) % copies, mine = int(rows * (1 - f)) / 64 * 64;
+        if (mine < rows) ig->submit(in, {{wid, pages(bytes) * c, rows, mine, oid}});
+        pool.each(mine, 32, [&](int p, int q) { cpu_matmul(at(c), p, q, T, x.host(), o, cpu_has_vnni()); });
+        const bool first = mine == rows || ig->done();
+        if (mine < rows) ig->wait();
+        if (both) f = std::clamp(f + (first ? .004 : -.004), .1, .9);
+      }
+      std::printf("T=%d %s %2.0f 秒: %.1f GB/s(内蔵 GPU %.0f%%)\n", T, both ? "CPU + 内蔵 GPU" : "CPU", double(ns(start, Clock::now())) / 1e9, double(bytes) * n / double(ns(t, Clock::now())), f * 100);
+    }
+    pool.awake(false);
+  }
+  stop = true;
+  copier.join();
 }

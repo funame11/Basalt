@@ -10,7 +10,7 @@
 namespace basalt {
 namespace {
 
-std::vector<int> choose_cores(uint32_t n) {
+std::vector<uint64_t> choose_cores(uint32_t n) {
   auto v = physical_cores();
   if (n && n < v.size()) v.resize(n);
   return v;
@@ -36,11 +36,6 @@ float next_share(float f, double cpu, double igpu) {
   const double r = f / igpu, c = (1 - f) / cpu;
   return float(std::clamp(f + .25 * (r / (r + c) - f), .05, .95));
 }
-// CPU が先に終われば、内蔵 GPU の終了時刻が分かる。逆の場合は CPU の時間を少し下回ると見なす。
-double igpu_time(uint64_t begin, uint64_t cpu, uint64_t end) {
-  return end - cpu > 3000 ? double(end - begin) : double(cpu - begin) * .93;
-}
-
 }  // namespace
 
 Engine::GpuFfn Engine::gpu_ffn(uint8_t* p) const {
@@ -459,9 +454,11 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   // 投入済みの計算を待ち、次の割合を決める
   const auto join = [&](int k, int rows, int mine, uint64_t begin) {
     const uint64_t cpu = now();
+    // 内蔵 GPU が先に終わっていた場合、終了時刻は分からないので、CPU の時間を少し下回ると見なす
+    const bool first = mine < rows && igpu_->done();
     if (mine < rows) igpu_->wait();
     const uint64_t end = now();
-    if (mine < rows && mine > 0 && !fixed_share_) share[k] = next_share(share[k], double(cpu - begin), igpu_time(begin, cpu, end));
+    if (mine < rows && mine > 0 && !fixed_share_) share[k] = next_share(share[k], double(cpu - begin), first ? double(cpu - begin) * .93 : double(end - begin));
     time.cpu_done = cpu, time.igpu_done = mine < rows ? end : 0;
     return end;
   };

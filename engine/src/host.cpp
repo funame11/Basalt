@@ -1,6 +1,7 @@
 #include "host.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <immintrin.h>
 #ifdef _WIN32
 #  include <windows.h>
@@ -29,58 +30,66 @@ HostMem::~HostMem() {
 #endif
 }
 
-std::vector<int> physical_cores() {
-  std::vector<int> v;
+std::vector<uint64_t> physical_cores() {
+  std::vector<uint64_t> v;
 #ifdef _WIN32
   DWORD n = 0;
   GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &n);
   std::vector<uint8_t> b(n);
   if (n && GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(b.data()), &n)) {
-    std::vector<std::pair<int, int>> cores;  // {-効率クラス, 番号}
+    struct Core {
+      int level;  // 効率クラス。大きいほど性能が高い
+      uint64_t mask;
+    };
+    std::vector<Core> cores;
     for (DWORD o = 0; o < n;) {
       const auto* i = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(b.data() + o);
       const auto& g = i->Processor.GroupMask[0];
-      unsigned long cpu;
-      if (g.Group == 0 && _BitScanForward64(&cpu, g.Mask)) cores.emplace_back(-int(i->Processor.EfficiencyClass), int(cpu));
+      if (g.Group == 0) cores.push_back({i->Processor.EfficiencyClass, g.Mask});
       o += i->Size;
     }
-    std::sort(cores.begin(), cores.end());
-    for (const auto& c : cores) v.push_back(c.second);
+    std::stable_sort(cores.begin(), cores.end(), [](const Core& a, const Core& b) { return a.level > b.level; });
+    for (const Core& c : cores) {
+      uint64_t m = c.mask;
+      if (std::has_single_bit(m))
+        for (const Core& o : cores)
+          if (o.level == c.level) m |= o.mask;
+      v.push_back(m);
+    }
   }
 #endif
   if (v.empty())
-    for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency() / 2); ++i) v.push_back(-1);
+    for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency() / 2); ++i) v.push_back(0);
   return v;
 }
 
-static void pin(int cpu) {
+static void pin(uint64_t cpus) {
 #ifdef _WIN32
-  if (cpu >= 0) SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << cpu);
+  if (cpus) SetThreadAffinityMask(GetCurrentThread(), cpus);
+  // 1 本の遅れが全体を待たせるので、通常のプロセスより 1 段だけ優先する。スレッドは計算中しか動かない
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #else
-  (void)cpu;
+  (void)cpus;
 #endif
 }
 
-Pool::Pool(std::vector<int> cpus) : cpus_(std::move(cpus)) {
+Pool::Pool(std::vector<uint64_t> cpus) : cpus_(std::move(cpus)) {
   for (size_t i = 1; i < cpus_.size(); ++i)
     threads_.emplace_back([this, cpu = cpus_[i]] {
       pin(cpu);
-      for (uint64_t seen = 0;; ++seen) {
-        while (gen_.load(std::memory_order_acquire) == seen) {
-          if (awake_.load(std::memory_order_relaxed)) _mm_pause();
-          else gen_.wait(seen, std::memory_order_acquire);
-        }
-        if (stop_.load(std::memory_order_relaxed)) return;
-        (*job_)();
-        left_.fetch_sub(1, std::memory_order_release);
+      while (!stop_.load(std::memory_order_acquire)) {
+        const uint64_t t = ticket_.load(std::memory_order_acquire);
+        if (uint32_t(t)) work();
+        else if (awake_.load(std::memory_order_relaxed)) _mm_pause();
+        else ticket_.wait(t, std::memory_order_acquire);
       }
     });
 }
 
 Pool::~Pool() {
   stop_ = true;
-  gen_.fetch_add(1, std::memory_order_release);
-  gen_.notify_all();
+  ticket_.fetch_add(uint64_t(1) << 32, std::memory_order_release);
+  ticket_.notify_all();
   for (auto& t : threads_) t.join();
 }
 
@@ -88,15 +97,29 @@ void Pool::pin_caller() const { pin(cpus_[0]); }
 
 void Pool::awake(bool on) {
   awake_ = on;
-  if (on) run([] {});
+  if (!on) return;
+  ticket_.fetch_add(uint64_t(1) << 32, std::memory_order_release);
+  ticket_.notify_all();
 }
 
-void Pool::run(const std::function<void()>& f) {
-  job_ = &f;
-  left_.store(int(threads_.size()), std::memory_order_relaxed);
-  gen_.fetch_add(1, std::memory_order_release);
-  gen_.notify_all();
-  f();
+bool Pool::work() {
+  uint64_t t = ticket_.load(std::memory_order_acquire);
+  do {
+    if (!uint32_t(t)) return false;
+  } while (!ticket_.compare_exchange_weak(t, t - 1, std::memory_order_acq_rel, std::memory_order_acquire));
+  (*job_)(parts_ - int(uint32_t(t)));
+  left_.fetch_sub(1, std::memory_order_release);
+  return true;
+}
+
+void Pool::run(int parts, const std::function<void(int)>& job) {
+  job_ = &job;
+  parts_ = parts;
+  left_.store(parts, std::memory_order_relaxed);
+  const uint64_t next = (ticket_.load(std::memory_order_relaxed) >> 32) + 1;
+  ticket_.store(next << 32 | uint32_t(parts), std::memory_order_release);
+  if (!awake_.load(std::memory_order_relaxed)) ticket_.notify_all();
+  while (work()) {}
   while (left_.load(std::memory_order_acquire)) _mm_pause();
 }
 

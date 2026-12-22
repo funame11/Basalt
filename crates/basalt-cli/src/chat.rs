@@ -53,6 +53,12 @@ pub struct Bench {
     prompts: PathBuf,
     #[arg(short = 'n', long, default_value_t = 64)]
     max_tokens: u32,
+    /// 質問の代わりに、指定したトークン数のステップを繰り返し、時間の変化を見る
+    #[arg(long, value_name = "トークン数", value_parser = clap::value_parser!(u32).range(1..=64))]
+    steps: Option<u32>,
+    /// --steps で繰り返す秒数
+    #[arg(long, default_value_t = 40, requires = "steps")]
+    seconds: u64,
     /// 結果を書き出す JSON ファイル
     #[arg(short, long)]
     out: Option<PathBuf>,
@@ -206,7 +212,40 @@ fn speed(s: &Summary, first: Instant) -> f64 {
     f64::from(s.generated.saturating_sub(1)) / first.elapsed().as_secs_f64().max(1e-9)
 }
 
+fn soak(r: &mut Runtime, t: u32, seconds: u64) -> Result<()> {
+    println!(
+        "経過    ステップ(中央値、最大)  GPU 待ち  RAM 側      CPU / 内蔵 GPU     割合         PCIe"
+    );
+    let start = Instant::now();
+    while start.elapsed().as_secs() < seconds {
+        let (begin, first, mut times) = (Instant::now(), r.engine.stats()?, Vec::new());
+        while begin.elapsed().as_secs_f64() < 2.5 {
+            times.push(r.step(t)?);
+        }
+        times.sort_by(f64::total_cmp);
+        let s = r.engine.stats()?.since(&first);
+        let gb = |b: u64, ns: u64| b as f64 / ns.max(1) as f64;
+        println!(
+            "{:4} 秒  {:7.0}、{:5.0} ms       {:4.0} ms   {:4.1} GB/s   {:4.1} / {:4.1} GB/s   {:.2} / {:.2}  {:4.1} GB/s",
+            start.elapsed().as_secs(),
+            times[times.len() / 2] * 1e3,
+            times[times.len() - 1] * 1e3,
+            s.gpu_wait_ns as f64 / s.steps as f64 / 1e6,
+            gb(s.ram_bytes, s.ram_ns),
+            gb(s.cpu_bytes, s.ram_ns),
+            gb(s.igpu_bytes, s.ram_ns),
+            s.igpu_share[0],
+            s.igpu_share[1],
+            gb(s.copy_bytes, s.step_ns),
+        );
+    }
+    Ok(())
+}
+
 pub fn bench(a: Bench) -> Result<()> {
+    if let Some(t) = a.steps {
+        return soak(&mut a.open.start()?, t, a.seconds);
+    }
     let text = std::fs::read(&a.prompts).map_err(|e| Error::io(a.prompts.display(), e))?;
     let prompts: Vec<Value> = serde_json::from_slice(&text)
         .map_err(|e| Error::format(format!("{}: {e}", a.prompts.display())))?;

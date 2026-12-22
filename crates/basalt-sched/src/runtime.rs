@@ -124,8 +124,8 @@ pub struct Timing {
 }
 
 impl Runtime {
-    /// T トークンのステップを `rounds` 回計算する。最初の 4 回は分担の調整に使い、結果に入れない。
-    pub fn time_step(&mut self, t: u32, rounds: u32) -> Result<(Vec<f64>, Sample)> {
+    /// 決まった内容の T トークンのステップを 1 回計算し、かかった秒数を返す。
+    pub fn step(&mut self, t: u32) -> Result<f64> {
         let tokens: Vec<u32> = (0..t).map(|i| 1000 + i * 37).collect();
         let outputs = [t - 1];
         let step = Step {
@@ -136,19 +136,22 @@ impl Runtime {
             masked: false,
             logits: false,
         };
+        let before = self.engine.stats()?.step_ns;
+        self.engine.run(&step)?;
+        Ok((self.engine.stats()?.step_ns - before) as f64 / 1e9)
+    }
+
+    /// T トークンのステップを `rounds` 回計算する。最初の 4 回は分担の調整に使い、結果に入れない。
+    pub fn time_step(&mut self, t: u32, rounds: u32) -> Result<(Vec<f64>, Sample)> {
         for _ in 0..4 {
-            self.engine.run(&step)?;
+            self.step(t)?;
         }
         let first = self.engine.stats()?;
-        let mut last = first;
-        let mut times = Vec::new();
-        for _ in 0..rounds {
-            self.engine.run(&step)?;
-            let now = self.engine.stats()?;
-            times.push((now.step_ns - last.step_ns) as f64 / 1e9);
-            last = now;
-        }
+        let mut times = (0..rounds)
+            .map(|_| self.step(t))
+            .collect::<Result<Vec<_>>>()?;
         times.sort_by(f64::total_cmp);
+        let last = self.engine.stats()?;
         let p = &self.prepared.plan;
         let gpu_ffn = p.layers.len() as u32 - p.count(basalt_plan::Place::Ram);
         Ok((times, sample(&last.since(&first), gpu_ffn)))
