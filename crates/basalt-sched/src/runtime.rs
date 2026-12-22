@@ -279,8 +279,8 @@ impl Runtime {
         std::mem::take(&mut self.adapt.log)
     }
 
-    /// `layers` 層を VRAM から外した担当にする。
-    fn evict(&mut self, layers: u32) -> Result<()> {
+    /// `layers` 層を VRAM から外した担当にする。0 で元に戻る。
+    pub fn evict(&mut self, layers: u32) -> Result<()> {
         let Some(t) = &mut self.sched.tuner else {
             return Ok(());
         };
