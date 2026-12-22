@@ -6,7 +6,7 @@ use basalt_format::dnst::{Dnst, Entry};
 use basalt_format::quant::parse_target;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(clap::Args)]
@@ -19,7 +19,7 @@ pub struct Convert {
     /// 一緒に入れる DFlash-2 ドラフターの GGUF ファイル
     #[arg(long)]
     draft: Option<PathBuf>,
-    /// SafeTensors の行列の精度(q4_k か q6_k)。GGUF は元の精度を保つ
+    /// SafeTensors の行列の精度(q4_k か q6_k)。4 bit と 6 bit の GGUF は元の精度を保つ
     #[arg(long, value_name = "精度")]
     quant: Option<String>,
     /// SafeTensors の出力ヘッドの精度(q4_k か q6_k)
@@ -42,8 +42,13 @@ pub fn convert(a: Convert) -> Result<()> {
     if let Some(s) = &a.quant_output {
         q.output = parse_target(s)?;
     }
+    run(&a.model, a.draft.as_deref(), &a.out, q)
+}
+
+/// 進み具合を表示しながら変換する。
+pub fn run(model: &Path, draft: Option<&Path>, out: &Path, q: Quant) -> Result<()> {
     let (t0, mut done, live) = (Instant::now(), 0u64, std::io::stderr().is_terminal());
-    run_convert(&a.model, a.draft.as_deref(), &a.out, q, &mut |n, name| {
+    run_convert(model, draft, out, q, &mut |n, name| {
         done += n;
         if live {
             eprint!("\r{:6.2} GB  {name:<40}", done as f64 / GB);
@@ -55,7 +60,7 @@ pub fn convert(a: Convert) -> Result<()> {
     }
     println!(
         "{} を作成しました({:.2} GB、{:.0} 秒)",
-        a.out.display(),
+        out.display(),
         done as f64 / GB,
         t0.elapsed().as_secs_f64()
     );

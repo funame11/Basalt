@@ -19,6 +19,10 @@ basalt-plan.workspace = true
 basalt-sched.workspace = true
 basalt-text.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

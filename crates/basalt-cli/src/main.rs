@@ -2,12 +2,13 @@
 
 mod chat;
 mod doctor;
+mod launch;
 mod model;
 mod open;
 mod serve;
 mod top;
 
-use basalt_core::Error;
+use basalt_core::{Error, Result};
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
@@ -20,6 +21,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// モデルの取得から起動までを、案内に沿って行う
+    Launch(launch::Launch),
     /// GGUF または SafeTensors のモデルを .dnst に変換する
     Convert(model::Convert),
     /// .dnst の構造、精度、容量を表示する
@@ -37,15 +40,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let r = match Cli::parse().command {
-        Command::Convert(a) => model::convert(a),
-        Command::Inspect(a) => model::inspect(a),
-        Command::Run(a) => chat::run(a),
-        Command::Serve(a) => serve::serve(a),
-        Command::Top(a) => top::top(a),
-        Command::Bench(a) => chat::bench(a),
-        Command::Doctor(a) => doctor::doctor(a),
-    };
+    let r = run(Cli::parse().command);
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -57,5 +52,21 @@ fn main() -> ExitCode {
                 1
             })
         }
+    }
+}
+
+fn run(c: Command) -> Result<()> {
+    match c {
+        Command::Launch(a) => match launch::launch(a)? {
+            Some(args) => run(Cli::parse_from(args).command),
+            None => Ok(()),
+        },
+        Command::Convert(a) => model::convert(a),
+        Command::Inspect(a) => model::inspect(a),
+        Command::Run(a) => chat::run(a),
+        Command::Serve(a) => serve::serve(a),
+        Command::Top(a) => top::top(a),
+        Command::Bench(a) => chat::bench(a),
+        Command::Doctor(a) => doctor::doctor(a),
     }
 }

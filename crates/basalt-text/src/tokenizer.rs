@@ -51,8 +51,16 @@ impl Tokenizer {
             Some(s) => s.clone(),
             None => to_json(spec)?,
         };
+        let inner = tokenizers::from_bytes(text.as_bytes()).map_err(bad)?;
+        // 番号がずれると、エラーにならずに出力だけがおかしくなる
+        let marks = spec.tokens.iter().zip(&spec.types).enumerate();
+        for (id, (t, _)) in marks.filter(|(_, (_, ty))| matches!(**ty, CONTROL | USER_DEFINED)) {
+            if inner.token_to_id(t) != Some(id as u32) {
+                return Err(bad(format!("{t:?} の番号が {id} になりません")));
+            }
+        }
         Ok(Self {
-            inner: tokenizers::from_bytes(text.as_bytes()).map_err(bad)?,
+            inner,
             bos: spec.bos,
             stops: spec.stops.clone(),
         })
@@ -171,7 +179,9 @@ fn to_json(spec: &TokenizerSpec) -> Result<String> {
                 "id": id, "content": token, "single_word": false, "lstrip": false,
                 "rstrip": false, "normalized": false, "special": ty == CONTROL,
             }));
-        } else if vocab.insert(token.clone(), Value::from(id)).is_some() {
+        }
+        // 制御トークンも語彙に入れる。入れないと、番号が語彙の最後から振り直される
+        if vocab.insert(token.clone(), Value::from(id)).is_some() {
             return Err(Error::format(format!(
                 "トークン {token:?} が重複しています"
             )));
@@ -225,6 +235,18 @@ pub(crate) mod tests {
             stops: vec![258],
             ..Default::default()
         }
+    }
+
+    /// 制御トークンの後にも語彙が続くモデルで、番号がずれない。
+    #[test]
+    fn control_tokens_keep_their_ids() {
+        let mut s = tiny();
+        s.tokens.insert(3, "<x>".into());
+        s.types.insert(3, USER_DEFINED);
+        let t = Tokenizer::new(&s).unwrap();
+        assert_eq!(t.encode("<x>a<|eot|>").unwrap(), [3, u32::from(b'a') + 1, 259]);
+        assert_eq!(t.pieces(260)[3], b"<x>");
+        assert_eq!(t.pieces(260)[259], b"\xFF<|eot|>");
     }
 
     #[test]

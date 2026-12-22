@@ -151,8 +151,13 @@ pub fn run(a: Run) -> Result<()> {
         };
         messages.push(json!({"role": "user", "content": text}));
         let (prompt, style) = encode(&r, &messages, a.reasoning.as_deref())?;
-        let answer = reply(&mut r, prompt, style, &params, !a.hide_reasoning)?;
-        messages.push(json!({"role": "assistant", "content": answer}));
+        let (answer, thought) = reply(&mut r, prompt, style, &params, !a.hide_reasoning)?;
+        let mut m = json!({"role": "assistant", "content": answer});
+        if matches!(style, Style::Think { .. }) {
+            // テンプレートが履歴に推論も入れるモデルでは、残さないと計算を使い回せない
+            m["reasoning_content"] = thought.into();
+        }
+        messages.push(m);
         if one_shot {
             return Ok(());
         }
@@ -160,17 +165,18 @@ pub fn run(a: Run) -> Result<()> {
     }
 }
 
-/// 1 回分の返答を表示しながら生成し、利用者向けの本文を返す。
+/// 1 回分の返答を表示しながら生成し、利用者向けの本文と、推論を返す。
 fn reply(
     r: &mut Runtime,
     prompt: Vec<u32>,
     style: Style,
     p: &Params,
     reasoning: bool,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let color = std::io::stdout().is_terminal();
     let (mut decoder, mut channels) = (r.tokenizer.decoder(), Channels::new(style));
-    let (mut now, mut answer, mut failed) = (Channel::Answer, String::new(), None);
+    let (mut now, mut failed) = (Channel::Answer, None);
+    let (mut answer, mut thought) = (String::new(), String::new());
     let mut show = |text: &str| {
         for piece in channels.push(text) {
             match piece {
@@ -187,8 +193,10 @@ fn reply(
                     now = c;
                 }
                 Piece::Text(t) => {
-                    if now == Channel::Answer {
-                        answer.push_str(&t);
+                    match now {
+                        Channel::Answer => answer.push_str(&t),
+                        Channel::Reasoning => thought.push_str(&t),
+                        _ => {}
                     }
                     if reasoning || now != Channel::Reasoning {
                         print!("{t}");
@@ -241,7 +249,7 @@ fn reply(
         sum.generated,
         f64::from(sum.generated.saturating_sub(1)) / first.elapsed().as_secs_f64().max(1e-9)
     );
-    Ok(answer)
+    Ok((answer, thought))
 }
 
 fn soak(r: &mut Runtime, t: u32, seconds: u64) -> Result<()> {

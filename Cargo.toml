@@ -32,10 +32,11 @@ rayon = "1"
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 tempfile = "3"
 tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "normalizers", "regex"] }
 tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-windows = { version = "0.101", features = ["Win32_Graphics_Dxgi", "Win32_System_SystemInformation"] }
+windows = { version = "0.101", features = ["Win32_Graphics_Dxgi", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
