@@ -9,6 +9,10 @@ use serde_json::{Map, Value};
 pub struct ChatTemplate {
     env: Environment<'static>,
     bos: String,
+    /// テンプレートが `developer` の役割を知っているか。
+    developer: bool,
+    /// 推論の強さの最大が `high` ではなく `xhigh` か。
+    xhigh: bool,
 }
 
 /// Python の `json.dumps(ensure_ascii=False)` と同じ区切りで書く。
@@ -108,7 +112,12 @@ impl ChatTemplate {
         });
         env.add_template_owned("chat", drop_generation_tags(source))
             .map_err(|e| Error::unsupported(format!("チャットテンプレート: {e:#}")))?;
-        Ok(Self { env, bos })
+        Ok(Self {
+            env,
+            bos,
+            developer: source.contains("developer"),
+            xhigh: source.contains("'xhigh'") && !source.contains("'high'"),
+        })
     }
 
     /// 会話を、続きを生成できる形の文字列にする。`extra` はテンプレート独自の変数(推論の強さなど)。
@@ -124,6 +133,25 @@ impl ChatTemplate {
         ctx.extend(extra.clone());
         let mut messages = messages.clone();
         parse_arguments(&mut messages);
+        if !self.developer {
+            for m in messages.as_array_mut().into_iter().flatten() {
+                if m["role"] == "developer" {
+                    m["role"] = "system".into();
+                }
+            }
+        }
+        if self.xhigh {
+            // OpenAI の API の値を、テンプレートが受け付ける値に読み替える
+            match ctx.get("reasoning_effort").and_then(Value::as_str) {
+                Some("high") => drop(ctx.insert("reasoning_effort".into(), "xhigh".into())),
+                Some("minimal") => drop(ctx.insert("reasoning_effort".into(), "low".into())),
+                Some("none") => {
+                    ctx.remove("reasoning_effort");
+                    ctx.insert("enable_thinking".into(), false.into());
+                }
+                _ => {}
+            }
+        }
         ctx.insert("messages".into(), messages);
         if let Some(t) = tools {
             ctx.insert("tools".into(), t.clone());
@@ -181,6 +209,24 @@ mod tests {
         let v = json!([{"tool_calls": [{"function": {"arguments": "{\"k\": 3}"}}]}]);
         let t = "{{ messages[0].tool_calls[0].function.arguments.k + 1 }}";
         assert_eq!(render(t, v).unwrap(), "4");
+    }
+
+    /// Qwen のテンプレートは、OpenAI の API の役割と推論の強さの一部を受け付けない。
+    #[test]
+    fn names_the_template_does_not_know_are_translated() {
+        let t = "{{ messages[0].role }} {{ reasoning_effort|default('xhigh') }} {{ enable_thinking|default(true) }}";
+        let c = ChatTemplate::new(t, String::new()).unwrap();
+        for (effort, want) in [
+            ("high", "system xhigh True"),
+            ("minimal", "system low True"),
+            ("medium", "system medium True"),
+            ("none", "system xhigh False"),
+        ] {
+            let mut extra = Map::new();
+            extra.insert("reasoning_effort".into(), effort.into());
+            let got = c.render(&json!([{"role": "developer"}]), None, &extra);
+            assert_eq!(got.unwrap(), want);
+        }
     }
 
     #[test]

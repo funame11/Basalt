@@ -8,18 +8,56 @@
 //! </atem:function_calls>
 //! ```
 //!
-//! 文字列はそのまま、ほかの値は JSON で書かれる。どちらかは、関数の定義で決まる。
+//! Qwen は同じ内容を `<tool_call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n</function>\n</tool_call>`
+//! と書く。文字列はそのまま、ほかの値は JSON で書かれる。どちらかは、関数の定義で決まる。
 
 use crate::grammar::{Function, Kind, kind};
 use serde_json::Value;
 
-const INVOKE: &str = "<atem:invoke name=\"";
-const PARAMETER: &str = "<atem:parameter name=\"";
-const END: &str = "</atem:invoke>";
-const CLOSE: &str = "</atem:parameter>";
+/// 呼び出しの書式。`invoke` + 名前 + `named` + 改行、`parameter` + 名前 + `value` + 値 + `close` + 改行の
+/// 繰り返し、`end` の順に並ぶ。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Syntax {
+    /// 書き出しと、最後に付くもの。
+    pub(crate) before: &'static str,
+    pub(crate) after: &'static str,
+    pub(crate) invoke: &'static str,
+    pub(crate) named: &'static str,
+    pub(crate) parameter: &'static str,
+    pub(crate) value: &'static str,
+    pub(crate) close: &'static str,
+    pub(crate) end: &'static str,
+    /// 名前の中の記号を、`&lt;` のように書き換えるか。
+    pub(crate) escaped: bool,
+}
+
+pub static MUSE: Syntax = Syntax {
+    before: "<atem:function_calls>\n",
+    after: "\n</atem:function_calls>",
+    invoke: "<atem:invoke name=\"",
+    named: "\">",
+    parameter: "<atem:parameter name=\"",
+    value: "\">",
+    close: "</atem:parameter>",
+    end: "</atem:invoke>",
+    escaped: true,
+};
+
+/// `<tool_call>` に続く部分。
+pub static QWEN: Syntax = Syntax {
+    before: "\n",
+    after: "\n</tool_call>",
+    invoke: "<function=",
+    named: ">",
+    parameter: "<parameter=",
+    value: ">\n",
+    close: "\n</parameter>",
+    end: "</function>",
+    escaped: false,
+};
 
 enum State {
-    /// `<atem:invoke …>` を待っている。
+    /// 関数の名前を待っている。
     Head,
     /// 次の引数か、終わりを待っている。
     Between,
@@ -30,6 +68,7 @@ enum State {
 
 /// 1 回の呼び出し。返す断片をつなぐと、JSON のオブジェクトになる。
 pub struct Arguments {
+    syntax: &'static Syntax,
     /// 関数の定義。知らない関数なら `None`。
     function: Option<Function>,
     state: State,
@@ -65,8 +104,9 @@ pub fn partial(s: &str, mark: &str) -> usize {
 }
 
 impl Arguments {
-    pub fn new(function: Option<Function>) -> Self {
+    pub fn new(function: Option<Function>, syntax: &'static Syntax) -> Self {
         Self {
+            syntax,
             function,
             state: State::Head,
             buffer: String::new(),
@@ -88,35 +128,40 @@ impl Arguments {
     }
 
     /// `mark` の次から、`end` の手前までを取り出す。
-    fn attribute(&mut self, mark: &str) -> Option<String> {
+    fn attribute(&mut self, mark: &str, end: &str) -> Option<String> {
         let from = self.buffer.find(mark)? + mark.len();
-        let to = from + self.buffer[from..].find("\">")?;
-        let name = unescape(&self.buffer[from..to]);
-        self.buffer.drain(..to + 2);
+        let to = from + self.buffer[from..].find(end)?;
+        let name = &self.buffer[from..to];
+        let name = match self.syntax.escaped {
+            true => unescape(name),
+            false => name.to_owned(),
+        };
+        self.buffer.drain(..to + end.len());
         Some(name)
     }
 
     pub fn push(&mut self, text: &str) -> String {
         self.buffer.push_str(text);
         let mut out = String::new();
+        let syntax = self.syntax;
         loop {
             match self.state {
                 State::Head => {
-                    if self.attribute(INVOKE).is_none() {
+                    if self.attribute(syntax.invoke, syntax.named).is_none() {
                         return out;
                     }
                     out.push('{');
                     self.state = State::Between;
                 }
                 State::Between => {
-                    let end = self.buffer.find(END);
-                    let next = self.buffer.find(PARAMETER);
+                    let end = self.buffer.find(syntax.end);
+                    let next = self.buffer.find(syntax.parameter);
                     if end.is_some_and(|e| next.is_none_or(|n| e < n)) {
                         out.push('}');
                         self.state = State::Done;
                         continue;
                     }
-                    let Some(name) = self.attribute(PARAMETER) else {
+                    let Some(name) = self.attribute(syntax.parameter, syntax.value) else {
                         return out;
                     };
                     out.push_str(if self.any { ", " } else { "" });
@@ -130,25 +175,25 @@ impl Arguments {
                     self.state = State::Value(kind);
                 }
                 State::Value(Kind::Text) => {
-                    let end = self.buffer.find(CLOSE);
+                    let end = self.buffer.find(syntax.close);
                     // 閉じるタグの書き出しかもしれない部分は、続きを見るまで送らない
-                    let safe = self.buffer.len() - partial(&self.buffer, CLOSE);
+                    let safe = self.buffer.len() - partial(&self.buffer, syntax.close);
                     let text: String = self.buffer.drain(..end.unwrap_or(safe)).collect();
                     out.push_str(&escaped(&text));
                     if end.is_none() {
                         return out;
                     }
-                    self.buffer.drain(..CLOSE.len());
+                    self.buffer.drain(..syntax.close.len());
                     out.push('"');
                     self.state = State::Between;
                 }
                 State::Value(_) => {
                     // 正しい JSON だと分かるまで送らない
-                    let Some(end) = self.buffer.find(CLOSE) else {
+                    let Some(end) = self.buffer.find(syntax.close) else {
                         return out;
                     };
                     let text: String = self.buffer.drain(..end).collect();
-                    self.buffer.drain(..CLOSE.len());
+                    self.buffer.drain(..syntax.close.len());
                     match serde_json::from_str::<serde::de::IgnoredAny>(&text) {
                         Ok(_) => out.push_str(text.trim()),
                         Err(_) => out.push_str(&Value::from(text).to_string()),
@@ -192,7 +237,7 @@ mod tests {
             "a\"<&": "", "maybe": null});
         let chars: Vec<char> = TEXT.chars().collect();
         for n in [1, 2, 3, 7, 20, chars.len()] {
-            let mut a = Arguments::new(Some(function()));
+            let mut a = Arguments::new(Some(function()), &MUSE);
             let out: String = chars
                 .chunks(n)
                 .map(|c| a.push(&c.iter().collect::<String>()))
@@ -203,8 +248,23 @@ mod tests {
     }
 
     #[test]
+    fn the_other_syntax_gives_the_same_json() {
+        let text = "\n<function=f>\n<parameter=text>\n 1\n</para \"&lt;\n\n</parameter>\n\
+            <parameter=n>\n3\n</parameter>\n<parameter=list>\n[1]\n</parameter>\n</function>\n</tool_call>";
+        let want = json!({"text": " 1\n</para \"&lt;\n", "n": 3, "list": [1]});
+        let chars: Vec<char> = text.chars().collect();
+        for n in [1, 2, 5, chars.len()] {
+            let mut a = Arguments::new(Some(function()), &QWEN);
+            let parts = chars.chunks(n).map(|c| c.iter().collect::<String>());
+            let out: String = parts.map(|c| a.push(&c)).collect();
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), want, "{n}");
+            assert!(a.is_complete());
+        }
+    }
+
+    #[test]
     fn strings_stream_without_waiting_for_the_end() {
-        let mut a = Arguments::new(Some(function()));
+        let mut a = Arguments::new(Some(function()), &MUSE);
         let head = a.push("<atem:invoke name=\"f\">\n<atem:parameter name=\"text\">ab<");
         assert_eq!(head, "{\"text\": \"ab");
         assert_eq!(a.push("c"), "<c");
@@ -213,10 +273,10 @@ mod tests {
 
     #[test]
     fn unknown_functions_still_give_json() {
-        let mut a = Arguments::new(None);
+        let mut a = Arguments::new(None, &MUSE);
         let out = a.push("<atem:invoke name=\"g\"><atem:parameter name=\"x\">a b</atem:parameter><atem:parameter name=\"y\">1</atem:parameter></atem:invoke>");
         assert_eq!(out, "{\"x\": \"a b\", \"y\": 1}");
-        let mut a = Arguments::new(None);
+        let mut a = Arguments::new(None, &MUSE);
         assert_eq!(a.push("<atem:invoke name=\"g\">\n</atem:invoke>"), "{}");
     }
 }
