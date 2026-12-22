@@ -1,6 +1,7 @@
 //! モデルを開くときの共通の指定と、読み込みの表示。
 
 use basalt_core::Result;
+use basalt_plan::Place;
 use basalt_sched::{Config, Options, Prepared, Runtime};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -53,6 +54,17 @@ impl Open {
             draft: !self.no_draft,
             adapt: !self.fixed,
         }
+    }
+
+    /// 1 件のときと比べて、ドラフターも PCIe での転送も失わずに済む、最大の同時数(4 まで)。
+    ///
+    /// 系列ごとの状態が大きいモデルでは、同時数を増やすと VRAM が足りなくなり、かえって遅くなる。
+    pub fn most_parallel(&self) -> Result<u32> {
+        let plan = |n| Prepared::new(&self.model, &self.options(n)).map(|p| p.plan);
+        let key = |p: &basalt_plan::Plan| (p.draft, p.count(Place::Streamed) > 0);
+        let one = key(&plan(1)?);
+        let fits = |&n: &u32| plan(n).is_ok_and(|p| key(&p) == one);
+        Ok((2..=4).rev().find(fits).unwrap_or(1))
     }
 
     pub fn start(&self, parallel: u32, c: Config) -> Result<Runtime> {

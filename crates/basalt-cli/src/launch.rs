@@ -68,7 +68,7 @@ static CATALOG: [Item; 2] = [
     Item {
         id: "qwen3.8",
         name: "Qwen3.8 27B",
-        about: "推論の強さを選べる。ツール呼び出しに対応",
+        about: "推論の強さを選べる。推論なしも可",
         main: Source {
             repo: QWEN,
             revision: QWEN_REVISION,
@@ -83,12 +83,12 @@ static CATALOG: [Item; 2] = [
             size: 2_056_414_752,
             sha256: "36217a655ca56629c8e7aa594ade5e9806bd379c9fbd8fdc63aa49d7d3d28ee0",
         },
-        size: 17_500_000_000,
+        size: 16_850_000_000,
     },
     Item {
         id: "muse",
         name: "Muse Glimmer 1.5 30B",
-        about: "この PC の構成では最も速い。ツール呼び出しに対応",
+        about: "速さを優先するならこちら",
         main: Source {
             repo: MUSE,
             revision: MUSE_REVISION,

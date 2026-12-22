@@ -66,7 +66,7 @@ def ask(client, text, stream, **more):
     if stream:
         more["stream_options"] = {"include_usage": True}
     r = client.chat.completions.create(model="basalt", messages=messages, stream=stream,
-                                       reasoning_effort="low", max_tokens=700, **more)
+                                       reasoning_effort="low", max_tokens=2000, **more)
     if stream:
         return gather(r)
     m = r.choices[0].message

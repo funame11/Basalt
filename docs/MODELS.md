@@ -17,10 +17,11 @@
 | 変換後の大きさ | 16.8 GB | 16.2 GB |
 | 重みの精度 | 4 bit(出力ヘッドは 6 bit) | 4 bit |
 | 投機(DFlash-2) | あり | あり |
+| 同時に進めるリクエスト(既定) | 1 件 | 4 件まで |
 | 推論の強さ | `none`、`low`、`medium`、`xhigh` | `low`、`medium`、`high`、`xhigh` |
 | ツール呼び出し、JSON Schema | あり | あり |
 | 画像の入力 | なし | なし |
-| 速さ(単一、平均) | @QWEN@ tok/s | 16.4 tok/s |
+| 速さ(単一、平均) | 13.8 tok/s | 16.4 tok/s |
 | 配布元 | [ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) | [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
 
 モデルには、それぞれの配布元の利用条件が適用されます。
@@ -28,6 +29,10 @@
 ### Qwen3.8 の精度
 
 配布されている GGUF は、FFN が 4 bit、Attention と出力ヘッドが 8 bit です。そのままでは 8 GB の VRAM に載らないため、変換のときに Attention を 4 bit、出力ヘッドを 6 bit に落とします。元の GGUF と最も確率の高いトークンが一致した割合は 96.7 % で、llama.cpp を同じ精度にした場合(96.1 %)と同じくらいです([測定](QUALITY.md#qwen38-27b))。
+
+### 同時に進める数
+
+API サーバーは、速さを保てる範囲で同時数を決めます。Qwen3.8 はリクエストごとに使う VRAM が多く、8 GB では 1 件です。残りは順番を待ちます。`basalt serve <モデル.dnst> --parallel 4` のように指定すると、投機に使うドラフターが VRAM に載らなくなることがあります。
 
 ### 会話の続き
 
