@@ -1,0 +1,11 @@
+# P0-09 の試作。製品コードではなく、1 ステップの時間を測るためだけに使う。
+cmake_minimum_required(VERSION 4.0)
+project(basalt_step_proto LANGUAGES CXX CUDA)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CUDA_STANDARD 20)
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/arch:AVX2>" "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>")
+add_executable(step main.cpp cpu.cpp igpu.cpp gpu.cu)
+set_target_properties(step PROPERTIES CUDA_ARCHITECTURES 89)
+target_compile_definitions(step PRIVATE NOMINMAX CL_TARGET_OPENCL_VERSION=300)
+target_include_directories(step PRIVATE "$ENV{CUDA_PATH}/include")
+target_link_libraries(step PRIVATE "$ENV{CUDA_PATH}/lib/x64/OpenCL.lib")
