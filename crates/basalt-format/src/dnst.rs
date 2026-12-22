@@ -94,6 +94,12 @@ impl Index {
         self.tensors.iter().find(|t| t.name == name)
     }
 
+    /// 行列に Q4_K か Q6_K を使うか。計算できるのは NVIDIA GPU だけなので、すべて VRAM に置く。
+    pub fn block_weights(&self) -> bool {
+        let block = |t: &Entry| matches!(t.encoding, Encoding::Q4K | Encoding::Q6K);
+        self.tensors.iter().any(block)
+    }
+
     fn blobs(&self) -> impl Iterator<Item = (&str, &Blob)> {
         let draft = self.draft.iter().flat_map(|d| &d.tensors);
         self.tensors
@@ -107,7 +113,7 @@ impl Index {
     fn check(&self, data_end: u64) -> Result<()> {
         self.model.validate()?;
         let n = self.model.n_layer();
-        for kind in TensorKind::ALL {
+        for kind in TensorKind::ALL.into_iter().filter(|&k| self.model.has(k)) {
             let layers = if kind.per_layer() { 0..n } else { 0..1 };
             for l in layers {
                 let layer = kind.per_layer().then_some(l);

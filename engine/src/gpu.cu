@@ -23,6 +23,7 @@
 #include <bit>
 #include <deque>
 #include <immintrin.h>
+#include <type_traits>
 
 namespace basalt {
 namespace {
@@ -97,6 +98,145 @@ __global__ void k_matmul(const uint8_t* codes, const uint8_t* aux, const uint8_t
     for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j];
 }
 
+// ---- ggml の Q4_K と Q6_K × INT8 の行列積 ----
+// 分担と読む順序は k_matmul と同じ。小ブロックごとの内積に 6 ビットか 8 ビットの係数を掛け、整数のまま 1 群分を足す。
+__device__ int byte_of(unsigned w, int i) { return w >> i * 8 & 255; }
+template <int N>
+__device__ void load_groups(const int8_t* x, const float* xs, int g, int T, int t0, int valid, int* sx, float* sc) {
+  const int tid = threadIdx.x;
+  const int* xw = reinterpret_cast<const int*>(x);
+  for (int i = tid; i < 2 * N * 64; i += MB) {
+    const int h = i / (N * 64), j = i / 64 % N;
+    sx[i] = j < valid ? xw[(size_t(g + h) * T + t0 + j) * 64 + i % 64] : 0;
+  }
+  if (tid < 2 * N) sc[tid] = tid % N < valid ? xs[(g + tid / N) * T + t0 + tid % N] : 0;
+}
+template <int N>
+__global__ void k_matmul_q4k(const uint8_t* codes, const uint8_t* aux, const uint8_t*, int rows, int G, int T, int t0, int valid,
+                             const int8_t* x, const int* xsub, const float* xs, float* out) {
+  __shared__ int sx[2 * N * 64], sb[2 * N * 8];
+  __shared__ float sc[2 * N];
+  const int tid = threadIdx.x, row = blockIdx.x * MB + tid, lane = row % 32;
+  const bool on = row < rows;
+  const uint4* w = reinterpret_cast<const uint4*>(codes) + size_t(row / 32) * G * 256 + lane;
+  const uint4* a = reinterpret_cast<const uint4*>(aux) + size_t(row / 32) * G * 32 + lane;
+  float acc[N];
+  for (int j = 0; j < N; ++j) acc[j] = 0;
+  for (int g = 0; g < G; ++g) {
+    const int h = g % 2;
+    if (!h) {
+      __syncthreads();
+      load_groups<N>(x, xs, g, T, t0, valid, sx, sc);
+      for (int i = tid; i < 2 * N * 8; i += MB) {
+        const int j = i / 8 % N;
+        sb[i] = j < valid ? xsub[(size_t(g + i / (N * 8)) * T + t0 + j) * 8 + i % 8] : 0;
+      }
+      __syncthreads();
+    }
+    if (!on) continue;
+    const uint4 c = a[g * 32];
+    const unsigned ls[2] = {c.y & 0x3F3F3F3F, (c.w & 0x0F0F0F0F) | (c.y >> 2 & 0x30303030)};
+    const unsigned lm[2] = {c.z & 0x3F3F3F3F, (c.w >> 4 & 0x0F0F0F0F) | (c.z >> 2 & 0x30303030)};
+    int s[N], m[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) s[j] = m[j] = 0;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      int lo[N], hi[N];
+#pragma unroll
+      for (int j = 0; j < N; ++j) lo[j] = hi[j] = 0;
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const uint4 v = w[(g * 8 + p * 2 + u) * 32];
+        const unsigned ww[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int l4 = ww[k] & 0x0F0F0F0F, h4 = (ww[k] >> 4) & 0x0F0F0F0F;
+#pragma unroll
+          for (int j = 0; j < N; ++j) {
+            const int* q = sx + (h * N + j) * 64 + p * 16 + u * 4 + k;
+            lo[j] = __dp4a(l4, q[0], lo[j]);
+            hi[j] = __dp4a(h4, q[8], hi[j]);
+          }
+        }
+      }
+      const int sl = byte_of(ls[p / 2], p % 2 * 2), sh = byte_of(ls[p / 2], p % 2 * 2 + 1);
+      const int ml = byte_of(lm[p / 2], p % 2 * 2), mh = byte_of(lm[p / 2], p % 2 * 2 + 1);
+#pragma unroll
+      for (int j = 0; j < N; ++j) {
+        const int* b = sb + (h * N + j) * 8 + p * 2;
+        s[j] += sl * lo[j] + sh * hi[j];
+        m[j] += ml * b[0] + mh * b[1];
+      }
+    }
+    const float2 d = __half22float2(*reinterpret_cast<const half2*>(&c.x));
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+      const float f = sc[h * N + j];
+      acc[j] = fmaf(-(float(m[j]) * f), d.y, fmaf(float(s[j]) * f, d.x, acc[j]));
+    }
+  }
+  if (on)
+    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j];
+}
+template <int N>
+__global__ void k_matmul_q6k(const uint8_t* codes, const uint8_t* aux, const uint8_t* mul, int rows, int G, int T, int t0, int valid,
+                             const int8_t* x, const int*, const float* xs, float* out) {
+  __shared__ int sx[2 * N * 64];
+  __shared__ float sc[2 * N];
+  const int tid = threadIdx.x, row = blockIdx.x * MB + tid, lane = row % 32;
+  const bool on = row < rows;
+  const size_t base = size_t(row / 32) * G * 32 + lane;
+  const uint4* w = reinterpret_cast<const uint4*>(codes) + size_t(row / 32) * G * 384 + lane;
+  const uint4* a = reinterpret_cast<const uint4*>(aux) + base;
+  const half* d = reinterpret_cast<const half*>(mul) + base;
+  float acc[N];
+  for (int j = 0; j < N; ++j) acc[j] = 0;
+  for (int g = 0; g < G; ++g) {
+    const int h = g % 2;
+    if (!h) {
+      __syncthreads();
+      load_groups<N>(x, xs, g, T, t0, valid, sx, sc);
+      __syncthreads();
+    }
+    if (!on) continue;
+    const uint4 c = a[g * 32];
+    const unsigned scale[4] = {c.x, c.y, c.z, c.w};
+    int s[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) s[j] = 0;
+    // 128 要素 × 2。下位 4 ビットの 16 バイトは、前半と 64 個あとの 16 要素を持つ
+#pragma unroll
+    for (int e = 0; e < 2; ++e)
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const uint4 v0 = w[(g * 12 + e * 4 + p) * 32], v1 = w[(g * 12 + e * 4 + 2 + p) * 32], v2 = w[(g * 12 + 8 + e * 2 + p) * 32];
+        const unsigned lo[4] = {v0.x, v0.y, v0.z, v0.w}, up[4] = {v1.x, v1.y, v1.z, v1.w}, top[4] = {v2.x, v2.y, v2.z, v2.w};
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {  // 32 要素おきの 4 つの小ブロック
+          int part[N];
+#pragma unroll
+          for (int j = 0; j < N; ++j) part[j] = 0;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const unsigned code = ((b % 2 ? up[k] : lo[k]) >> b / 2 * 4 & 0x0F0F0F0F) | (top[k] >> b * 2 & 0x03030303) << 4;
+            const int y = int(((code | 0x80808080) - 0x20202020) ^ 0x80808080);  // バイトごとに 32 を引く
+#pragma unroll
+            for (int j = 0; j < N; ++j) part[j] = __dp4a(y, sx[(h * N + j) * 64 + e * 32 + b * 8 + p * 4 + k], part[j]);
+          }
+          const int f = int8_t(byte_of(scale[e * 2 + b / 2], b % 2 * 2 + p));
+#pragma unroll
+          for (int j = 0; j < N; ++j) s[j] += f * part[j];
+        }
+      }
+    const float f = __half2float(d[g * 32]);
+#pragma unroll
+    for (int j = 0; j < N; ++j) acc[j] = fmaf(float(s[j]) * sc[h * N + j], f, acc[j]);
+  }
+  if (on)
+    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j];
+}
+
 // ---- 正規化、残差、INT8 化。1 ブロックが 1 トークンを受け持つ ----
 constexpr int VB = 512;
 __device__ float block_sum(float v, float* sh) {
@@ -111,6 +251,10 @@ __device__ float block_sum(float v, float* sh) {
 __global__ void k_add(const float* add, const float* post, float eps, float* tmp, float* h, int n, int T) {
   __shared__ float sh[VB / 32];
   const int t = blockIdx.x, tid = threadIdx.x;
+  if (!post) {
+    for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += add[size_t(i) * T + t];
+    return;
+  }
   float s = 0;
   for (int i = tid; i < n; i += VB) {
     const float v = add[size_t(i) * T + t];
@@ -120,7 +264,7 @@ __global__ void k_add(const float* add, const float* post, float eps, float* tmp
   const float r = rsqrtf(block_sum(s, sh) / n + eps);
   for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += tmp[size_t(i) * T + t] * r * post[i];
 }
-__global__ void k_quantize(const float* h, const float* w, float eps, int n, int T, const uint32_t* map, int O, int8_t* q, float* xsum, float* xs) {
+__global__ void k_quantize(const float* h, const float* w, float eps, int n, int T, const uint32_t* map, int O, int8_t* q, float* xsum, float* xs, int* sub) {
   __shared__ float sh[VB / 32];
   const int o = blockIdx.x, t = map ? map[o] : o, tid = threadIdx.x;
   float r = 1;
@@ -147,6 +291,7 @@ __global__ void k_quantize(const float* h, const float* w, float eps, int n, int
     q[dst * 256 + i % 256] = int8_t(s);
     for (int k = 16; k; k >>= 1) s += __shfl_xor_sync(~0u, s, k);
     if (tid % 32 == 0) sh[tid / 32] = float(s);
+    if (sub && tid % 32 == 0) sub[dst * 8 + tid / 32 % 8] = s;
     __syncthreads();
     if (tid % 256 == 0) {
       float a = 0;
@@ -208,7 +353,7 @@ __global__ void k_qkv(const float* in, const float* qn, const float* kn, float e
   for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(~0u, e, o);
   if (d % 32 == 0) sh[d / 32] = e;
   __syncthreads();
-  x *= rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / HD + eps) * (isq ? qn[d] : kn[d]);
+  if (qn || kn) x *= rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / HD + eps) * (isq ? qn[d] : kn[d]);
   s[d] = x;
   __syncthreads();
   if (rope) {
@@ -837,6 +982,26 @@ void Gpu::upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool) {
   for (auto e : done) cudaEventDestroy(e);
 }
 
+void Gpu::upload_blocks(const uint8_t* src, const Mat& dst, Pool& pool) {
+  const Mat::Parts z = Mat::parts(dst.enc);
+  const int G = dst.groups(), chunk = int(STAGE / Mat::bytes(32, dst.cols, dst.enc)) * 32;
+  cudaEvent_t done[2];
+  for (auto& e : done) CK(cudaEventCreate(&e));
+  for (int r = 0, i = 0; r < dst.rows; r += chunk, i ^= 1) {
+    CK(cudaEventSynchronize(done[i]));
+    const int n = std::min(chunk, dst.rows - r);
+    const Mat m = Mat::at(d->stage[i], n, dst.cols, dst.enc);
+    pool.each(n, 32, [&](int a, int b) { blocks_to_gpu_layout(src + size_t(r) * G * z.all(), a, b, m); });
+    const size_t o = size_t(r) * G, k = size_t(n) * G;
+    CK(cudaMemcpyAsync(dst.codes + o * z.codes, m.codes, k * z.codes, cudaMemcpyHostToDevice, d->c));
+    CK(cudaMemcpyAsync(dst.aux + o * z.aux, m.aux, k * z.aux, cudaMemcpyHostToDevice, d->c));
+    if (z.mul) CK(cudaMemcpyAsync(dst.mul + o * z.mul, m.mul, k * z.mul, cudaMemcpyHostToDevice, d->c));
+    CK(cudaEventRecord(done[i], d->c));
+  }
+  CK(cudaStreamSynchronize(d->c));
+  for (auto e : done) cudaEventDestroy(e);
+}
+
 double Gpu::measure_pcie(void* scratch, size_t n) {
   n = std::min(n, STAGE);
   double best = 0;
@@ -865,13 +1030,18 @@ void Gpu::matmul(const Mat& m, const Act& x, int T, float* out) {
   const int blocks = (m.rows + MB - 1) / MB, G = m.groups();
   for (int t = 0; t < T; t += 16) {
     const int valid = std::min(16, T - t);
-    const auto run = [&](auto kernel) { kernel<<<blocks, MB, 0, d->s>>>(m.codes, m.aux, m.mul, m.rows, G, T, t, valid, x.q, x.sum, x.scale, out); };
+    const auto run = [&](auto kernel, auto sums) { kernel<<<blocks, MB, 0, d->s>>>(m.codes, m.aux, m.mul, m.rows, G, T, t, valid, x.q, sums, x.scale, out); };
+    const auto pick = [&](auto n) {
+      if (m.enc == Enc::Int4) run(k_matmul<n()>, x.sum);
+      else if (m.enc == Enc::Q4K) run(k_matmul_q4k<n()>, x.sub);
+      else run(k_matmul_q6k<n()>, x.sub);
+    };
     switch (std::bit_ceil(unsigned(valid))) {
-      case 1: run(k_matmul<1>); break;
-      case 2: run(k_matmul<2>); break;
-      case 4: run(k_matmul<4>); break;
-      case 8: run(k_matmul<8>); break;
-      default: run(k_matmul<16>); break;
+      case 1: pick(std::integral_constant<int, 1>{}); break;
+      case 2: pick(std::integral_constant<int, 2>{}); break;
+      case 4: pick(std::integral_constant<int, 4>{}); break;
+      case 8: pick(std::integral_constant<int, 8>{}); break;
+      default: pick(std::integral_constant<int, 16>{}); break;
     }
     LAUNCHED();
   }
@@ -879,7 +1049,7 @@ void Gpu::matmul(const Mat& m, const Act& x, int T, float* out) {
 void Gpu::vec(const Vec& v, const Act& x, float* tmp) {
   if (v.add) k_add<<<v.T, VB, 0, d->s>>>(v.add, v.post, v.post_eps, tmp, v.h, v.n, v.T);
   const int O = v.map ? v.outputs : v.T;
-  if (O) k_quantize<<<O, VB, 0, d->s>>>(v.h, v.norm, v.eps, v.n, v.T, v.map, O, x.q, x.sum, x.scale);
+  if (O) k_quantize<<<O, VB, 0, d->s>>>(v.h, v.norm, v.eps, v.n, v.T, v.map, O, x.q, x.sum, x.scale, x.sub);
   LAUNCHED();
 }
 void Gpu::swiglu(const float* gate_up, float* p, int ff, int T) {
@@ -907,13 +1077,17 @@ void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
   LAUNCHED();
 }
 void Gpu::attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out) {
-  const int per = a.heads / a.kv->heads, nq = per % 8 ? 4 : 8;
+  const int per = a.heads / a.kv->heads, nq = !(per % 8) ? 8 : !(per % 4) ? 4 : 1;
   const auto run = [&](auto kernel) {
     kernel<<<a.heads / nq * T, 256, 0, d->s>>>(q, args(*a.kv, a.layer, a.window), r.batch, a.kv->q8 ? r.global : r.local, r.stride, gate, a.heads, per, T, out);
   };
-  if (a.kv->q8) run(k_attend<true, 8>);
-  else if (nq == 8) run(k_attend<false, 8>);
-  else run(k_attend<false, 4>);
+  const auto pick = [&](auto q8) {
+    if (nq == 8) run(k_attend<q8(), 8>);
+    else if (nq == 4) run(k_attend<q8(), 4>);
+    else run(k_attend<q8(), 1>);
+  };
+  if (a.kv->q8) pick(std::true_type{});
+  else pick(std::false_type{});
   LAUNCHED();
 }
 void Gpu::kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n) {

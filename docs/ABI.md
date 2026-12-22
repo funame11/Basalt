@@ -1,4 +1,4 @@
-# C ABI v2
+# C ABI v3
 
 Rust(`crates/basalt-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/basalt_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -18,6 +18,23 @@ Rust(`crates/basalt-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 | `last_error` の文字列 | エンジン | 同じスレッドで次に失敗するまで |
 
 `.dnst` を読むのは Rust だけで、エンジンはファイルに触れない。
+
+## モデルの構造
+
+`basalt_config.features` で、系列ごとの計算の違いを渡す。
+
+| ビット | 内容 | Muse Glimmer | Llama | Qwen3 |
+|---|---|---|---|---|
+| `EMBED_NORM` | 入力埋め込みの正規化 | ○ | | |
+| `ATTN_GATE` | Attention の出力のゲート | ○ | | |
+| `QK_NORM` | Q と K の正規化 | ○ | | ○ |
+| `POST_NORM` | 残差に足す前の正規化 | ○ | | |
+| `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | | | ○ |
+| `BLOCK_WEIGHTS` | 行列に `Q4_K` と `Q6_K` も使う | | 重みによる | 重みによる |
+
+- 構造にないテンソルを渡すと `BASALT_INVALID` を返す。
+- `BLOCK_WEIGHTS` では、すべての層を VRAM に置く。ドラフターは使えず、`set_places` で動かすこともできない。行列の大きさが層によって違うので、VRAM は `tensor_begin` と `tensor_commit` のたびに確保する。予算を超えると `BASALT_NO_MEMORY` を返す。
+- `rope_factors` は、RoPE の周波数を割る値(Llama 3.1 以降)。
 
 ## スレッド
 

@@ -5,6 +5,7 @@ use crate::gguf::{Gguf, TensorInfo};
 use crate::hf::HfModel;
 use crate::tokenizer::TokenizerSpec;
 use crate::{int4, quant};
+use basalt_core::config::MUSE_GLIMMER;
 use basalt_core::{
     DraftConfig, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, Value,
 };
@@ -64,7 +65,9 @@ pub fn convert(
         )
     } else {
         let g = Gguf::open(model)?;
-        let config = ModelConfig::from_meta(&g.meta)?;
+        let mut config = ModelConfig::from_meta(&g.meta)?;
+        config.rope_factors = rope_factors(&g)?;
+        config.validate()?;
         check_draft(&draft, &config)?;
         let spec = TokenizerSpec::from_meta(&g.meta)?;
         let mut w = Writer::create(out)?;
@@ -151,13 +154,30 @@ fn copy<B: AsRef<[u8]>>(g: &Gguf<B>, t: &TensorInfo, w: &mut Writer) -> Result<E
     })
 }
 
+const ROPE_FACTORS: &str = "rope_freqs.weight";
+
+/// RoPE の周波数を割る値(Llama 3.1 以降)。重みではなく設定として扱う。
+fn rope_factors<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<f32>> {
+    let Some(t) = g.tensor(ROPE_FACTORS) else {
+        return Ok(Vec::new());
+    };
+    if t.encoding != Encoding::F32 {
+        return Err(Error::unsupported(format!(
+            "{ROPE_FACTORS} の形式 {}",
+            t.encoding.name()
+        )));
+    }
+    let v = g.bytes(t).as_chunks::<4>().0;
+    Ok(v.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
 /// 書く順序。1 層の FFN は続けて置き、まとめて読めるようにする。
 pub fn roles(c: &ModelConfig) -> impl Iterator<Item = TensorRole> {
     let global = TensorKind::ALL.into_iter().filter(|k| !k.per_layer());
-    let layers = (0..c.n_layer()).flat_map(|l| {
+    let layers = (0..c.n_layer()).flat_map(move |l| {
         TensorKind::ALL
             .into_iter()
-            .filter(|k| k.per_layer())
+            .filter(move |&k| k.per_layer() && c.has(k))
             .map(move |kind| TensorRole {
                 kind,
                 layer: Some(l),
@@ -176,17 +196,25 @@ fn from_gguf<B: AsRef<[u8]>>(
 ) -> Result<Vec<Entry>> {
     // 知らないテンソルを黙って捨てると、誤った出力になりかねない
     if let Some(t) = g.tensors.iter().find(|t| {
-        TensorRole::parse(&t.name).is_none_or(|r| r.layer.is_some_and(|l| l >= c.n_layer()))
+        let known = |r: TensorRole| c.has(r.kind) && r.layer.is_none_or(|l| l < c.n_layer());
+        t.name != ROPE_FACTORS && !TensorRole::parse(&t.name).is_some_and(known)
     }) {
         return Err(Error::unsupported(format!("テンソル {}", t.name)));
     }
     let mut out = Vec::new();
     for role in roles(c) {
         let name = role.name();
+        // 出力ヘッドのないモデルは、入力埋め込みを出力にも使う
+        let shared = (role.kind == TensorKind::Output && c.arch != MUSE_GLIMMER)
+            .then_some("token_embd.weight");
         let t = g
             .tensor(&name)
+            .or_else(|| g.tensor(shared?))
             .ok_or_else(|| Error::format(format!("テンソル {name} がありません")))?;
-        out.push(copy(g, t, w)?);
+        out.push(Entry {
+            name: name.clone(),
+            ..copy(g, t, w)?
+        });
         progress(out.last().map_or(0, |t: &Entry| t.blob.len), &name);
     }
     Ok(out)

@@ -198,6 +198,7 @@ mod tests {
             draft: 1_600_000_000,
             kv: 200_000_000,
             work: 60_000_000,
+            fixed: None,
         };
         let b = Budget {
             vram: 7_300_000_000,

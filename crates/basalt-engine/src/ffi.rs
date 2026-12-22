@@ -2,12 +2,22 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 pub const ENC_F32: u32 = 0;
 pub const ENC_INT4_GROUP: u32 = 1;
 pub const ENC_BF16: u32 = 2;
+pub const ENC_Q4_K: u32 = 3;
+pub const ENC_Q6_K: u32 = 4;
+
+pub const MODEL_EMBED_NORM: u32 = 1;
+pub const MODEL_ATTN_GATE: u32 = 2;
+pub const MODEL_QK_NORM: u32 = 4;
+pub const MODEL_POST_NORM: u32 = 8;
+pub const MODEL_HALF_ROPE: u32 = 16;
+pub const MODEL_BLOCK_WEIGHTS: u32 = 32;
+
 pub const STEP_LOGITS: u32 = 1;
 
 pub const NO_MEMORY: i32 = 2;
@@ -72,10 +82,15 @@ pub struct Config {
     pub post_norm_eps: f32,
     pub logit_scale: f32,
     pub logit_softcap: f32,
+    /// `MODEL_*` の組み合わせ。
+    pub features: u32,
+    pub reserved: u32,
     pub vram_budget: u64,
     pub pinned_budget: u64,
     pub layers: *const Layer,
     pub draft: *const DraftConfig,
+    /// RoPE の周波数を割る値。NULL ならそのまま。
+    pub rope_factors: *const f32,
 }
 
 #[repr(C)]
@@ -356,7 +371,7 @@ mod tests {
 
     #[test]
     fn padding_is_where_we_expect() {
-        assert_eq!(offset_of!(Config, vram_budget), 80);
+        assert_eq!(offset_of!(Config, vram_budget), 88);
         assert_eq!(offset_of!(DraftConfig, targets), 56);
         assert_eq!(offset_of!(Pick, sampling), 8);
         assert_eq!(offset_of!(Info, vram_used), 320);

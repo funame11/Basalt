@@ -5,7 +5,9 @@ use crate::{
     Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, Output, SeqView,
     Stats, Step, StepResult, Ticket, check, check_seq,
 };
-use basalt_core::{DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorRole};
+use basalt_core::{
+    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, Structure, TensorRole,
+};
 use basalt_format::dnst::{Dnst, Entry};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
@@ -125,6 +127,20 @@ fn find() -> Result<PathBuf> {
         })
 }
 
+fn features(s: &Structure, blocks: bool) -> u32 {
+    [
+        (s.embed_norm, ffi::MODEL_EMBED_NORM),
+        (s.attn_gate, ffi::MODEL_ATTN_GATE),
+        (s.qk_norm, ffi::MODEL_QK_NORM),
+        (s.post_norm, ffi::MODEL_POST_NORM),
+        (s.half_rope, ffi::MODEL_HALF_ROPE),
+        (blocks, ffi::MODEL_BLOCK_WEIGHTS),
+    ]
+    .iter()
+    .map(|&(on, bit)| if on { bit } else { 0 })
+    .sum()
+}
+
 fn text(s: &[c_char]) -> String {
     let b: Vec<u8> = s.iter().map(|&c| c as u8).take_while(|&c| c != 0).collect();
     String::from_utf8_lossy(&b).into_owned()
@@ -162,7 +178,7 @@ impl Native {
     pub fn load(d: &Dnst, c: &NativeConfig, progress: &mut dyn FnMut(u64)) -> Result<Self> {
         let m = &d.index.model;
         let draft = d.index.draft.as_ref().filter(|_| c.draft);
-        let mut n = Self::create(m, draft.map(|d| &d.config), c)?;
+        let mut n = Self::create(m, draft.map(|d| &d.config), c, d.index.block_weights())?;
         for t in &d.index.tensors {
             let role = TensorRole::parse(&t.name)
                 .ok_or_else(|| Error::unsupported(format!("テンソル {}", t.name)))?;
@@ -182,7 +198,12 @@ impl Native {
         Ok(n)
     }
 
-    fn create(m: &ModelConfig, d: Option<&DraftConfig>, c: &NativeConfig) -> Result<Self> {
+    fn create(
+        m: &ModelConfig,
+        d: Option<&DraftConfig>,
+        c: &NativeConfig,
+        blocks: bool,
+    ) -> Result<Self> {
         let n = m.layers.len();
         if [c.places.len(), c.copies.len(), c.attn_streamed.len()] != [n; 3] {
             return Err(Error::invalid("担当の数が層数と一致しません"));
@@ -235,10 +256,16 @@ impl Native {
             post_norm_eps: m.post_norm_eps,
             logit_scale: m.logit_scale,
             logit_softcap: m.logit_softcap.unwrap_or(0.0),
+            features: features(&m.structure, blocks),
+            reserved: 0,
             vram_budget: c.vram_budget,
             pinned_budget: c.pinned_budget,
             layers: layers.as_ptr(),
             draft: draft.as_ref().map_or(std::ptr::null(), |d| d),
+            rope_factors: match m.rope_factors.is_empty() {
+                true => std::ptr::null(),
+                false => m.rope_factors.as_ptr(),
+            },
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
         let limits = Limits {
@@ -297,9 +324,11 @@ impl Native {
             Encoding::F32 => ffi::ENC_F32,
             Encoding::Int4Group => ffi::ENC_INT4_GROUP,
             Encoding::Bf16 => ffi::ENC_BF16,
+            Encoding::Q4K => ffi::ENC_Q4_K,
+            Encoding::Q6K => ffi::ENC_Q6_K,
             e => {
                 return Err(Error::unsupported(format!(
-                    "{} の形式 {}(計算できるのは {} だけです)",
+                    "{} の形式 {}(計算できるのは {}、Q4_K、Q6_K だけです)",
                     t.name,
                     e.name(),
                     Encoding::Int4Group.name()

@@ -4,7 +4,7 @@ use crate::open::Open;
 use basalt_core::{Error, Result};
 use basalt_engine::{Backend, Sampling};
 use basalt_sched::{Config, Event, Id, Params, Request, Runtime, Speculation, Stop};
-use basalt_text::channel::{Channel, Channels, Piece};
+use basalt_text::channel::{Channel, Channels, Piece, Style};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -93,7 +93,7 @@ enum Spec {
     Auto,
 }
 
-fn encode(r: &Runtime, messages: &[Value], reasoning: Option<&str>) -> Result<Vec<u32>> {
+fn encode(r: &Runtime, messages: &[Value], reasoning: Option<&str>) -> Result<(Vec<u32>, Style)> {
     let chat = r
         .chat
         .as_ref()
@@ -102,8 +102,8 @@ fn encode(r: &Runtime, messages: &[Value], reasoning: Option<&str>) -> Result<Ve
     if let Some(s) = reasoning {
         extra.insert("reasoning_effort".into(), s.into());
     }
-    r.tokenizer
-        .encode(&chat.render(&Value::from(messages), None, &extra)?)
+    let text = chat.render(&Value::from(messages), None, &extra)?;
+    Ok((r.tokenizer.encode(&text)?, Style::of(&r.tokenizer, &text)))
 }
 
 pub fn run(a: Run) -> Result<()> {
@@ -150,8 +150,8 @@ pub fn run(a: Run) -> Result<()> {
             }
         };
         messages.push(json!({"role": "user", "content": text}));
-        let prompt = encode(&r, &messages, a.reasoning.as_deref())?;
-        let answer = reply(&mut r, prompt, &params, !a.hide_reasoning)?;
+        let (prompt, style) = encode(&r, &messages, a.reasoning.as_deref())?;
+        let answer = reply(&mut r, prompt, style, &params, !a.hide_reasoning)?;
         messages.push(json!({"role": "assistant", "content": answer}));
         if one_shot {
             return Ok(());
@@ -161,33 +161,40 @@ pub fn run(a: Run) -> Result<()> {
 }
 
 /// 1 回分の返答を表示しながら生成し、利用者向けの本文を返す。
-fn reply(r: &mut Runtime, prompt: Vec<u32>, p: &Params, reasoning: bool) -> Result<String> {
+fn reply(
+    r: &mut Runtime,
+    prompt: Vec<u32>,
+    style: Style,
+    p: &Params,
+    reasoning: bool,
+) -> Result<String> {
     let color = std::io::stdout().is_terminal();
-    let (mut decoder, mut channels) = (r.tokenizer.decoder(), Channels::default());
+    let (mut decoder, mut channels) = (r.tokenizer.decoder(), Channels::new(style));
     let (mut now, mut answer, mut failed) = (Channel::Answer, String::new(), None);
     let mut show = |text: &str| {
-        match channels.push(text) {
-            Some(Piece::Start(c)) => {
-                if now != Channel::Answer && (reasoning || now != Channel::Reasoning) {
-                    println!("{}", if color { "\x1b[0m" } else { "" });
+        for piece in channels.push(text) {
+            match piece {
+                Piece::Start(c) => {
+                    if now != Channel::Answer && (reasoning || now != Channel::Reasoning) {
+                        println!("{}", if color { "\x1b[0m" } else { "" });
+                    }
+                    if color && c != Channel::Answer {
+                        print!("\x1b[90m");
+                    }
+                    if let Channel::Tool(t) = &c {
+                        print!("[{t}] ");
+                    }
+                    now = c;
                 }
-                if color && c != Channel::Answer {
-                    print!("\x1b[90m");
+                Piece::Text(t) => {
+                    if now == Channel::Answer {
+                        answer.push_str(&t);
+                    }
+                    if reasoning || now != Channel::Reasoning {
+                        print!("{t}");
+                    }
                 }
-                if let Channel::Tool(t) = &c {
-                    print!("[{t}] ");
-                }
-                now = c;
             }
-            Some(Piece::Text(t)) => {
-                if now == Channel::Answer {
-                    answer.push_str(&t);
-                }
-                if reasoning || now != Channel::Reasoning {
-                    print!("{t}");
-                }
-            }
-            None => {}
         }
         let _ = std::io::stdout().flush();
     };
@@ -199,6 +206,9 @@ fn reply(r: &mut Runtime, prompt: Vec<u32>, p: &Params, reasoning: bool) -> Resu
     };
     let sum = r.generate(q, &mut |o| {
         first.get_or_insert_with(Instant::now);
+        if p.stops.contains(&o.token) {
+            return ControlFlow::Continue(());
+        }
         match decoder.push(o.token) {
             Ok(t) => {
                 if !t.is_empty() {
@@ -316,7 +326,7 @@ pub fn bench(a: Bench) -> Result<()> {
     let ask = |r: &Runtime, text: &Value, max_tokens: u32| -> Result<Request> {
         let message = json!({"role": "user", "content": text});
         Ok(Request {
-            prompt: encode(r, &[message], Some("low"))?,
+            prompt: encode(r, &[message], Some("low"))?.0,
             params: Params {
                 max_tokens,
                 ..params.clone()

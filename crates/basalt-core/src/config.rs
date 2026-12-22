@@ -14,6 +14,44 @@ pub struct LayerConfig {
     pub rope_theta: Option<f32>,
 }
 
+/// 系列(アーキテクチャ)による計算の違い。既定は Muse Glimmer のもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Structure {
+    /// 入力埋め込みを正規化する。
+    pub embed_norm: bool,
+    /// Attention の出力にゲートを掛ける。
+    pub attn_gate: bool,
+    /// Q と K をヘッドごとに正規化する。
+    pub qk_norm: bool,
+    /// Attention と FFN の出力を、残差に足す前にも正規化する。
+    pub post_norm: bool,
+    /// RoPE で、ヘッドの前半と後半の要素を組にする。`false` なら隣どうし。
+    pub half_rope: bool,
+}
+
+impl Default for Structure {
+    fn default() -> Self {
+        Self {
+            embed_norm: true,
+            attn_gate: true,
+            qk_norm: true,
+            post_norm: true,
+            half_rope: false,
+        }
+    }
+}
+
+impl Structure {
+    /// 追加の処理がない、Llama の構造。
+    const PLAIN: Self = Self {
+        embed_norm: false,
+        attn_gate: false,
+        qk_norm: false,
+        post_norm: false,
+        half_rope: false,
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub arch: String,
@@ -32,25 +70,54 @@ pub struct ModelConfig {
     /// `c * tanh(x / c)` でロジットを抑える値。`None` なら抑えない。
     pub logit_softcap: Option<f32>,
     pub layers: Vec<LayerConfig>,
+    #[serde(default)]
+    pub structure: Structure,
+    /// RoPE の周波数を割る値(ヘッドの次元の半分の個数)。空ならそのまま。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rope_factors: Vec<f32>,
 }
 
 pub const MUSE_GLIMMER: &str = "muse-glimmer";
+/// 形を読める構造の一覧。
+pub const ARCHITECTURES: [&str; 3] = [MUSE_GLIMMER, "llama", "qwen3"];
 
 impl ModelConfig {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let arch = m.str("general.architecture")?;
-        if arch != MUSE_GLIMMER {
-            return Err(Error::unsupported(format!(
-                "モデルの構造 {arch}(対応しているのは {MUSE_GLIMMER} だけです)"
-            )));
-        }
+        let muse = arch == MUSE_GLIMMER;
+        let structure = match arch {
+            MUSE_GLIMMER => Structure::default(),
+            // GGUF の Llama は、隣どうしを組にする順に並べ替えてある
+            "llama" => Structure::PLAIN,
+            "qwen3" => Structure {
+                qk_norm: true,
+                half_rope: true,
+                ..Structure::PLAIN
+            },
+            _ => {
+                return Err(Error::unsupported(format!(
+                    "モデルの構造 {arch}(対応しているのは {} だけです)",
+                    ARCHITECTURES.join("、")
+                )));
+            }
+        };
         let k = |s: &str| format!("{arch}.{s}");
         let n_layer = m.u32(&k("block_count"))?;
         if !(1..=1024).contains(&n_layer) {
             return Err(Error::format(format!("層数 {n_layer} が範囲外です")));
         }
-        let head_dim = m.u32(&k("attention.key_length"))?;
-        if m.u32(&k("attention.value_length"))? != head_dim {
+        let (d_model, n_head) = (
+            m.u32(&k("embedding_length"))?,
+            m.u32(&k("attention.head_count"))?,
+        );
+        let head_dim = match m.u32_opt(&k("attention.key_length"))? {
+            Some(d) => d,
+            None if n_head > 0 => d_model / n_head,
+            None => return Err(Error::format("ヘッド数が 0 です")),
+        };
+        if m.u32_opt(&k("attention.value_length"))?
+            .is_some_and(|d| d != head_dim)
+        {
             return Err(Error::unsupported("K と V でヘッドの次元が異なるモデル"));
         }
         if let Some(d) = m.u32_opt(&k("rope.dimension_count"))?
@@ -65,35 +132,61 @@ impl ModelConfig {
         {
             return Err(Error::unsupported(format!("RoPE のスケーリング方式 {s}")));
         }
-        let window = m.u32(&k("attention.sliding_window"))?;
-        let theta = m.f32(&k("rope.freq_base"))?;
-        let theta_local = m.f32_opt(&k("rope.freq_base_swa"))?.unwrap_or(theta);
-        // この構造では、ローカル層だけが RoPE を使う(llama.cpp の muse-glimmer.cpp と同じ)
-        let layers = m
-            .bools(&k("attention.sliding_window_pattern"), n_layer as usize)?
-            .into_iter()
-            .map(|local| LayerConfig {
-                window: local.then_some(window),
-                rope_theta: local.then_some(theta_local),
-            })
-            .collect();
+        // 方式を書かずに倍率だけがあるときは、一様に引き伸ばす方式を表す
+        if m.get(&k("rope.scaling.type")).is_none()
+            && let Some(f) = m.f32_opt(&k("rope.scaling.factor"))?
+            && f != 1.0
+        {
+            return Err(Error::unsupported(format!("RoPE のスケーリング({f} 倍)")));
+        }
+        let layers = if muse {
+            let window = m.u32(&k("attention.sliding_window"))?;
+            let theta = m.f32(&k("rope.freq_base"))?;
+            let theta_local = m.f32_opt(&k("rope.freq_base_swa"))?.unwrap_or(theta);
+            // この構造では、ローカル層だけが RoPE を使う(llama.cpp の muse-glimmer.cpp と同じ)
+            m.bools(&k("attention.sliding_window_pattern"), n_layer as usize)?
+                .into_iter()
+                .map(|local| LayerConfig {
+                    window: local.then_some(window),
+                    rope_theta: local.then_some(theta_local),
+                })
+                .collect()
+        } else {
+            let theta = m.f32_opt(&k("rope.freq_base"))?.unwrap_or(1e4);
+            let global = LayerConfig {
+                window: None,
+                rope_theta: Some(theta),
+            };
+            vec![global; n_layer as usize]
+        };
+        let vocab = match (m.u32_opt(&k("vocab_size"))?, m.get("tokenizer.ggml.tokens")) {
+            (Some(n), _) => n,
+            (None, Some(crate::Value::Array(a))) => a.len() as u32,
+            _ => return Err(Error::format("語彙数がありません")),
+        };
+        let norm_eps = m.f32(&k("attention.layer_norm_rms_epsilon"))?;
         let c = Self {
             arch: arch.to_owned(),
-            d_model: m.u32(&k("embedding_length"))?,
+            d_model,
             d_ff: m.u32(&k("feed_forward_length"))?,
-            n_head: m.u32(&k("attention.head_count"))?,
-            n_kv_head: m.u32(&k("attention.head_count_kv"))?,
+            n_head,
+            n_kv_head: m.u32_opt(&k("attention.head_count_kv"))?.unwrap_or(n_head),
             head_dim,
-            vocab: m.u32(&k("vocab_size"))?,
+            vocab,
             context: m.u32(&k("context_length"))?,
-            norm_eps: m.f32(&k("attention.layer_norm_rms_epsilon"))?,
-            // GGUF には入っていない、この構造に固有の定数(同上)
-            post_norm_eps: 1e-8,
-            logit_scale: m.f32(&k("logit_scale"))?,
+            norm_eps,
+            // GGUF には入っていない、Muse Glimmer に固有の定数(同上)
+            post_norm_eps: if muse { 1e-8 } else { norm_eps },
+            logit_scale: match muse {
+                true => m.f32(&k("logit_scale"))?,
+                false => 1.0,
+            },
             logit_softcap: m
                 .f32_opt(&k("final_logit_softcapping"))?
                 .filter(|&c| c != 0.0),
             layers,
+            structure,
+            rope_factors: Vec::new(),
         };
         c.validate()?;
         Ok(c)
@@ -122,11 +215,9 @@ impl ModelConfig {
                 self.n_head, self.n_kv_head
             ));
         }
-        if !(self.n_head / self.n_kv_head).is_multiple_of(8) {
-            return no(format!(
-                "1 つの KV を {} ヘッドで共有するモデル(8 の倍数だけに対応)",
-                self.n_head / self.n_kv_head
-            ));
+        let half = self.head_dim as usize / 2;
+        if !self.rope_factors.is_empty() && self.rope_factors.len() != half {
+            return Err(Error::format("RoPE の周波数の係数の個数が不正です"));
         }
         if self.layers.is_empty() {
             return Err(Error::format("層がありません"));
@@ -140,6 +231,7 @@ impl ModelConfig {
             .into_iter()
             .chain(self.logit_softcap)
             .chain(bases)
+            .chain(self.rope_factors.iter().copied())
             .any(|x| !(x.is_finite() && x > 0.0))
         {
             return Err(Error::format(
@@ -157,6 +249,18 @@ impl ModelConfig {
     }
     pub fn kv_dim(&self) -> u32 {
         self.n_kv_head.saturating_mul(self.head_dim)
+    }
+
+    /// この構造に、その役割のテンソルがあるか。
+    pub fn has(&self, kind: TensorKind) -> bool {
+        use TensorKind::*;
+        let s = &self.structure;
+        match kind {
+            AttnGate => s.attn_gate,
+            AttnQNorm | AttnKNorm => s.qk_norm,
+            AttnPostNorm | FfnPostNorm => s.post_norm,
+            _ => true,
+        }
     }
 
     /// テンソルの (行数, 列数)。ベクトルは 1 行とする。
@@ -369,6 +473,68 @@ pub(crate) mod tests {
         assert_eq!(c.logit_softcap, Some(20.0));
         assert_eq!(c.shape(TensorKind::FfnDown), (6656, 19968));
         assert_eq!((c.q_dim(), c.kv_dim()), (4096, 256));
+    }
+
+    /// GGUF の、Llama 系と Qwen3 の設定。語彙数やヘッドの次元は書かれていないことがある。
+    fn other(arch: &str, more: &[(&str, Value)]) -> Result<ModelConfig> {
+        let mut m = Meta::default();
+        m.0.insert("general.architecture".into(), Value::Str(arch.into()));
+        let token = Value::Str("t".into());
+        m.0.insert(
+            "tokenizer.ggml.tokens".into(),
+            Value::Array(vec![token; 64]),
+        );
+        for (k, v) in [
+            ("block_count", 3),
+            ("embedding_length", 4096),
+            ("feed_forward_length", 12288),
+            ("attention.head_count", 32),
+            ("attention.head_count_kv", 8),
+            ("context_length", 40960),
+        ] {
+            m.0.insert(format!("{arch}.{k}"), Value::U64(v));
+        }
+        let eps = "attention.layer_norm_rms_epsilon";
+        m.0.insert(format!("{arch}.{eps}"), Value::F64(1e-6));
+        m.0.insert(format!("{arch}.rope.freq_base"), Value::F64(1e6));
+        for (k, v) in more {
+            m.0.insert(format!("{arch}.{k}"), v.clone());
+        }
+        ModelConfig::from_meta(&m)
+    }
+
+    #[test]
+    fn reads_llama_and_qwen3() {
+        let q = other("qwen3", &[]).unwrap();
+        assert_eq!((q.head_dim, q.vocab, q.n_layer()), (128, 64, 3));
+        assert_eq!((q.logit_scale, q.post_norm_eps), (1.0, q.norm_eps));
+        let l = q.layers[2];
+        assert_eq!((l.window, l.rope_theta), (None, Some(1e6)));
+        let has = |c: &ModelConfig| {
+            [
+                TensorKind::AttnQNorm,
+                TensorKind::AttnGate,
+                TensorKind::FfnPostNorm,
+                TensorKind::AttnQ,
+            ]
+            .map(|k| c.has(k))
+        };
+        assert_eq!(has(&q), [true, false, false, true]);
+        let l = other("llama", &[]).unwrap();
+        assert_eq!(has(&l), [false, false, false, true]);
+        assert!(q.structure.half_rope && !l.structure.half_rope);
+        let scaled = other("llama", &[("rope.scaling.factor", Value::F64(4.0))]);
+        assert!(matches!(scaled, Err(Error::Unsupported(_))));
+        let small = other("qwen3", &[("attention.key_length", Value::U64(64))]);
+        assert!(matches!(small, Err(Error::Unsupported(m)) if m.contains("64")));
+    }
+
+    #[test]
+    fn old_files_have_the_structure_of_muse_glimmer() {
+        let c = ModelConfig::from_meta(&meta()).unwrap();
+        let mut v = serde_json::to_value(&c).unwrap();
+        v.as_object_mut().unwrap().remove("structure").unwrap();
+        assert_eq!(serde_json::from_value::<ModelConfig>(v).unwrap(), c);
     }
 
     #[test]

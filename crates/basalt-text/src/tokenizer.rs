@@ -1,7 +1,7 @@
 //! BPE トークナイザ。分割規則は llama.cpp a902b6a89 の `llama-vocab.cpp` に合わせる。
 
 use basalt_core::{Error, Result};
-use basalt_format::tokenizer::TokenizerSpec;
+use basalt_format::tokenizer::{LLAMA3, TokenizerSpec};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use tokenizers::{DecodeOptions, EncodeOptions};
@@ -14,7 +14,15 @@ const USER_DEFINED: u32 = 4;
 fn pre_tokenizer(name: &str) -> Result<(String, bool)> {
     const CASED: &str = r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*(?i:'s|'t|'re|'ve|'m|'ll|'d)?";
     const TAIL: &str = r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    // Llama 3 と Qwen2。違いは、まとめる数字の桁数だけ
+    let words = |digits: &str| {
+        format!(
+            r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{{L}}\p{{N}}]?\p{{L}}+|{digits}| ?[^\s\p{{L}}\p{{N}}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        )
+    };
     match name {
+        n if LLAMA3.contains(&n) => Ok((words(r"\p{N}{1,3}"), true)),
+        "qwen2" => Ok((words(r"\p{N}"), false)),
         "inkling2" => Ok((format!("{CASED}{TAIL}"), true)),
         "gpt-4o" | "llama4" => Ok((format!("{CASED}{TAIL}"), false)),
         n => Err(Error::unsupported(format!("トークナイザの分割規則 {n}"))),
@@ -241,9 +249,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rules_split_words_and_digits() {
+        // 分かれ目が見えるように、結合できる組をすべて登録する
+        let split = |pre: &str| {
+            let mut s = tiny();
+            s.pre = pre.into();
+            for w in ["12", "it", "'S", "\u{120}x"] {
+                s.types.push(1);
+                s.tokens.push(w.into());
+                let at = w.char_indices().nth(1).unwrap().0;
+                s.merges.push(format!("{} {}", &w[..at], &w[at..]));
+            }
+            let t = Tokenizer::new(&s).unwrap();
+            let ids = t.encode("it'S x12").unwrap();
+            ids.iter()
+                .map(|&i| t.decode(&[i]).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(split("qwen2"), ["it", "'S", " x", "1", "2"]);
+        assert_eq!(split("llama-bpe"), ["it", "'S", " x", "12"]);
+    }
+
+    #[test]
     fn unknown_rules_are_refused() {
         let mut s = tiny();
-        s.pre = "qwen2".into();
+        s.pre = "unknown".into();
         assert!(matches!(Tokenizer::new(&s), Err(Error::Unsupported(_))));
     }
 }

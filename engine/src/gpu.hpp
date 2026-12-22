@@ -87,6 +87,8 @@ class Gpu {
   void download(void* dst, const void* src, size_t n);  // 完了まで待つ
   // CPU 用の並びの行列を、GPU 用の並びへ変えながら送る。at は書き始める行。
   void upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool);
+  // ggml と同じ並びの Q4_K か Q6_K を、GPU 用の並びへ変えながら送る。
+  void upload_blocks(const uint8_t* src, const Mat& dst, Pool& pool);
   // 常駐する層を 1 つずつ確保し、実行中に返せるようにする。
   uint8_t* alloc(size_t bytes);
   void free(uint8_t* p);
@@ -97,7 +99,7 @@ class Gpu {
   void matmul(const Mat& m, const Act& x, int T, float* out);
   struct Vec {
     const float* add = nullptr;   // 正規化して h に足すもの
-    const float* post = nullptr;  // その重み
+    const float* post = nullptr;  // その重み。なければ、正規化せずに足す
     float post_eps = 0;
     float* h = nullptr;
     const float* norm = nullptr;  // INT8 にする前の正規化の重み。なければ正規化しない
@@ -116,7 +118,7 @@ class Gpu {
     int window;  // 0 は全体を見る
     int heads;
     float eps;
-    const float *q_norm, *k_norm, *rope;
+    const float *q_norm, *k_norm, *rope;  // なければ、その処理をしない
     bool halves = false;
   };
   void qkv(const Attn& a, const float* in, int T, float* q);

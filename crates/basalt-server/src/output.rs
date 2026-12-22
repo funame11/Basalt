@@ -3,7 +3,7 @@
 use basalt_core::Result;
 use basalt_text::calls::{Arguments, partial};
 use basalt_text::grammar::Function;
-use basalt_text::{Channel, Channels, Decoder, Piece, Tokenizer};
+use basalt_text::{Channel, Channels, Decoder, Piece, Style, Tokenizer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta {
@@ -75,9 +75,15 @@ pub struct Assembler {
 }
 
 impl Assembler {
-    pub fn chat(t: &Tokenizer, stops: Vec<String>, functions: Vec<Function>, strict: bool) -> Self {
+    pub fn chat(
+        t: &Tokenizer,
+        style: Style,
+        stops: Vec<String>,
+        functions: Vec<Function>,
+        strict: bool,
+    ) -> Self {
         let chat = Chat {
-            channels: Channels::default(),
+            channels: Channels::new(style),
             now: Channel::Reasoning,
             strict,
             functions,
@@ -150,40 +156,44 @@ impl Assembler {
             functions,
             arguments,
         } = &mut **chat;
-        let mut content = |t: &str, cut: &mut Cut| {
+        let content = |t: &str, cut: &mut Cut, out: &mut Vec<Delta>| {
             let t = cut.push(t);
             if !t.is_empty() {
                 out.push(Delta::Content(t));
             }
         };
-        match channels.push(text) {
-            Some(Piece::Start(c)) => {
-                let shown = |c: &Channel| match c {
-                    Channel::Answer => true,
-                    Channel::Commentary => !*strict,
-                    _ => false,
-                };
-                if shown(&c) && self.answered {
-                    // 途中経過と返答が続くときは、段落を分ける
-                    content("\n\n", &mut self.cut);
+        for piece in channels.push(text) {
+            let t = match piece {
+                Piece::Text(t) => t,
+                Piece::Start(c) => {
+                    let shown = |c: &Channel| match c {
+                        Channel::Answer => true,
+                        Channel::Commentary => !*strict,
+                        _ => false,
+                    };
+                    if shown(&c) && self.answered {
+                        // 途中経過と返答が続くときは、段落を分ける
+                        content("\n\n", &mut self.cut, out);
+                    }
+                    if let Channel::Tool(name) = &c {
+                        let f = functions.iter().find(|f| &f.name == name);
+                        *arguments = Some(Arguments::new(f.cloned()));
+                        out.push(Delta::Call {
+                            index: self.calls,
+                            name: name.clone(),
+                        });
+                        self.calls += 1;
+                    }
+                    *now = c;
+                    continue;
                 }
-                if let Channel::Tool(name) = &c {
-                    let f = functions.iter().find(|f| &f.name == name);
-                    *arguments = Some(Arguments::new(f.cloned()));
-                    out.push(Delta::Call {
-                        index: self.calls,
-                        name: name.clone(),
-                    });
-                    self.calls += 1;
-                }
-                *now = c;
-            }
-            Some(Piece::Text(t)) => match now {
+            };
+            match now {
                 Channel::Reasoning => out.push(Delta::Reasoning(t)),
                 Channel::Commentary if *strict => out.push(Delta::Reasoning(t)),
                 Channel::Answer | Channel::Commentary => {
                     self.answered = true;
-                    content(&t, &mut self.cut);
+                    content(&t, &mut self.cut, out);
                 }
                 Channel::Tool(_) => {
                     let text = arguments.as_mut().map_or(String::new(), |a| a.push(&t));
@@ -194,8 +204,7 @@ impl Assembler {
                         });
                     }
                 }
-            },
-            None => {}
+            }
         }
     }
 }

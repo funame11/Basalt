@@ -226,6 +226,7 @@ struct Handle {
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
     c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu;
     c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP;
+    c.features = BASALT_MODEL_EMBED_NORM | BASALT_MODEL_ATTN_GATE | BASALT_MODEL_QK_NORM | BASALT_MODEL_POST_NORM;
     c.vram_budget = o.vram, c.pinned_budget = o.pinned, c.layers = ls.data(), c.draft = o.draft ? &d : nullptr;
     if (basalt_engine_create(&c, &e)) return;
     const auto put = [&](std::pair<uint32_t, uint32_t> id, uint32_t enc, size_t r, size_t c2, const void* src, size_t n) {

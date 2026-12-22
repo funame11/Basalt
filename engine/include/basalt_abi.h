@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define BASALT_ABI_VERSION 2u
+#define BASALT_ABI_VERSION 3u
 
 #if defined(_WIN32)
 #  if defined(BASALT_BUILDING_ENGINE)
@@ -60,6 +60,14 @@ typedef struct basalt_draft_config {
   const uint32_t* targets;  // 入力を受け取る本体の層。n_targets 個
 } basalt_draft_config;
 
+// モデルの構造の違い
+#define BASALT_MODEL_EMBED_NORM 1u   // 入力埋め込みを正規化する
+#define BASALT_MODEL_ATTN_GATE 2u    // Attention の出力にゲートを掛ける
+#define BASALT_MODEL_QK_NORM 4u      // Q と K をヘッドごとに正規化する
+#define BASALT_MODEL_POST_NORM 8u    // 残差に足す前にも正規化する
+#define BASALT_MODEL_HALF_ROPE 16u   // RoPE で、前半と後半の要素を組にする
+#define BASALT_MODEL_BLOCK_WEIGHTS 32u  // 行列に Q4_K と Q6_K も使う。すべて常駐で、ドラフターは使えない
+
 typedef struct basalt_config {
   uint32_t struct_size;  // sizeof(basalt_config)
   uint32_t n_layer, d_model, d_ff, n_head, n_kv_head, head_dim, vocab;
@@ -72,16 +80,21 @@ typedef struct basalt_config {
   uint32_t use_igpu;      // 0 なら内蔵 GPU を使わない
   float norm_eps, post_norm_eps, logit_scale;
   float logit_softcap;    // 0 は上限なし
+  uint32_t features;      // BASALT_MODEL_* の組み合わせ
+  uint32_t reserved;
   uint64_t vram_budget;   // このエンジンが確保してよい VRAM(バイト)
   uint64_t pinned_budget; // 転送用に固定してよい RAM(バイト)
   const basalt_layer* layers;        // n_layer 個。呼び出しの間だけ有効ならよい
   const basalt_draft_config* draft;  // NULL ならドラフターなし
+  const float* rope_factors;  // RoPE の周波数を割る値(head_dim / 2 個)。NULL ならそのまま。呼び出しの間だけ有効ならよい
 } basalt_config;
 
-// kind は basalt_core::TensorKind。encoding は 0 = F32、1 = INT4_GROUP(docs/FORMAT.md)、2 = BF16
+// kind は basalt_core::TensorKind。encoding は 0 = F32、1 = INT4_GROUP(docs/FORMAT.md)、2 = BF16、3 = Q4_K、4 = Q6_K(ggml と同じ並び)
 #define BASALT_ENC_F32 0u
 #define BASALT_ENC_INT4_GROUP 1u
 #define BASALT_ENC_BF16 2u
+#define BASALT_ENC_Q4_K 3u
+#define BASALT_ENC_Q6_K 4u
 #define BASALT_NO_LAYER 0xFFFFFFFFu
 
 typedef struct basalt_tensor {
@@ -181,7 +194,7 @@ typedef struct basalt_layer_time {
 
 static_assert(sizeof(basalt_layer) == 20, "basalt_layer");
 static_assert(sizeof(basalt_draft_config) == 64, "basalt_draft_config");
-static_assert(sizeof(basalt_config) == 112, "basalt_config");
+static_assert(sizeof(basalt_config) == 128, "basalt_config");
 static_assert(sizeof(basalt_tensor) == 32, "basalt_tensor");
 static_assert(sizeof(basalt_seq) == 24, "basalt_seq");
 static_assert(sizeof(basalt_token) == 12, "basalt_token");

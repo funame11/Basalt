@@ -20,6 +20,19 @@ pub struct TokenizerSpec {
     pub hf_json: Option<String>,
 }
 
+/// ggml のトークン種別のうち、制御トークン。
+const CONTROL: u32 = 3;
+/// 応答の終わりを示すトークン。
+const ENDS: [&str; 5] = [
+    "<|eot_id|>",
+    "<|eom_id|>",
+    "<|im_end|>",
+    "<|end_of_text|>",
+    "<|endoftext|>",
+];
+/// Llama 3 の分割規則の名前。
+pub const LLAMA3: [&str; 3] = ["llama-bpe", "llama3", "llama-v3"];
+
 impl TokenizerSpec {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let model = m.str("tokenizer.ggml.model")?;
@@ -46,14 +59,25 @@ impl TokenizerSpec {
             .into_iter()
             .flatten()
             .collect();
-        stops.dedup();
+        // eos が 1 つしか書かれていなくても、会話の区切りで止まれるようにする
+        for (i, t) in tokens.iter().enumerate() {
+            if types[i] == CONTROL && ENDS.contains(&t.as_str()) {
+                stops.push(i as u32);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        stops.retain(|&t| seen.insert(t));
         let bos = id("bos_token_id")?;
+        let pre = m.str("tokenizer.ggml.pre")?;
         Ok(Self {
-            pre: m.str("tokenizer.ggml.pre")?.to_owned(),
+            pre: pre.to_owned(),
             merges: m.strings("tokenizer.ggml.merges")?,
             bos,
             stops,
-            add_bos: m.bool_opt("tokenizer.ggml.add_bos_token")?.unwrap_or(false),
+            // 書かれていなければ、llama.cpp と同じく Llama 3 の語彙でだけ付ける
+            add_bos: m
+                .bool_opt("tokenizer.ggml.add_bos_token")?
+                .unwrap_or_else(|| LLAMA3.contains(&pre)),
             chat_template: match m.get("tokenizer.chat_template") {
                 Some(Value::Str(s)) => Some(s.clone()),
                 _ => None,

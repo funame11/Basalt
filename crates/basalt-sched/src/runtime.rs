@@ -93,6 +93,10 @@ impl Prepared {
                 false
             }
         });
+        let draft = draft.filter(|_| !file.index.block_weights());
+        if draft.is_none() && file.index.draft.is_some() && o.draft && notes.is_empty() {
+            notes.push("Q4_K と Q6_K の重みでは、ドラフターを使わずに動かします".into());
+        }
         if o.draft && file.index.draft.is_none() {
             notes.push("このモデルにはドラフターがないため、使わずに動かします".into());
         }

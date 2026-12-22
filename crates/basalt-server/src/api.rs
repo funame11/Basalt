@@ -7,6 +7,7 @@ use crate::output::Assembler;
 use basalt_core::{Error, Result};
 use basalt_engine::Sampling;
 use basalt_sched::{Constraint, Params, Request};
+use basalt_text::Style;
 use basalt_text::grammar::{Choice, Format, Function, Rules};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -272,11 +273,12 @@ fn choice(v: Option<&Value>) -> Result<Choice> {
 pub fn chat(app: &App, body: Value) -> Result<Order> {
     let mut c = read(body)?;
     let messages = messages(c.rest.remove("messages"))?;
-    let rules = Rules {
+    let mut rules = Rules {
         format: format(c.rest.get("response_format"))?,
         functions: functions(c.rest.get("tools"))?,
         choice: choice(c.rest.get("tool_choice"))?,
         parallel: c.rest.get("parallel_tool_calls") != Some(&Value::Bool(false)),
+        style: Style::default(),
     };
     let chat = app
         .chat
@@ -294,10 +296,9 @@ pub fn chat(app: &App, body: Value) -> Result<Order> {
         extra.insert("response_format".into(), v);
     }
     let tools = c.rest.get("tools").filter(|_| !rules.functions.is_empty());
-    let prompt = app
-        .tokenizer
-        .encode(&chat.render(&messages, tools, &extra)?)?;
-    let request = c.request(app, prompt)?;
+    let text = chat.render(&messages, tools, &extra)?;
+    rules.style = Style::of(&app.tokenizer, &text);
+    let request = c.request(app, app.tokenizer.encode(&text)?)?;
     let constraint =
         match rules.needed() || matches!(rules.choice, Choice::Required | Choice::Function(_)) {
             true => Some(Box::new(app.grammars()?.compile(&rules)?) as Box<dyn Constraint>),
@@ -305,7 +306,13 @@ pub fn chat(app: &App, body: Value) -> Result<Order> {
         };
     let strict = rules.format != Format::Text;
     Ok(Order {
-        assembler: Assembler::chat(&app.tokenizer, c.stops()?, rules.functions, strict),
+        assembler: Assembler::chat(
+            &app.tokenizer,
+            rules.style,
+            c.stops()?,
+            rules.functions,
+            strict,
+        ),
         request,
         constraint,
         stream: c.stream.unwrap_or(false),
