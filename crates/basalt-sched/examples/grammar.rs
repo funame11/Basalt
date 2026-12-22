@@ -28,7 +28,7 @@ fn case(
     r: &Runtime,
     name: &'static str,
     text: &str,
-    rules: Rules,
+    mut rules: Rules,
     n: u32,
     seed: u64,
 ) -> Result<Case> {
@@ -50,12 +50,12 @@ fn case(
         .ok_or_else(|| Error::unsupported("テンプレート"))?;
     let messages = json!([{"role": "user", "content": text}]);
     let hint = r.prepared.file.index.sampling;
+    let prompt = chat.render(&messages, tools.as_ref(), &extra)?;
+    rules.style = Style::of(&r.tokenizer, &prompt);
     Ok(Case {
         name,
         request: Request {
-            prompt: r
-                .tokenizer
-                .encode(&chat.render(&messages, tools.as_ref(), &extra)?)?,
+            prompt: r.tokenizer.encode(&prompt)?,
             params: Params {
                 max_tokens: n,
                 sampling: match seed {
@@ -98,8 +98,8 @@ fn run(r: &mut Runtime, cases: &[&Case], rules: Option<&Grammars>) -> Result<Ans
 }
 
 /// 利用者への返答の本文。
-fn answer(r: &Runtime, tokens: &[u32]) -> Result<String> {
-    let (mut c, mut d) = (Channels::new(Style::Messages), r.tokenizer.decoder());
+fn answer(r: &Runtime, style: Style, tokens: &[u32]) -> Result<String> {
+    let (mut c, mut d) = (Channels::new(style), r.tokenizer.decoder());
     let (mut now, mut s) = (Channel::Reasoning, String::new());
     for &t in tokens {
         for p in c.push(&d.push(t)?) {
@@ -222,7 +222,7 @@ fn same(r: &mut Runtime, g: &Grammars, n: u32) -> Result<()> {
     }
     for (i, c) in cases.iter().enumerate() {
         let (a, b) = (&results[0][i], &results[1][i]);
-        let text = answer(r, &b.0)?;
+        let text = answer(r, c.rules.style, &b.0)?;
         let tool = !c.rules.functions.is_empty();
         let valid = b.1 != Stop::Token || tool || serde_json::from_str::<Value>(&text).is_ok();
         let ok = a == b && valid && b.1 != Stop::Constraint;

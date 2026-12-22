@@ -35,6 +35,8 @@ impl TokenizerEnv for Env {
 pub struct Grammars {
     factory: ParserFactory,
     words: usize,
+    /// `</think>` と、推論の間に出してよいトークン。`</think>` が 1 トークンでないモデルでは `None`。
+    thought: Option<(u32, Arc<[u32]>)>,
 }
 
 impl Grammars {
@@ -50,14 +52,35 @@ impl Grammars {
             ParserFactory::new_simple(&env).map_err(|e| Error::format(format!("{e:#}")))?;
         factory.quiet();
         factory.limits_mut().verbose_errors = false;
-        Ok(Self {
+        let mut g = Self {
             factory,
             words: vocab.div_ceil(32) as usize,
-        })
+            thought: None,
+        };
+        if let Some(end) = t.id(END_THINK) {
+            let mut mask = vec![0; g.words];
+            let mut any = g.start("start: /(?s:.+)/".into(), false)?;
+            any.mask(&mut mask)?;
+            g.thought = Some((end, mask.into()));
+        }
+        Ok(g)
     }
 
     /// 応答の文法を作る。未対応か不正な定義は [`Error::Invalid`] になる。
     pub fn compile(&self, r: &Rules) -> Result<Grammar> {
+        let mut r = r.clone();
+        // 推論の間は何でも書ける。文法に含めると、トークンごとに語彙の全体を調べ直すことになる
+        let inside = match &mut r.style {
+            Style::Think { open, done, .. } if *open && self.thought.is_some() => {
+                (*open, *done) = (false, true);
+                true
+            }
+            _ => false,
+        };
+        self.start(r.lark()?, inside)
+    }
+
+    fn start(&self, lark: String, inside: bool) -> Result<Grammar> {
         // 2 行目からは、内部で組み立てた文法の全文
         let bad = |e: String| {
             let first = e.lines().next().unwrap_or_default();
@@ -65,7 +88,7 @@ impl Grammars {
         };
         let parser = self
             .factory
-            .create_parser(TopLevelGrammar::from_lark(r.lark()?))
+            .create_parser(TopLevelGrammar::from_lark(lark))
             .map_err(|e| bad(format!("{e:#}")))?;
         let mut m = Matcher::new(Ok(parser));
         // 最初のマスクまで求めて、大きすぎる文法もここで断る
@@ -75,6 +98,9 @@ impl Grammars {
             words: self.words,
             stops: self.factory.tok_env().tok_trie().eos_tokens().to_vec(),
             closed: false,
+            thought: self.thought.clone().filter(|_| inside),
+            inside,
+            after: 0,
         })
     }
 }
@@ -86,6 +112,12 @@ pub struct Grammar {
     /// 終わりを示すトークン。文法の終端に達した matcher は受け取らないので、ここで管理する。
     stops: Vec<u32>,
     closed: bool,
+    /// 推論から始まるときの、[`Grammars::thought`]。
+    thought: Option<(u32, Arc<[u32]>)>,
+    /// まだ推論の中か。文法は、推論が終わってから始まる。
+    inside: bool,
+    /// 推論の後に進めた数。
+    after: usize,
 }
 
 fn broken(e: impl std::fmt::Display) -> Error {
@@ -95,6 +127,17 @@ fn broken(e: impl std::fmt::Display) -> Error {
 impl Grammar {
     /// 次に `token` を出してよければ進めて `true` を返す。だめなら何も変えない。
     pub fn push(&mut self, token: u32) -> Result<bool> {
+        if let (true, Some((end, mask))) = (self.inside, &self.thought) {
+            self.inside = token != *end;
+            let word = mask.get(token as usize / 32).copied().unwrap_or(0);
+            return Ok(!self.inside || word >> (token % 32) & 1 == 1);
+        }
+        let ok = self.advance(token)?;
+        self.after += usize::from(ok);
+        Ok(ok)
+    }
+
+    fn advance(&mut self, token: u32) -> Result<bool> {
         if self.closed {
             return Ok(false);
         }
@@ -110,6 +153,13 @@ impl Grammar {
 
     /// 最後に進めた `n` 個を取り消す。
     pub fn pop(&mut self, n: usize) -> Result<()> {
+        // 文法の始まりより前に戻るなら、推論の中に戻る
+        self.inside |= self.thought.is_some() && n > self.after;
+        let n = match self.thought {
+            Some(_) => n.min(self.after),
+            None => n,
+        };
+        self.after = self.after.saturating_sub(n);
         let end = usize::from(self.closed && n > 0);
         self.closed &= n == 0;
         self.m.rollback(n - end).map_err(broken)
@@ -117,6 +167,11 @@ impl Grammar {
 
     /// 次に出してよいトークンのビット列を書く。終わっていれば、終わりを示すトークンだけになる。
     pub fn mask(&mut self, out: &mut [u32]) -> Result<()> {
+        if let (true, Some((end, mask))) = (self.inside, &self.thought) {
+            out.copy_from_slice(mask);
+            out[*end as usize / 32] |= 1 << (end % 32);
+            return Ok(());
+        }
         if self.closed {
             out.fill(0);
             for &t in &self.stops {
@@ -339,6 +394,7 @@ impl Rules {
                 Style::Think { done: false, .. } => {
                     format!("start: ({} thought gap)? body", quoted(THINK))
                 }
+                Style::Think { .. } => "start: gap body".into(),
                 _ => "start: body".into(),
             });
             let (Some(syntax), false) = (syntax, calls.is_empty()) else {
@@ -519,6 +575,46 @@ mod tests {
         // モデルの語彙は、トークナイザより大きいことがある
         let g = Grammars::new(&t, 320).unwrap();
         (t, g)
+    }
+
+    /// `</think>` が 1 トークンのモデルでは、推論を文法の外で扱う。結果は変わらない。
+    #[test]
+    fn thoughts_can_be_one_token() {
+        let mut spec = tiny();
+        for (t, ty) in [("<think>", 4), ("</think>", 4), ("<|x|>", 3)] {
+            spec.tokens.push(t.into());
+            spec.types.push(ty);
+        }
+        let t = Tokenizer::new(&spec).unwrap();
+        let s = (t.clone(), Grammars::new(&t, 320).unwrap());
+        let open = Rules {
+            format: Format::JsonSchema(person()),
+            style: Style::Think {
+                open: true,
+                done: false,
+                calls: false,
+            },
+            ..Rules::default()
+        };
+        let ok = "{\"name\": \"a\", \"age\": 3}";
+        check(&s, &open, &format!("a <think> {ok}\n</think>\n\n{ok}")).unwrap();
+        assert_eq!(check(&s, &open, &format!("a</think>{ok}{ok}")), Err(25));
+        assert_eq!(check(&s, &open, "ab<|x|>"), Err(1));
+        assert_eq!(check(&s, &open, "a"), Err(1));
+
+        // 推論の終わりをまたいで戻る
+        let ids = t.encode(&format!("ab</think>{ok}<|eot|>")).unwrap();
+        let mut m = s.1.compile(&open).unwrap();
+        for n in 1..=ids.len() {
+            for &id in &ids {
+                assert!(m.push(id).unwrap());
+            }
+            m.pop(n).unwrap();
+            for &id in &ids[ids.len() - n..] {
+                assert!(m.push(id).unwrap());
+            }
+            m.pop(ids.len()).unwrap();
+        }
     }
 
     /// 出力全体が文法に合うか。途中までしか合わなければ、合った文字数を返す。

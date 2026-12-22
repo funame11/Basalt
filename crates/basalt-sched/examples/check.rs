@@ -99,6 +99,10 @@ fn main() -> Result<()> {
             Some(("vram", v)) => {
                 o.vram_limit = Some(v.parse::<u64>().map_err(|_| bad())? << 20);
             }
+            Some(("parallel", v)) => {
+                o.parallel = v.parse().map_err(|_| bad())?;
+                o.kv_tokens = o.parallel * 1024;
+            }
             None if a == "no-draft" => o.draft = false,
             _ => return Err(bad()),
         }
@@ -154,9 +158,10 @@ fn main() -> Result<()> {
     let want = run(&mut r, &all, 1, &mut nothing)?;
     compare("単独・投機なし(基準)", &want, &want, t);
 
+    let most = o.parallel as usize;
     let t = Instant::now();
-    let got = run(&mut r, &all, 8, &mut nothing)?;
-    bad += compare("8 件の相乗り・投機なし", &want, &got, t);
+    let got = run(&mut r, &all, most, &mut nothing)?;
+    bad += compare(&format!("{most} 件の相乗り・投機なし"), &want, &got, t);
 
     set(&mut r, Speculation::Ngram);
     let t = Instant::now();
@@ -164,7 +169,7 @@ fn main() -> Result<()> {
     bad += compare("3 件の相乗り・n-gram", &want, &got, t);
 
     set(&mut r, Speculation::Auto);
-    for width in [1, 8] {
+    for width in [1, most] {
         let t = Instant::now();
         let got = run(&mut r, &all, width, &mut nothing)?;
         bad += compare(&format!("{width} 件の相乗り・投機あり"), &want, &got, t);

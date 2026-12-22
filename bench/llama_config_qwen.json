@@ -1,0 +1,6 @@
+[
+  {"concurrency": 1, "spec": true, "cpu_ffn": 53, "n_max": 4, "threads": 10, "tokens": 96},
+  {"concurrency": 1, "spec": false, "cpu_ffn": 44, "threads": 10, "tokens": 64},
+  {"concurrency": 4, "spec": true, "cpu_ffn": 58, "n_max": 2, "threads": 10, "tokens": 64},
+  {"concurrency": 4, "spec": false, "cpu_ffn": 52, "threads": 10, "tokens": 48}
+]
