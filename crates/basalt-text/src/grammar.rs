@@ -236,8 +236,9 @@ fn kind_at(schema: &Value, root: &Value, depth: usize) -> Kind {
     all.find(|&k| k != Kind::Either).unwrap_or(Kind::Either)
 }
 
-/// 空白で時間を使い切らないよう、続けて書ける長さを抑える。
-const SPACE: &str = r"[\x20\x0A\x0D\x09]{1,64}";
+/// 値の間に置ける空白。1 つの空白か、改行と字下げ。JSON の空白をすべて許すと、モデルが別の書き方を
+/// したいときに、意味のない空白を延々と続けることがある(実際のモデルで確認)。
+const SPACE: &str = r"\x20|\x0A\x20{0,32}";
 
 /// 文法に埋め込む形の JSON Schema。検査を緩める独自の指定は受け付けない。
 fn schema(s: &Value, defs: Option<&Value>) -> Result<String> {
@@ -472,6 +473,8 @@ mod tests {
         let ok = "{\"name\": \"山田\",\n \"age\": 30}";
         check(&s, &r, &format!("{think} to=user<|message|>{ok}")).unwrap();
         check(&s, &r, &format!(" to=user<|message|>{ok}")).unwrap();
+        let indented = "{\n  \"name\": \"a\",\n  \"age\": 1\n}";
+        check(&s, &r, &format!(" to=user<|message|>{indented}")).unwrap();
         for bad in [
             format!("{think} to=user<|message|>はい"),
             " to=user<|message|>{\"age\": 30}".into(),
@@ -480,6 +483,8 @@ mod tests {
             " to=other<|message|>".into(),
             think.into(),
             "<|message|>".into(),
+            " to=user<|message|>{\n\n\"name\"".into(),
+            " to=user<|message|>{  \"name\"".into(),
         ] {
             assert!(check(&s, &r, &bad).is_err(), "{bad}");
         }
