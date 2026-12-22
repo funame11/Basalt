@@ -59,5 +59,25 @@ def main():
     if long:
         print(f"位置 2,112 以降(ローカル層の範囲を超えた {len(long)} 箇所)の KL 平均: " + "、".join(f"{n} {np.array(r)[long, 0].mean():.5f}" for n, r in res.items()))
 
+    if {"Basalt", "llama CPU"} <= res.keys():
+        # 許容差。根拠は docs/QUALITY.md
+        x, y = (np.array(res[n]) for n in ("Basalt", "llama CPU"))
+        nll = [abs(np.nanmean(r[:, 6]) - np.nanmean(r[:, 5])) for r in (x, y)]
+        checks = [
+            ("KL 平均", x[:, 0].mean(), "<=", 1.5 * y[:, 0].mean()),
+            ("KL 中央値", np.median(x[:, 0]), "<=", 1.5 * np.median(y[:, 0])),
+            ("次の語の対数確率の差の平均", np.nanmean(x[:, 2]), "<=", 1.5 * np.nanmean(y[:, 2])),
+            ("1 位の一致率", x[:, 4].mean(), ">=", y[:, 4].mean() - 0.02),
+            ("負の対数尤度の差", nll[0], "<=", 0.02),
+        ]
+        if long:
+            checks.append(("範囲を超えた位置の KL 平均", x[long, 0].mean(), "<=", 1.5 * y[long, 0].mean()))
+        bad = 0
+        for name, v, op, limit in checks:
+            ok = v <= limit if op == "<=" else v >= limit
+            bad += not ok
+            print(f"{'合格' if ok else '不合格'}  {name}: {v:.5f} {op} {limit:.5f}")
+        sys.exit(bad > 0)
+
 
 main()

@@ -31,12 +31,12 @@ std::array<int, 4> cpuid(int leaf, int sub) {
   return r;
 }
 
-// 1 行の連続する G 群と N 本(1〜8)の活性値の積を、acc に足す。x は先頭のトークンを指す。
+// 1 行と N 本(1〜8)の活性値の積。x は先頭のトークンを指す。
 template <bool VNNI, int N>
-void row_kernel(const uint8_t* w, const float* scale, const float* min, int G, int T, const int8_t* x,
-                const float* sum, const float* xs, __m256& total) {
+__m256 row_kernel(const uint8_t* w, const float* scale, const float* min, int G, int T, const int8_t* x,
+                  const float* sum, const float* xs) {
   const __m256i mask = _mm256_set1_epi8(15);
-  __m256 acc = total;
+  __m256 acc = _mm256_setzero_ps();
   for (int g = 0; g < G; ++g, w += 128, x += size_t(T) * GROUP, sum += T, xs += T) {
     // 行は RAM 上で連続している。8 群先を読んでおく
     _mm_prefetch(reinterpret_cast<const char*>(w + 1024), _MM_HINT_T0);
@@ -74,7 +74,7 @@ void row_kernel(const uint8_t* w, const float* scale, const float* min, int G, i
     acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(s), _mm256_loadu_ps(xs)), _mm256_broadcast_ss(scale + g), acc);
     acc = _mm256_fnmadd_ps(_mm256_loadu_ps(sum), _mm256_broadcast_ss(min + g), acc);
   }
-  total = acc;
+  return acc;
 }
 
 using Kernel = decltype(&row_kernel<true, 1>);
@@ -117,34 +117,24 @@ bool cpu_supported() {
 }
 bool cpu_has_vnni() { return cpu_supported() && cpuid(7, 0)[0] >= 1 && (cpuid(7, 1)[0] >> 4 & 1); }
 
-// 活性値は T = 8 で 53〜160 KB あり、L1 キャッシュに入らない。ROWS 行ずつ、群の範囲を区切って計算すると、
-// 区間の活性値が L1 に残る。1 行の中で足す順序は変わらないので、結果はビット単位で同じになる。
 void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, bool vnni) {
-  constexpr int ROWS = 8, L1 = 80;  // L1 = 区間の活性値の上限(群 × トークン、1 つ 256 バイト)
   const int G = m.groups();
   thread_local std::vector<float> aux;
-  aux.resize(size_t(G) * 2 * ROWS);
-  for (int r = r0; r < r1; r += ROWS) {
-    const int R = std::min(ROWS, r1 - r);
-    const auto scale = [&](int i) { return aux.data() + size_t(i) * G * 2; };
-    for (int i = 0; i < R; ++i) row_aux(m, r + i, scale(i), scale(i) + G);
+  aux.resize(size_t(G) * 2);
+  float *scale = aux.data(), *min = scale + G;
+  for (int r = r0; r < r1; ++r) {
+    row_aux(m, r, scale, min);
+    const uint8_t* w = m.codes + size_t(r) * G * 128;
+    float* o = out + size_t(r) * T;
     for (int t = 0; t < T; t += 8) {
-      const int n = std::min(8, T - t), step = L1 / n;
-      __m256 acc[ROWS];
-      for (__m256& v : acc) v = _mm256_setzero_ps();
-      for (int g = 0; g < G; g += step)
-        for (int i = 0; i < R; ++i)
-          KERNELS[vnni][n - 1](m.codes + (size_t(r + i) * G + g) * 128, scale(i) + g, scale(i) + G + g, std::min(step, G - g), T,
-                               x.q + (size_t(g) * T + t) * GROUP, x.sum + size_t(g) * T + t, x.scale + size_t(g) * T + t, acc[i]);
-      for (int i = 0; i < R; ++i) {
-        float* o = out + size_t(r + i) * T + t;
-        if (n == 8) {
-          _mm256_storeu_ps(o, acc[i]);
-        } else {
-          alignas(32) float b[8];
-          _mm256_store_ps(b, acc[i]);
-          std::memcpy(o, b, size_t(n) * 4);
-        }
+      const int n = std::min(8, T - t);
+      const __m256 v = KERNELS[vnni][n - 1](w, scale, min, G, T, x.q + size_t(t) * GROUP, x.sum + t, x.scale + t);
+      if (n == 8) {
+        _mm256_storeu_ps(o + t, v);
+      } else {
+        alignas(32) float b[8];
+        _mm256_store_ps(b, v);
+        std::memcpy(o + t, b, size_t(n) * 4);
       }
     }
   }

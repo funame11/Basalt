@@ -1,6 +1,6 @@
 // 既知のトークン列を llama.cpp に通し、一部の位置のロジットを書き出す(P1-21)。
 // 使い方: llama_logits <llama.cpp の bin> <本体.gguf> <入力.txt> <出力.bin> <cuda|cpu>
-//   cuda: 行列積をすべて GPU で計算する。活性値は量子化されない(浮動小数点のまま)
+//   cuda: 行列積をすべて GPU で計算する。活性値は INT8(Q8_1、32 個ごとに 1 つの係数)になる
 //   cpu:  すべて CPU で計算する。活性値は INT8(Q8_K、256 個ごとに 1 つの係数)になる
 // 入力: 系列数、続けて系列ごとに「入力部分の長さ 全体の長さ トークン列」
 // 出力: 選んだ位置ごとに float × 語彙数。位置の選び方は crates/basalt-sched/examples/logits.rs と同じ。
