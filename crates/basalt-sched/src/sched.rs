@@ -252,9 +252,10 @@ impl Scheduler {
     pub fn waiting(&self) -> usize {
         self.waiting.len()
     }
-    /// 待たせておける上限に達しているか。
+    /// これ以上受け付けられないか。次のステップで始まる分は、待ちに数えない。
     pub fn is_full(&self) -> bool {
-        self.waiting.len() >= self.config.max_waiting
+        let c = &self.config;
+        self.active.len() + self.waiting.len() >= c.max_active.saturating_add(c.max_waiting)
     }
     pub fn level(&self) -> Level {
         self.level
@@ -301,7 +302,7 @@ impl Scheduler {
         if let Some(t) = r.prompt.iter().find(|&&t| t >= self.limits.vocab) {
             return Err(Error::invalid(format!("トークン {t} は語彙の範囲外です")));
         }
-        if self.waiting.len() >= self.config.max_waiting {
+        if self.is_full() {
             return Err(Error::invalid(format!(
                 "待っているリクエストが上限 {} に達しています",
                 self.config.max_waiting

@@ -4,7 +4,7 @@ use basalt_engine::{Limits, MockBackend};
 use basalt_format::tokenizer::TokenizerSpec;
 
 use basalt_sched::{
-    Canceller, Config, Constraint, Event, Id, Request, Scheduler, timing::StepTimes,
+    Canceller, Config, Constraint, Event, Id, Request, Scheduler, Speculation, timing::StepTimes,
 };
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -110,6 +110,8 @@ impl Server {
         let c = Config {
             max_active: 2,
             max_waiting,
+            // 1 ステップに 1 トークンだけ進め、`pause_ms` で長さを決められるようにする
+            speculation: Speculation::Off,
             ..Config::default()
         };
         let mut m = Mock {
@@ -321,7 +323,7 @@ fn refuses_what_it_cannot_do() {
 
 #[test]
 fn a_dropped_connection_frees_its_request() {
-    let s = Server::new(3, 1, None);
+    let s = Server::new(10, 1, None);
     let long = "x".repeat(1000);
     let start = |stream: bool| {
         s.open(
@@ -353,7 +355,7 @@ fn a_broken_engine_ends_every_request_with_an_error() {
 
 #[test]
 fn stops_even_while_answering() {
-    let s = Server::new(3, 8, None);
+    let s = Server::new(10, 8, None);
     let _open = s.open(
         "POST /v1/chat/completions",
         &body(&"x".repeat(1500), json!({"stream": true})),

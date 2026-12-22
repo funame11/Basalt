@@ -56,7 +56,11 @@ impl Grammars {
 
     /// 応答の文法を作る。未対応か不正な定義は [`Error::Invalid`] になる。
     pub fn compile(&self, r: &Rules) -> Result<Grammar> {
-        let bad = |e: String| Error::invalid(format!("文法にできない定義です: {e}"));
+        // 2 行目からは、内部で組み立てた文法の全文
+        let bad = |e: String| {
+            let first = e.lines().next().unwrap_or_default();
+            Error::invalid(format!("文法にできない定義です: {first}"))
+        };
         let parser = self
             .factory
             .create_parser(TopLevelGrammar::from_lark(r.lark()?))

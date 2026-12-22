@@ -455,6 +455,8 @@ fn bad_requests_are_refused_and_others_continue() {
         assert!(matches!(w.s.submit(r), Err(Error::Invalid(_))));
     }
     w.s.config.max_waiting = 1;
+    // 次のステップで始まる 1 件と、待つ 1 件までは受け付ける
+    w.s.submit(request(vec![1], 1)).unwrap();
     assert!(w.s.submit(request(vec![1], 1)).is_err(), "待ち行列の上限");
     w.finish();
     assert_eq!(w.out[&ok].len(), 5);

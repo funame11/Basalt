@@ -83,10 +83,25 @@ Phase 2 のエンジン(ブロック単位の KV、投機、相乗り)でも、�
 
 抽選の乱数は「シードと位置」だけで決まり、本体の分布から抽選した結果と候補が一致したときにだけ進む。このため、投機の有無で分布が変わらないだけでなく、同じシードなら出力そのものが一致する。
 
+## 出力を制約したときの一致
+
+JSON Schema とツールの文法で制約しても、出力は投機の有無によらない。
+
+| 確かめたこと | 結果 |
+|---|---|
+| 投機なしと投機ありのトークン列(4 問 × 110 トークン) | 4 / 4 が一致 |
+| 最後まで生成した JSON がスキーマに合う(6 件、うち 2 件は指示と形が食い違う) | 6 / 6 |
+| ツールの引数が定義に合う(4 回の呼び出し) | 4 / 4 |
+| 模擬の計算エンジンで、履歴によって許すトークンが変わる制約をかけ、定義どおりに 1 つずつ計算した答えと比べる(ランダムな入力) | 一致 |
+
+件数が少ないため、適合率 100% は実測だけでは示せない。根拠は、文法に合わないトークンを抽選の前に必ず除く仕組みにある。
+
 ## 再実行
 
 ```powershell
 cargo run --release -p basalt-sched --example check -- <モデル.dnst> n=32
+cargo run --release -p basalt-sched --example grammar -- <モデル.dnst> same
+cargo run --release -p basalt-sched --example grammar -- <モデル.dnst> speed
 .\tools\drafter\build.ps1 -Source tools\quality\llama_logits.cpp
 $env:PATH = "C:\MyFolder\AI\llama-cpp\bin;$env:PATH"
 .\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <本体.gguf> bench\raw\quality.txt cuda.bin cuda
