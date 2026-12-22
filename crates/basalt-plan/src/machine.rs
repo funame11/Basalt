@@ -1,0 +1,199 @@
+//! 使える VRAM と RAM の検出。
+
+use basalt_core::{Error, Result};
+use serde::Serialize;
+
+const MIB: u64 = 1 << 20;
+
+/// 検出した生の値。テストでは任意の値を入れて使う。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Machine {
+    pub gpu: Option<Gpu>,
+    pub ram_total: u64,
+    pub ram_available: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Gpu {
+    pub name: String,
+    pub vram_total: u64,
+    /// このプロセスが今から確保できる量。Windows では OS が許す予算から使用中の量を引いた値。
+    pub vram_available: u64,
+}
+
+/// 使わずに残す量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reserve {
+    /// CUDA 自身が使う分と、ほかのアプリの変動に備える分。超えると RAM へ退避して急に遅くなる。
+    pub vram: u64,
+    pub ram: u64,
+}
+
+impl Default for Reserve {
+    fn default() -> Self {
+        Self {
+            vram: 128 * MIB,
+            ram: 2048 * MIB,
+        }
+    }
+}
+
+/// 計画に使える量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Budget {
+    pub vram: u64,
+    pub ram: u64,
+}
+
+impl Machine {
+    pub fn detect() -> Result<Self> {
+        let (ram_total, ram_available) = os::ram()?;
+        Ok(Self {
+            gpu: os::gpu()?,
+            ram_total,
+            ram_available,
+        })
+    }
+
+    /// 余裕枠を引き、利用者が決めた上限(あれば)で抑える。
+    pub fn budget(&self, r: Reserve, vram_limit: Option<u64>, ram_limit: Option<u64>) -> Budget {
+        let vram = self.gpu.as_ref().map_or(0, |g| g.vram_available);
+        let cap = |v: u64, limit: Option<u64>| limit.map_or(v, |l| v.min(l));
+        Budget {
+            vram: cap(vram.saturating_sub(r.vram), vram_limit),
+            ram: cap(self.ram_available.saturating_sub(r.ram), ram_limit),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::core::Interface;
+
+    const NVIDIA: u32 = 0x10DE;
+
+    pub fn ram() -> Result<(u64, u64)> {
+        let mut m = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: 大きさを設定した有効な構造体を渡している。
+        unsafe { GlobalMemoryStatusEx(&mut m) }
+            .map_err(|e| Error::Engine(format!("RAM の量を取得できません: {e}")))?;
+        Ok((m.ullTotalPhys, m.ullAvailPhys))
+    }
+
+    pub fn gpu() -> Result<Option<Gpu>> {
+        let err = |e| Error::Engine(format!("DXGI で GPU を調べられません: {e}"));
+        // SAFETY: COM の戻り値は windows クレートが検査し、解放も行う。
+        unsafe {
+            let f: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
+            for i in 0.. {
+                let Ok(a) = f.EnumAdapters1(i) else { break };
+                let d = a.GetDesc1().map_err(err)?;
+                if d.VendorId != NVIDIA {
+                    continue;
+                }
+                let a: IDXGIAdapter3 = a.cast().map_err(err)?;
+                let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut m)
+                    .map_err(err)?;
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(128);
+                return Ok(Some(Gpu {
+                    name: String::from_utf16_lossy(&d.Description[..end]),
+                    vram_total: d.DedicatedVideoMemory as u64,
+                    vram_available: m.Budget.saturating_sub(m.CurrentUsage),
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    use super::*;
+
+    pub fn ram() -> Result<(u64, u64)> {
+        let s =
+            std::fs::read_to_string("/proc/meminfo").map_err(|e| Error::io("/proc/meminfo", e))?;
+        super::meminfo(&s).ok_or_else(|| Error::format("/proc/meminfo を読めません"))
+    }
+
+    pub fn gpu() -> Result<Option<Gpu>> {
+        // ドライバがない PC は「GPU なし」として扱う
+        let Ok(nvml) = nvml_wrapper::Nvml::init() else {
+            return Ok(None);
+        };
+        let err = |e| Error::Engine(format!("NVML で GPU を調べられません: {e}"));
+        if nvml.device_count().map_err(err)? == 0 {
+            return Ok(None);
+        }
+        let d = nvml.device_by_index(0).map_err(err)?;
+        let m = d.memory_info().map_err(err)?;
+        Ok(Some(Gpu {
+            name: d.name().map_err(err)?,
+            vram_total: m.total,
+            vram_available: m.free,
+        }))
+    }
+}
+
+/// `/proc/meminfo` から (全体, 利用可能) をバイトで得る。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn meminfo(s: &str) -> Option<(u64, u64)> {
+    let get = |k: &str| {
+        let v = s.lines().find_map(|l| l.strip_prefix(k))?;
+        let kib: u64 = v.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        kib.checked_mul(1024)
+    };
+    Some((get("MemTotal:")?, get("MemAvailable:")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_this_machine() {
+        let m = Machine::detect().unwrap();
+        assert!(m.ram_available > 0 && m.ram_available <= m.ram_total);
+        if let Some(g) = &m.gpu {
+            assert!(
+                !g.name.is_empty() && g.vram_available <= g.vram_total,
+                "{g:?}"
+            );
+        }
+        println!("{m:?}");
+    }
+
+    #[test]
+    fn budget_keeps_the_reserve_and_the_limit() {
+        let m = Machine {
+            gpu: Some(Gpu {
+                name: "x".into(),
+                vram_total: 8000 * MIB,
+                vram_available: 7000 * MIB,
+            }),
+            ram_total: 32000 * MIB,
+            ram_available: 1000 * MIB,
+        };
+        let r = Reserve::default();
+        let b = m.budget(r, None, None);
+        assert_eq!((b.vram, b.ram), (6872 * MIB, 0));
+        assert_eq!(m.budget(r, Some(MIB), None).vram, MIB);
+        assert_eq!(m.budget(r, Some(u64::MAX), None).vram, 6872 * MIB);
+        let none = Machine { gpu: None, ..m };
+        assert_eq!(none.budget(r, None, None).vram, 0);
+    }
+
+    #[test]
+    fn reads_meminfo() {
+        let s = "MemTotal:       32000 kB\nMemFree: 1 kB\nMemAvailable:   20000 kB\n";
+        assert_eq!(meminfo(s), Some((32000 << 10, 20000 << 10)));
+        assert_eq!(meminfo("MemTotal: x kB\n"), None);
+    }
+}
