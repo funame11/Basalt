@@ -670,8 +670,10 @@ void Engine::step(const Job& j) {
         ram_ffn_step(l, i, T, start);
         s.ram_bytes += bytes;
         gpu_.begin_span();
+        // トークンごとに飛び飛びに読むと、PCIe で同じ行を T 回送ることになる。先にまとめて写す
+        gpu_.copy_words(y_.dev, f_, size_t(D_) * T);
     }
-    v.add = l.place == BASALT_PLACE_RAM ? y_.dev : f_;
+    v.add = f_;
     v.post = l.ffn_post;
   }
   finish(j, v);

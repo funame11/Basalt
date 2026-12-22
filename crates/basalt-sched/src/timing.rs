@@ -6,7 +6,7 @@ pub struct StepTimes {
     model: Vec<f64>,
     /// 全体の遅れ。発熱などで変わる。
     scale: f64,
-    /// T ごとの癖。測っていない T では 1。
+    /// T ごとの癖。
     bias: Vec<f64>,
     /// 1 系列分のドラフトにかかる秒数。
     draft: f64,
@@ -49,6 +49,13 @@ impl StepTimes {
         let r = (seconds / self.step(t)).clamp(0.5, 2.0);
         self.scale *= r.powf(0.1);
         self.bias[i] *= r.powf(0.2);
+        // 測っていない T の癖は、近い T の癖へ少しずつ寄せる。そうしないと、一度遅いと見なした T を
+        // 選ばなくなり、誤りが残り続ける
+        let here = self.bias[i];
+        for (j, b) in self.bias.iter_mut().enumerate() {
+            let far = ((j + 1) as f64 / (i + 1) as f64).log2().abs();
+            *b *= (here / *b).powf(0.1 * (-4.0 * far).exp());
+        }
     }
 
     pub fn observe_draft(&mut self, sequences: usize, seconds: f64) {
@@ -89,6 +96,13 @@ mod tests {
         assert_eq!(s.largest(0.0), 0);
         let n = s.largest(0.2);
         assert!(s.step(n) <= 0.2 && s.step(n + 1) > 0.2);
+        // T = 7 だけを測り続けても、一時的に遅かった T = 8 の見積もりは戻ってくる
+        let mut s = StepTimes::new(model.clone(), 0.01);
+        (0..5).for_each(|_| s.observe_step(8, model[7] * 1.3));
+        let ratio = |s: &StepTimes| s.step(8) / s.step(7) / (model[7] / model[6]);
+        assert!(ratio(&s) > 1.05);
+        (0..60).for_each(|_| s.observe_step(7, model[6]));
+        assert!((ratio(&s) - 1.0).abs() < 0.02);
         let before = s.step(4);
         s.observe_step(4, 100.0);
         assert!(s.step(4) < before * 1.3, "1 回の異常値では大きく変えない");
