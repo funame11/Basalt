@@ -196,6 +196,10 @@ impl Prepared {
                 pressure: Pressure::default(),
                 log: Vec::new(),
             },
+            probe: Box::new(|| {
+                let m = Machine::detect()?;
+                Ok((m.gpu.map_or(0, |g| g.vram_available), m.ram_available))
+            }),
             engine,
             sched,
             tokenizer,
@@ -211,6 +215,9 @@ fn key(m: &Machine, o: &Options) -> String {
     format!("v4 / {gpu} / threads {} / igpu {}", o.threads, !o.no_igpu)
 }
 
+/// 空きメモリ(VRAM、RAM)のバイト数を調べる関数。
+pub type Probe = Box<dyn FnMut() -> Result<(u64, u64)>>;
+
 /// 実行中の見直し。
 struct Adapt {
     start: Instant,
@@ -225,6 +232,8 @@ pub struct Runtime {
     pub tokenizer: Tokenizer,
     pub chat: Option<ChatTemplate>,
     pub prepared: Prepared,
+    /// 差し替えると、メモリの逼迫を試せる。
+    pub probe: Probe,
     adapt: Adapt,
 }
 
@@ -293,18 +302,17 @@ impl Runtime {
     }
 
     /// 空きメモリを 1 秒ごとに調べ、足りなければ段階的に縮小し、余裕が戻れば元に戻す。
-    fn watch_memory(&mut self) -> Result<()> {
+    pub fn watch_memory(&mut self) -> Result<()> {
         if self.adapt.checked.elapsed().as_secs_f64() < 1.0 {
             return Ok(());
         }
         self.adapt.checked = Instant::now();
-        let m = Machine::detect()?;
-        let vram = m.gpu.map_or(0, |g| g.vram_available);
-        self.react(vram, m.ram_available)
+        let (vram, ram) = (self.probe)()?;
+        self.react(vram, ram)
     }
 
     /// 空きの量に応じて、縮退の段階を進めるか戻す。
-    pub fn react(&mut self, vram: u64, ram: u64) -> Result<()> {
+    fn react(&mut self, vram: u64, ram: u64) -> Result<()> {
         const MIB: u64 = 1 << 20;
         let layer = self.prepared.sizes.ffn_layer;
         let evicted = self.sched.tuner.as_ref().map_or(0, Tuner::evicted);
