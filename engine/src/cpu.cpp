@@ -183,7 +183,7 @@ void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x) {
     }
 }
 
-void cpu_embed(const Mat& m, int row, float eps, float* out, int stride) {
+void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride) {
   const int G = m.groups();
   std::vector<float> aux(size_t(G) * 2), v(size_t(m.cols));
   row_aux(m, row, aux.data(), aux.data() + G);
@@ -194,8 +194,19 @@ void cpu_embed(const Mat& m, int row, float eps, float* out, int stride) {
     v[i] = aux[g] * float(e % 64 < 32 ? b & 15 : b >> 4) - aux[G + g];
     s += double(v[i]) * v[i];
   }
-  const auto r = float(1 / std::sqrt(s / m.cols + eps));
+  const auto r = eps ? float(1 / std::sqrt(s / m.cols + *eps)) : 1.f;
   for (int i = 0; i < m.cols; ++i) out[size_t(i) * stride] = v[i] * r;
+}
+
+void cpu_pair_scores(const uint16_t* before, const uint16_t* const* after, int n, const float* gate, int rank, const float* bias, float* out) {
+  const auto load = [](const uint16_t* p) { return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16)); };
+  for (int c = 0; c < n; ++c) {
+    __m256 s = _mm256_setzero_ps();
+    for (int i = 0; i < rank; i += 8) s = _mm256_fmadd_ps(_mm256_mul_ps(load(before + i), _mm256_loadu_ps(gate + i)), load(after[c] + i), s);
+    alignas(32) float v[8];
+    _mm256_store_ps(v, s);
+    out[c] = bias[c] + ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7]));
+  }
 }
 
 void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {

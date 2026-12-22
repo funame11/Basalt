@@ -184,9 +184,9 @@ __global__ void k_signal(volatile int* f, int v) { *f = v; }
 // 1 ブロック = 1 ヘッド × 1 トークン。QK-norm、RoPE(ローカル層だけ)、KV への書き込みを行う。
 constexpr int HD = HEAD_DIM;
 struct KvArgs {
-  uint8_t *k, *v;
-  float *ks, *vs;
-  int window, cap;
+  uint8_t *k, *v, *tk, *tv;
+  float *ks, *vs, *tks, *tvs;
+  int kv_heads, window;
 };
 __device__ void store_q8(float x, int8_t* q, float* scale, float* sh) {
   float m = fabsf(x);
@@ -198,7 +198,8 @@ __device__ void store_q8(float x, int8_t* q, float* scale, float* sh) {
   q[threadIdx.x] = int8_t(__float2int_rn(x * (127.f / m)));
   if (threadIdx.x == 0) *scale = m / 127.f;
 }
-__global__ void k_qkv(const float* in, const float* qn, const float* kn, float eps, const float2* rope, KvArgs c, int heads, int kv_heads, int p0, int T, float* q) {
+template <bool Q8>
+__global__ void k_qkv(const float* in, const float* qn, const float* kn, float eps, const float2* rope, bool halves, KvArgs c, int heads, int T, float* q) {
   __shared__ float s[HD], sh[4];
   const int d = threadIdx.x, t = blockIdx.x % T, h = blockIdx.x / T;
   const bool isq = h < heads;
@@ -211,35 +212,56 @@ __global__ void k_qkv(const float* in, const float* qn, const float* kn, float e
   s[d] = x;
   __syncthreads();
   if (rope) {
-    const float2 r = rope[t * (HD / 2) + d / 2];
-    x = d & 1 ? s[d - 1] * r.y + x * r.x : x * r.x - s[d + 1] * r.y;
+    const int gap = halves ? HD / 2 : 1;  // 組になる要素までの間隔
+    const float2 r = rope[t * (HD / 2) + (halves ? d % (HD / 2) : d / 2)];
+    x = d & gap ? s[d - gap] * r.y + x * r.x : x * r.x - s[d + gap] * r.y;
   }
   if (isq) {
     q[(size_t(t) * heads + h) * HD + d] = x;
     return;
   }
   const int kh = h - heads;
-  const float v = in[size_t((h + kv_heads) * HD + d) * T + t];
-  const size_t at = size_t(kh) * c.cap + (p0 + t) % c.cap;
-  if (c.window) {
-    reinterpret_cast<half*>(c.k)[at * HD + d] = __float2half(x);
-    reinterpret_cast<half*>(c.v)[at * HD + d] = __float2half(v);
-  } else {
-    store_q8(x, reinterpret_cast<int8_t*>(c.k) + at * HD, c.ks + at, sh);
+  const float v = in[size_t((h + c.kv_heads) * HD + d) * T + t];
+  const size_t at = size_t(kh) * MAX_BATCH + t;
+  if constexpr (Q8) {
+    store_q8(x, reinterpret_cast<int8_t*>(c.tk) + at * HD, c.tks + at, sh);
     __syncthreads();
-    store_q8(v, reinterpret_cast<int8_t*>(c.v) + at * HD, c.vs + at, sh);
+    store_q8(v, reinterpret_cast<int8_t*>(c.tv) + at * HD, c.tvs + at, sh);
+  } else {
+    reinterpret_cast<half*>(c.tk)[at * HD + d] = __float2half(x);
+    reinterpret_cast<half*>(c.tv)[at * HD + d] = __float2half(v);
   }
 }
-
-// 1 ブロック = 同じ KV を使う 8 ヘッド × 1 トークン。256 位置ずつ読み、softmax は途中の最大値で補正しながら進める。
-constexpr int NQ = 8;
+// 1 ブロック = 層 × KV ヘッド × トークン。
 template <bool Q8>
-__global__ void k_attend(const float* qo, KvArgs c, const float* gate, int heads, int per_kv, int p0, int T, float* out) {
+__global__ void k_kv_store(KvArgs c, size_t layer_rows, const TokenRef* token, const uint32_t* table, int stride, const uint32_t* src, int n) {
+  const int d = threadIdx.x, i = blockIdx.x % n, h = blockIdx.x / n % c.kv_heads, l = blockIdx.x / n / c.kv_heads;
+  const int p = token[i].pos;
+  const uint32_t b = table[size_t(token[i].seq) * stride + p / KV_BLOCK];
+  if (b == BASALT_NONE) return;
+  const size_t from = (size_t(l) * c.kv_heads + h) * MAX_BATCH + src[i], to = l * layer_rows + (size_t(b) * c.kv_heads + h) * KV_BLOCK + p % KV_BLOCK;
+  using E = std::conditional_t<Q8, int, int2>;  // 1 スレッドが 4 要素
+  reinterpret_cast<E*>(c.k + to * HD * (Q8 ? 1 : 2))[d] = reinterpret_cast<const E*>(c.tk + from * HD * (Q8 ? 1 : 2))[d];
+  reinterpret_cast<E*>(c.v + to * HD * (Q8 ? 1 : 2))[d] = reinterpret_cast<const E*>(c.tv + from * HD * (Q8 ? 1 : 2))[d];
+  if (Q8 && !d) c.ks[to] = c.tks[from], c.vs[to] = c.tvs[from];
+}
+
+// 1 ブロック = 同じ KV を使う NQ ヘッド × 1 トークン。256 位置ずつ読み、softmax は途中の最大値で補正しながら進める。
+// 確定した位置はブロックから、同じステップの祖先は scratch から読む。順序はどちらにあっても変わらない。
+template <bool Q8, int NQ>
+__global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const uint32_t* tables, int stride, const float* gate, int heads, int per_kv, int T, float* out) {
   alignas(16) __shared__ float q[NQ][HD];
   __shared__ float sc[NQ][256], rd[NQ][8];
   const int t = blockIdx.x % T, h0 = blockIdx.x / T * NQ, tid = threadIdx.x, wi = tid / 32, lane = tid % 32;
-  const int p = p0 + t, lo = c.window ? max(0, p - c.window + 1) : 0, n = p - lo + 1;
-  const size_t first = size_t(h0 / per_kv) * c.cap;
+  const TokenRef ref = batch->token[t];
+  const int lo = c.window ? max(0, ref.pos - c.window + 1) : 0, kept = max(0, ref.length - lo), n = kept + ref.visible, kh = h0 / per_kv;
+  const uint32_t* table = tables + size_t(ref.seq) * stride;
+  // i 番目に見える行。scratch の行には印を付ける
+  constexpr size_t SCRATCH = size_t(1) << 63;
+  const auto row_of = [&](int i) {
+    if (i >= kept) return SCRATCH | (size_t(kh) * MAX_BATCH + batch->path[t][i - kept]);
+    return (size_t(table[(lo + i) / KV_BLOCK]) * c.kv_heads + kh) * KV_BLOCK + (lo + i) % KV_BLOCK;
+  };
   for (int i = tid; i < NQ * HD; i += 256) q[i / HD][i % HD] = qo[(size_t(t) * heads + h0 + i / HD) * HD + i % HD] * 0.08838834764f;  // 1 / sqrt(128)
   __syncthreads();
   float M[NQ], Z[NQ];
@@ -256,9 +278,12 @@ __global__ void k_attend(const float* qo, KvArgs c, const float* gate, int heads
 #pragma unroll
     for (int h = 0; h < NQ; ++h) s[h] = tid < m ? 0 : -1e30f;
     if (tid < m) {
-      const size_t at = first + (lo + b + tid) % c.cap;
+      size_t at = row_of(b + tid);
+      const bool fresh = at & SCRATCH;
+      at &= ~SCRATCH;
+      const uint8_t* keys = fresh ? c.tk : c.k;
       if constexpr (Q8) {
-        const int4* row = reinterpret_cast<const int4*>(c.k + at * HD);
+        const int4* row = reinterpret_cast<const int4*>(keys + at * HD);
         for (int e = 0; e < HD / 16; ++e) {
           const int4 v = row[e];
           const int vv[4] = {v.x, v.y, v.z, v.w};
@@ -269,11 +294,11 @@ __global__ void k_attend(const float* qo, KvArgs c, const float* gate, int heads
             for (int h = 0; h < NQ; ++h) s[h] = fmaf(f, q[h][e * 16 + k], s[h]);
           }
         }
-        const float ks = c.ks[at];
+        const float ks = (fresh ? c.tks : c.ks)[at];
 #pragma unroll
         for (int h = 0; h < NQ; ++h) s[h] *= ks;
       } else {
-        const uint4* row = reinterpret_cast<const uint4*>(c.k + at * HD * 2);
+        const uint4* row = reinterpret_cast<const uint4*>(keys + at * HD * 2);
         for (int e = 0; e < HD / 8; ++e) {
           const uint4 v = row[e];
           const half2* hv = reinterpret_cast<const half2*>(&v);
@@ -323,15 +348,18 @@ __global__ void k_attend(const float* qo, KvArgs c, const float* gate, int heads
     for (int h = 0; h < NQ; ++h)
       for (int i = 0; i < 8; ++i) Z[h] += rd[h][i];
     for (int i = wi; i < m; i += 8) {
-      const size_t at = first + (lo + b + i) % c.cap;
+      size_t at = row_of(b + i);
+      const bool fresh = at & SCRATCH;
+      at &= ~SCRATCH;
+      const uint8_t* values = fresh ? c.tv : c.v;
       float4 v;
       float vs = 1;
       if constexpr (Q8) {
-        const int w = reinterpret_cast<const int*>(c.v + at * HD)[lane];
+        const int w = reinterpret_cast<const int*>(values + at * HD)[lane];
         v = make_float4(int8_t(w), int8_t(w >> 8), int8_t(w >> 16), int8_t(w >> 24));
-        vs = c.vs[at];
+        vs = (fresh ? c.tvs : c.vs)[at];
       } else {
-        const uint2 w = reinterpret_cast<const uint2*>(c.v + at * HD * 2)[lane];
+        const uint2 w = reinterpret_cast<const uint2*>(values + at * HD * 2)[lane];
         const float2 a = __half22float2(*reinterpret_cast<const half2*>(&w.x)), b2 = __half22float2(*reinterpret_cast<const half2*>(&w.y));
         v = make_float4(a.x, a.y, b2.x, b2.y);
       }
@@ -366,8 +394,109 @@ __global__ void k_attend(const float* qo, KvArgs c, const float* gate, int heads
 #pragma unroll
     for (int h = 0; h < NQ; ++h) {
       const size_t o = size_t((h0 + h) * HD + tid) * T + t;
-      out[o] = q[h][tid] / Z[h] / (1.f + expf(-gate[o]));
+      const float v = q[h][tid] / Z[h];
+      out[o] = gate ? v / (1.f + expf(-gate[o])) : v;
     }
+}
+
+// ---- ドラフター ----
+__global__ void k_normalize(const float* x, const float* w, float eps, int n, int T, float* out) {
+  __shared__ float sh[VB / 32];
+  const int t = blockIdx.x, tid = threadIdx.x;
+  float s = 0;
+  for (int i = tid; i < n; i += VB) {
+    const float v = x[size_t(i) * T + t];
+    s += v * v;
+  }
+  const float r = rsqrtf(block_sum(s, sh) / n + eps);
+  for (int i = tid; i < n; i += VB) out[size_t(i) * T + t] = x[size_t(i) * T + t] * r * w[i];
+}
+// 1 ブロックが 4 行 × 16 トークンを受け持ち、列を 256 スレッドで分ける。
+constexpr int BR = 4, BT = 16;
+__global__ void k_bf16(const uint16_t* m, int rows, int cols, const float* x, int T, float* out) {
+  __shared__ float sh[8];
+  const int tid = threadIdx.x, r0 = blockIdx.x / ((T + BT - 1) / BT) * BR, t0 = blockIdx.x % ((T + BT - 1) / BT) * BT;
+  float acc[BR][BT];
+#pragma unroll
+  for (int r = 0; r < BR; ++r)
+#pragma unroll
+    for (int j = 0; j < BT; ++j) acc[r][j] = 0;
+  const int valid = min(BT, T - t0);
+  for (int i = tid; i < cols; i += 256) {
+    float w[BR];
+#pragma unroll
+    for (int r = 0; r < BR; ++r) w[r] = r0 + r < rows ? __uint_as_float(unsigned(m[size_t(r0 + r) * cols + i]) << 16) : 0;
+#pragma unroll
+    for (int j = 0; j < BT; ++j) {
+      const float v = j < valid ? x[size_t(i) * T + t0 + j] : 0;
+#pragma unroll
+      for (int r = 0; r < BR; ++r) acc[r][j] = fmaf(w[r], v, acc[r][j]);
+    }
+  }
+  for (int r = 0; r < BR && r0 + r < rows; ++r)
+    for (int j = 0; j < valid; ++j) {
+      float v = acc[r][j];
+      for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+      if (tid % 32 == 0) sh[tid / 32] = v;
+      __syncthreads();
+      if (!tid) out[size_t(r0 + r) * T + t0 + j] = sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7];
+      __syncthreads();
+    }
+}
+__global__ void k_convolve(const float* x, const float* dyn, const float* base, int kernel, int group, int block, int n, int T, float* out, bool add) {
+  for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n * T; e += gridDim.x * blockDim.x) {
+    const int i = e / T, t = e % T;
+    float s = 0;
+    for (int tap = 0; tap < kernel && tap <= t % block; ++tap) s = fmaf(base[size_t(tap) * n + i] + dyn[size_t(tap * (n / group) + i / group) * T + t], x[e - tap], s);
+    out[e] = add ? out[e] + s : s;
+  }
+}
+
+// ---- 上位 k 個 ----
+// 値と番号を、大きいほど順位が高い 1 つの整数にまとめる。同じ値なら番号の小さいほうが上。0 は候補がない印。
+using Key = unsigned long long;
+__device__ Key make_key(float v, int id) {
+  const unsigned u = __float_as_uint(v + 0.f);
+  return Key(u >> 31 ? ~u : u | 0x80000000u) << 32 | (0xFFFFFFFFu - unsigned(id));
+}
+__device__ float key_value(Key k) {
+  const unsigned u = unsigned(k >> 32);
+  return __uint_as_float(u >> 31 ? u ^ 0x80000000u : ~u);
+}
+__device__ uint32_t key_id(Key k) { return 0xFFFFFFFFu - unsigned(k); }
+constexpr int TOP_SEG = 4096, TOP_MAX = 64;
+__host__ __device__ int top_segments(int V) { return (V + TOP_SEG - 1) / TOP_SEG; }
+// 256 スレッドで、get(0) から get(n - 1) の上位 k 個を順に取り出す。
+template <class F>
+__device__ void take_top(F get, int n, int k, Key* sh, Key* out) {
+  const int tid = threadIdx.x;
+  Key last = ~Key(0), mine = ~Key(0);
+  for (int r = 0; r < k; ++r) {
+    if (mine >= last) {  // 自分の候補が選ばれたときだけ、次を探す
+      mine = 0;
+      for (int i = tid; i < n; i += 256) {
+        const Key c = get(i);
+        if (c < last && c > mine) mine = c;
+      }
+    }
+    Key m = mine;
+    for (int o = 16; o; o >>= 1) {
+      const Key c = __shfl_xor_sync(~0u, m, o);
+      if (c > m) m = c;
+    }
+    if (tid % 32 == 0) sh[tid / 32] = m;
+    __syncthreads();
+    for (int i = 0; i < 8; ++i)
+      if (sh[i] > m) m = sh[i];
+    __syncthreads();
+    if (!tid) out[r] = m;
+    last = m;
+    if (!m) {
+      if (!tid)
+        for (int i = r + 1; i < k; ++i) out[i] = 0;
+      return;
+    }
+  }
 }
 
 // ---- 出力ヘッドの後処理とサンプリング ----
@@ -380,6 +509,27 @@ struct Pick {
 constexpr int SEG = 64;
 __device__ unsigned long long fixed(float x) { return static_cast<unsigned long long>(double(expf(x)) * 1099511627776.0); }
 __device__ bool allowed(const uint32_t* mask, int i) { return !mask || (mask[i / 32] >> (i % 32) & 1); }
+__device__ const uint32_t* mask_of(const uint32_t* masks, const Draw* d, int V) { return d->mask == BASALT_NONE ? nullptr : masks + size_t(d->mask) * (V / 32); }
+
+__global__ void k_top_segment(const float* logits, int V, int k, const uint32_t* masks, const Draw* draws, Key* out) {
+  __shared__ float v[TOP_SEG];
+  __shared__ Key sh[8];
+  const int S = top_segments(V), o = blockIdx.x / S, r0 = blockIdx.x % S * TOP_SEG, n = min(TOP_SEG, V - r0);
+  const uint32_t* mask = draws ? mask_of(masks, draws + o, V) : nullptr;
+  for (int i = threadIdx.x; i < n; i += 256) v[i] = allowed(mask, r0 + i) ? logits[size_t(o) * V + r0 + i] : NAN;
+  __syncthreads();
+  take_top([&](int i) { return v[i] != v[i] ? 0 : make_key(v[i], r0 + i); }, n, k, sh, out + size_t(blockIdx.x) * k);
+}
+__global__ void k_top_merge(const Key* in, int S, int k, Key* out) {
+  __shared__ Key v[TOP_SEG], sh[8];
+  const int n = S * k;
+  for (int i = threadIdx.x; i < n; i += 256) v[i] = in[size_t(blockIdx.x) * n + i];
+  __syncthreads();
+  take_top([&](int i) { return v[i]; }, n, k, sh, out + size_t(blockIdx.x) * k);
+}
+__global__ void k_top_split(const Key* in, int n, uint32_t* ids, float* values) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) ids[i] = key_id(in[i]), values[i] = key_value(in[i]);
+}
 
 __global__ void k_logits(const float* raw, int V, int O, float scale, float cap, float* out) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x)
@@ -389,10 +539,11 @@ __global__ void k_logits(const float* raw, int V, int O, float scale, float cap,
     }
 }
 // 1 ブロック = 1 出力 × 語彙の 1/64。
-__global__ void k_best(const float* logits, int V, const uint32_t* mask, float* top, float* best, int* id) {
+__global__ void k_best(const float* logits, int V, const uint32_t* masks, const Draw* draws, float* top, float* best, int* id) {
   __shared__ float sb[256], st[256];
   __shared__ int si[256];
   const int o = blockIdx.x / SEG, seg = (V + SEG - 1) / SEG, r0 = blockIdx.x % SEG * seg, r1 = min(V, r0 + seg), tid = threadIdx.x;
+  const uint32_t* mask = mask_of(masks, draws + o, V);
   float t = -INFINITY, b = -INFINITY;
   int a = -1;
   for (int i = r0 + tid; i < r1; i += 256) {
@@ -430,7 +581,7 @@ __global__ void k_sum(const float* logits, int V, Pick* p) {
   atomicAdd(&p[o].sum, s);
 }
 __global__ void k_emit(const float* logits, int V, const Pick* p, const int* token, basalt_output* out) {
-  const int o = blockIdx.x, id = token ? *token : p[o].id;
+  const int o = blockIdx.x, id = token[o];
   out[o].token = uint32_t(id);
   out[o].logprob = id < 0 ? 0.f : float(double(logits[size_t(o) * V + id]) - p[o].top - log(double(p[o].sum) / 1099511627776.0));
 }
@@ -478,6 +629,37 @@ __global__ void k_draw(const unsigned long long* cum, const int* id, const int* 
   *token = p->id < 0 ? -1 : id[first(*n - 1, [&](int i) { return cum[i] > at; })];
 }
 __global__ void k_set(int* p, int v) { *p = v; }
+// 上位 TOP_MAX 個以内に絞る抽選と greedy。計算は k_weights、k_cut、k_draw と同じ整数で行い、結果も同じになる。
+__global__ void k_choose(const Key* keys, int K, const Pick* p, const Draw* draws, int* token) {
+  const int o = blockIdx.x;
+  const Draw d = draws[o];
+  const basalt_sampling s = d.sampling;
+  token[o] = p[o].id;
+  if (s.temperature == 0 || p[o].id < 0 || !s.top_k || s.top_k > TOP_MAX) return;
+  float key[TOP_MAX];
+  unsigned long long cum[TOP_MAX];
+  int n = int(s.top_k);
+  for (int i = 0; i < n; ++i) {
+    const Key k = i < K ? keys[size_t(o) * K + i] : 0;
+    key[i] = k ? key_value(k) : -INFINITY;
+  }
+  const auto cumulate = [&](float temperature) {
+    unsigned long long c = 0;
+    for (int i = 0; i < n; ++i) cum[i] = c += key[i] > -INFINITY ? fixed((key[i] - key[0]) / temperature) : 0;
+  };
+  if (s.top_p < 1) {
+    cumulate(1);
+    const double need = double(s.top_p) * double(cum[n - 1]);
+    n = min(n, first(n, [&](int i) { return double(cum[i]) >= need; }) + 1);
+  }
+  if (s.min_p > 0) {
+    const float low = key[0] + logf(s.min_p);
+    n = max(1, min(n, first(n, [&](int i) { return key[i] < low; })));
+  }
+  cumulate(s.temperature);
+  const unsigned long long c = 0x9E3779B97F4A7C15ull, at = __umul64hi(mix(mix(s.seed + c) + (d.position + 1ull) * c), cum[n - 1]);
+  token[o] = int(key_id(keys[size_t(o) * K + first(n - 1, [&](int i) { return cum[i] > at; })]));
+}
 
 }  // namespace
 
@@ -524,35 +706,28 @@ struct Gpu::Impl {
   Device dev;
   cudaStream_t s = nullptr, c = nullptr;  // 計算と転送
   uint8_t* arena = nullptr;
-  std::vector<uint8_t*> pinned;
+  std::vector<uint8_t*> pinned, single;
   std::vector<HostMem> shared;
   uint8_t* stage[2]{};
   Shared<int> flag;
   int seq = 0;
   Timer busy, copy;
   // 重みの転送
-  std::vector<const uint8_t*> layers;
+  std::vector<Gpu::Item> items;
   uint8_t* slot[2]{};
-  size_t layer_bytes = 0;
   cudaEvent_t copied[2]{}, used[2]{};
   uint64_t cur = 0;
 
   void send(int i, uint64_t n) {
+    const Gpu::Item& w = items[n % items.size()];
     copy.begin(c);
-    CK(cudaMemcpyAsync(slot[i], layers[n % layers.size()], layer_bytes, cudaMemcpyHostToDevice, c));
-    copy.end(c, layer_bytes);
+    CK(cudaMemcpyAsync(slot[i], w.p, w.bytes, cudaMemcpyHostToDevice, c));
+    copy.end(c, w.bytes);
     CK(cudaEventRecord(copied[i], c));
     cudaStreamQuery(c);  // Windows では、問い合わせると溜まった命令がすぐ送り出される
   }
 };
 constexpr size_t STAGE = 16 << 20;
-
-Kv Kv::shape(int window, int context, int max_batch) {
-  Kv k;
-  k.window = window;
-  k.cap = window ? std::min(window, context) + max_batch : (context + KV_BLOCK - 1) / KV_BLOCK * KV_BLOCK;
-  return k;
-}
 
 Gpu::Gpu() : d(new Impl) {
   int n = 0;
@@ -581,6 +756,7 @@ Gpu::~Gpu() {
     if (d->stage[i]) cudaFreeHost(d->stage[i]);
   }
   for (auto* p : d->pinned) cudaFreeHost(p);
+  for (auto* p : d->single) cudaFree(p);
   for (auto& m : d->shared) cudaHostUnregister(m.data());
   if (d->arena) cudaFree(d->arena);
   if (d->s) cudaStreamDestroy(d->s);
@@ -604,6 +780,17 @@ size_t Gpu::commit(size_t budget) {
   for (const Want& w : wants_) *w.p = p, p += pages(w.n);
   wants_.clear();
   return total;
+}
+uint8_t* Gpu::alloc(size_t n) {
+  uint8_t* p;
+  if (const auto e = cudaMalloc(&p, pages(n)); e != cudaSuccess) fail(BASALT_NO_MEMORY, "VRAM を " + std::to_string(n >> 20) + " MiB 確保できません(" + cudaGetErrorString(e) + ")");
+  d->single.push_back(p);
+  return p;
+}
+void Gpu::free(uint8_t* p) {
+  CK(cudaStreamSynchronize(d->s));
+  CK(cudaFree(p));
+  std::erase(d->single, p);
 }
 uint8_t* Gpu::pinned(size_t n, size_t budget) {
   if (pinned_used_ + n > budget)
@@ -653,12 +840,16 @@ void Gpu::upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool) {
 double Gpu::measure_pcie(void* scratch, size_t n) {
   n = std::min(n, STAGE);
   double best = 0;
-  // 休んでいたリンクが全速に戻るまで繰り返し、最も速い区間を採る
-  for (int k = 0; k < 12; ++k) {
+  // 休んでいたリンクが全速に戻るまで繰り返し、最も速い区間を採る。0.5 秒続けて伸びなければ終える
+  const auto start = Clock::now();
+  auto grown = start;
+  while (Clock::now() - grown < std::chrono::milliseconds(500) && Clock::now() - start < std::chrono::seconds(3)) {
     const auto t = Clock::now();
     for (int i = 0; i < 8; ++i) CK(cudaMemcpyAsync(scratch, d->stage[i % 2], n, cudaMemcpyHostToDevice, d->c));
     CK(cudaStreamSynchronize(d->c));
-    best = std::max(best, 8e9 * double(n) / double(ns(t, Clock::now())));
+    const double rate = 8e9 * double(n) / double(ns(t, Clock::now()));
+    if (rate > best * 1.02) grown = Clock::now();
+    best = std::max(best, rate);
   }
   return best;
 }
@@ -695,15 +886,74 @@ void Gpu::swiglu(const float* gate_up, float* p, int ff, int T) {
   k_swiglu<<<64, 256, 0, d->s>>>(gate_up, gate_up + size_t(ff) * T, p, ff * T);
   LAUNCHED();
 }
-static KvArgs args(const Kv& c) { return {c.k, c.v, c.k_scale, c.v_scale, c.window, c.cap}; }
-void Gpu::qkv(const float* in, const float* qn, const float* kn, float eps, const float* rope, const Kv& kv, int heads, int kv_heads, int p0, int T, float* q) {
-  k_qkv<<<(heads + kv_heads) * T, HD, 0, d->s>>>(in, qn, kn, eps, reinterpret_cast<const float2*>(rope), args(kv), heads, kv_heads, p0, T, q);
+void Gpu::reserve_kv(KvPool& p) {
+  const size_t rows = p.layer_rows() * p.layers, scratch = size_t(p.layers) * p.heads * MAX_BATCH;
+  reserve(&p.k, rows * p.row()), reserve(&p.v, rows * p.row());
+  reserve(&p.tk, scratch * p.row()), reserve(&p.tv, scratch * p.row());
+  if (!p.q8) return;
+  reserve(&p.ks, rows * 4), reserve(&p.vs, rows * 4);
+  reserve(&p.tks, scratch * 4), reserve(&p.tvs, scratch * 4);
+}
+static KvArgs args(const KvPool& p, int layer, int window) {
+  const size_t rows = p.layer_rows() * layer, scratch = size_t(layer) * p.heads * MAX_BATCH;
+  return {p.k + rows * p.row(), p.v + rows * p.row(), p.tk + scratch * p.row(), p.tv + scratch * p.row(), p.ks + rows, p.vs + rows, p.tks + scratch, p.tvs + scratch, p.heads, window};
+}
+void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
+  const auto run = [&](auto kernel) {
+    kernel<<<(a.heads + a.kv->heads) * T, HD, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.halves, args(*a.kv, a.layer, a.window), a.heads, T, q);
+  };
+  if (a.kv->q8) run(k_qkv<true>);
+  else run(k_qkv<false>);
   LAUNCHED();
 }
-void Gpu::attend(const float* q, const Kv& kv, const float* gate, int heads, int kv_heads, int p0, int T, float* out) {
-  const int blocks = heads / NQ * T, per = heads / kv_heads;
-  if (kv.window) k_attend<false><<<blocks, 256, 0, d->s>>>(q, args(kv), gate, heads, per, p0, T, out);
-  else k_attend<true><<<blocks, 256, 0, d->s>>>(q, args(kv), gate, heads, per, p0, T, out);
+void Gpu::attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out) {
+  const int per = a.heads / a.kv->heads, nq = per % 8 ? 4 : 8;
+  const auto run = [&](auto kernel) {
+    kernel<<<a.heads / nq * T, 256, 0, d->s>>>(q, args(*a.kv, a.layer, a.window), r.batch, a.kv->q8 ? r.global : r.local, r.stride, gate, a.heads, per, T, out);
+  };
+  if (a.kv->q8) run(k_attend<true, 8>);
+  else if (nq == 8) run(k_attend<false, 8>);
+  else run(k_attend<false, 4>);
+  LAUNCHED();
+}
+void Gpu::kv_store(const KvPool& p, const Refs& r, const uint32_t* src, int n) {
+  const int blocks = p.layers * p.heads * n;
+  if (!blocks) return;
+  if (p.q8) k_kv_store<true><<<blocks, HD / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.global, r.stride, src, n);
+  else k_kv_store<false><<<blocks, HD / 4, 0, d->s>>>(args(p, 0, 0), p.layer_rows(), r.batch->token, r.local, r.stride, src, n);
+  LAUNCHED();
+}
+void Gpu::kv_copy(const KvPool& p, uint32_t from, uint32_t to) {
+  const auto copy = [&](uint8_t* base, size_t row) {
+    if (!base || !p.layers) return;
+    const size_t block = p.block_rows() * row;
+    CK(cudaMemcpy2DAsync(base + to * block, p.layer_rows() * row, base + from * block, p.layer_rows() * row, block, p.layers, cudaMemcpyDeviceToDevice, d->s));
+  };
+  copy(p.k, p.row()), copy(p.v, p.row());
+  copy(reinterpret_cast<uint8_t*>(p.ks), 4), copy(reinterpret_cast<uint8_t*>(p.vs), 4);
+}
+
+void Gpu::normalize(const float* x, const float* w, float eps, int n, int T, float* out) {
+  k_normalize<<<T, VB, 0, d->s>>>(x, w, eps, n, T, out);
+  LAUNCHED();
+}
+void Gpu::matmul_bf16(const uint8_t* m, int rows, int cols, const float* x, int T, float* out) {
+  k_bf16<<<(rows + BR - 1) / BR * ((T + BT - 1) / BT), 256, 0, d->s>>>(reinterpret_cast<const uint16_t*>(m), rows, cols, x, T, out);
+  LAUNCHED();
+}
+void Gpu::convolve(const float* x, const float* dynamic, const float* base, int kernel, int group, int block, int n, int T, float* out, bool add) {
+  k_convolve<<<64, 256, 0, d->s>>>(x, dynamic, base, kernel, group, block, n, T, out, add);
+  LAUNCHED();
+}
+size_t Gpu::top_k_bytes(int O, int k) { return size_t(O) * (TOP_SEG + k) * sizeof(Key); }
+void Gpu::top_k(const float* logits, int V, int O, int k, uint8_t* work, uint32_t* ids, float* values) {
+  const int S = top_segments(V);
+  if (k > TOP_MAX || S * k > TOP_SEG) fail(BASALT_UNSUPPORTED, "候補の数");
+  auto* keys = reinterpret_cast<Key*>(work);
+  auto* top = keys + size_t(O) * TOP_SEG;
+  k_top_segment<<<O * S, 256, 0, d->s>>>(logits, V, k, nullptr, nullptr, keys);
+  k_top_merge<<<O, 256, 0, d->s>>>(keys, S, k, top);
+  k_top_split<<<1, 256, 0, d->s>>>(top, O * k, ids, values);
   LAUNCHED();
 }
 
@@ -721,6 +971,7 @@ struct Work {
   float* key[2];
   int* ids[2];
   unsigned long long *w, *cum;
+  Key *segment, *few;
   uint8_t* tmp;
   size_t tmp_bytes, total;
 
@@ -730,7 +981,8 @@ struct Work {
       q = reinterpret_cast<std::remove_reference_t<decltype(q)>>(p + at);
       at += (n * sizeof(*q) + 255) / 256 * 256;
     };
-    take(pick, O), take(top, O * SEG), take(best, O * SEG), take(id, O * SEG), take(n, 1), take(token, 1);
+    take(pick, O), take(top, O * SEG), take(best, O * SEG), take(id, O * SEG), take(n, 1), take(token, O);
+    take(segment, size_t(O) * TOP_SEG), take(few, size_t(O) * TOP_MAX);
     for (int i = 0; i < 2; ++i) take(key[i], V), take(ids[i], V);
     take(w, V), take(cum, V);
     size_t sort = 0, scan = 0;
@@ -745,39 +997,45 @@ struct Work {
 size_t Gpu::sampler_bytes(int V, int O) { return Work(nullptr, V, O).total; }
 
 void Gpu::sample(const Head& h, const float* logits, uint8_t* work, basalt_output* out) {
-  const int V = h.vocab, O = h.outputs;
+  const int V = h.vocab, O = h.outputs, S = top_segments(V);
   auto s = d->s;
   Work k(work, V, O);
-  k_best<<<O * SEG, 256, 0, s>>>(logits, V, h.mask, k.top, k.best, k.id);
+  k_best<<<O * SEG, 256, 0, s>>>(logits, V, h.masks, h.draws.dev, k.top, k.best, k.id);
   k_pick<<<O, 1, 0, s>>>(k.top, k.best, k.id, k.pick);
   k_sum<<<O * SEG, 256, 0, s>>>(logits, V, k.pick);
-  LAUNCHED();
-  const auto& p = h.sampling;
-  if (p.temperature == 0) {
-    k_emit<<<O, 1, 0, s>>>(logits, V, k.pick, nullptr, out);
-    LAUNCHED();
-    return;
+  // 候補が少ない抽選は、語彙全体を整列せずに済ませる
+  int few = 0;
+  const auto is_few = [&](const basalt_sampling& p) { return p.top_k && p.top_k <= TOP_MAX && int(p.top_k) * S <= TOP_SEG; };
+  for (int o = 0; o < O; ++o)
+    if (const auto& p = h.draws.host[o].sampling; p.temperature != 0 && is_few(p)) few = std::max(few, int(p.top_k));
+  if (few) {
+    k_top_segment<<<O * S, 256, 0, s>>>(logits, V, few, h.masks, h.draws.dev, k.segment);
+    k_top_merge<<<O, 256, 0, s>>>(k.segment, S, few, k.few);
   }
-  const int limit = p.top_k ? int(std::min<uint32_t>(p.top_k, V)) : V;
+  k_choose<<<O, 1, 0, s>>>(k.few, few, k.pick, h.draws.dev, k.token);
+  LAUNCHED();
   for (int o = 0; o < O; ++o) {
+    const Draw& w = h.draws.host[o];
+    const auto& p = w.sampling;
+    if (p.temperature == 0 || is_few(p)) continue;
     const float* l = logits + size_t(o) * V;
     const auto cumulate = [&](float temperature) {
       k_weights<<<128, 256, 0, s>>>(k.key[1], V, k.n, temperature, k.w);
       size_t n = k.tmp_bytes;
       CK(cub::DeviceScan::InclusiveSum(k.tmp, n, k.w, k.cum, V, s));
     };
-    k_keys<<<128, 256, 0, s>>>(l, V, h.mask, k.key[0], k.ids[0]);
-    k_set<<<1, 1, 0, s>>>(k.n, limit);
+    k_keys<<<128, 256, 0, s>>>(l, V, w.mask == BASALT_NONE ? nullptr : h.masks + size_t(w.mask) * (V / 32), k.key[0], k.ids[0]);
+    k_set<<<1, 1, 0, s>>>(k.n, p.top_k ? int(std::min<uint32_t>(p.top_k, V)) : V);
     size_t n = k.tmp_bytes;
     CK(cub::DeviceRadixSort::SortPairsDescending(k.tmp, n, k.key[0], k.key[1], k.ids[0], k.ids[1], V, 0, 32, s));
     if (p.top_p < 1) cumulate(1);
     if (p.top_p < 1 || p.min_p > 0) k_cut<<<1, 1, 0, s>>>(k.key[1], k.cum, p.top_p, p.min_p, k.n);
     cumulate(p.temperature);
-    const uint32_t position = h.position + h.map[o] + 1;
-    k_draw<<<1, 1, 0, s>>>(k.cum, k.ids[1], k.n, p.seed, position, k.pick + o, k.token);
-    k_emit<<<1, 1, 0, s>>>(l, V, k.pick + o, k.token, out + o);
+    k_draw<<<1, 1, 0, s>>>(k.cum, k.ids[1], k.n, p.seed, w.position, k.pick + o, k.token + o);
     LAUNCHED();
   }
+  k_emit<<<O, 1, 0, s>>>(logits, V, k.pick, k.token, out);
+  LAUNCHED();
 }
 
 void Gpu::begin_span() { d->busy.begin(d->s); }
@@ -800,21 +1058,29 @@ void Gpu::wait() {
   std::atomic_thread_fence(std::memory_order_acquire);
 }
 void Gpu::sync() { CK(cudaStreamSynchronize(d->s)); }
+void Gpu::flush() { cudaStreamQuery(d->s); }
+void Gpu::abort() {
+  sync();
+  if (d->busy.open) d->busy.idle.push_back(d->busy.open), d->busy.open = nullptr;
+}
 uint64_t Gpu::take_busy_ns() {
   uint64_t t = 0, b = 0;
   d->busy.take(t, b);
   return t;
 }
 
-void Gpu::stream_start(std::vector<const uint8_t*> layers, uint8_t* const slot[2], size_t bytes) {
-  d->layers = std::move(layers);
-  d->layer_bytes = bytes;
+void Gpu::stream_start(std::vector<Item> items, uint8_t* const slot[2]) {
+  CK(cudaStreamSynchronize(d->s));
+  CK(cudaStreamSynchronize(d->c));
+  d->items = std::move(items);
+  d->cur = 0;
+  if (d->items.empty()) return;
   for (int i = 0; i < 2; ++i) {
     d->slot[i] = slot[i];
     d->send(i, i);
   }
 }
-const uint8_t* Gpu::stream_acquire() {
+uint8_t* Gpu::stream_acquire() {
   const int i = int(d->cur % 2);
   CK(cudaStreamWaitEvent(d->s, d->copied[i]));
   return d->slot[i];

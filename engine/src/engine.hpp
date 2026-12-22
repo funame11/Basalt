@@ -5,6 +5,7 @@
 #include "igpu.hpp"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -17,7 +18,9 @@ namespace basalt {
 // basalt_core::TensorKind と同じ番号。
 enum Kind : uint32_t {
   TokenEmbd, OutputNorm, Output, AttnNorm, AttnQ, AttnK, AttnV, AttnGate, AttnOutput, AttnQNorm, AttnKNorm, AttnPostNorm,
-  FfnNorm, FfnGate, FfnUp, FfnDown, FfnPostNorm, KindCount
+  FfnNorm, FfnGate, FfnUp, FfnDown, FfnPostNorm, KindCount,
+  // ドラフターだけにあるもの
+  FeatureProj = KindCount, FeatureNorm, SelectorHidden, SelectorPrev, SelectorNext, AttnConvBase, AttnConvProj, FfnConvBase, FfnConvProj, DraftKindCount
 };
 
 class Engine {
@@ -31,8 +34,13 @@ class Engine {
 
   uint64_t submit(const basalt_step& s);
   void mask(uint64_t ticket, const uint32_t* bits, uint32_t words);
+  void cancel(uint64_t ticket);
   void wait(uint64_t ticket, basalt_output* out, float* logits);
+  void commit(uint64_t ticket, const basalt_commit* commits, uint32_t n);
+  void draft(const basalt_draft* d, uint32_t n, uint32_t* ids, float* scores);
+  void kv_copy(const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
 
+  void set_places(const uint32_t* places, uint32_t n);
   void set_igpu_share(float gate_up, float down);
   basalt_info info() const;
   basalt_stats stats();
@@ -40,35 +48,61 @@ class Engine {
 
  private:
   struct Layer {
-    uint32_t place = 0;
+    uint32_t place = 0, copies = 0, attn_place = 0;
     int rope = -1;  // 余弦と正弦の表の番号。-1 は RoPE なし
-    Kv kv;
-    uint8_t *qkvg_mem = nullptr, *o_mem = nullptr;
-    Mat qkvg{}, o{};
+    int window = 0;
+    int kv = 0;     // 同じ種類の層の中での番号。window があれば local_、なければ global_
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *attn_post = nullptr, *ffn_norm = nullptr, *ffn_post = nullptr;
-    uint8_t* ffn = nullptr;  // Resident は VRAM、Streamed は固定メモリ。どちらも GPU 用の並び
-    HostMem ram;             // Ram は CPU 用の並び
+    // GPU 用の並び。常駐なら VRAM、転送なら固定メモリ
+    uint8_t *attn = nullptr;
+    uint8_t *vram = nullptr, *pinned = nullptr;  // FFN
+    HostMem ram;                                 // FFN。CPU 用の並び
     int ram_id = -1;
   };
-  // 同じ入力を使う gate と up は、GPU では 1 つの行列にまとめる
+  struct DraftLayer {
+    uint8_t *attn = nullptr, *ffn = nullptr, *attn_conv = nullptr, *ffn_conv = nullptr;
+    float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *ffn_norm = nullptr, *attn_base = nullptr, *ffn_base = nullptr;
+  };
+  // 同じ入力を使う gate と up は、GPU では 1 つの行列にまとめる。Attention の Q、K、V、ゲートも同じ
   struct GpuFfn {
     Mat gate_up, down;
   };
-  GpuFfn gpu_ffn(uint8_t* p) const;
+  struct GpuAttn {
+    Mat in, out;
+  };
+  GpuFfn gpu_ffn(uint8_t* p, int ff) const;
+  GpuAttn gpu_attn(uint8_t* p) const;
+  GpuAttn draft_attn(uint8_t* p) const;
   Mat ram_ffn_part(const Layer& l, Kind k) const;
   struct Job {
-    std::vector<uint32_t> tokens, outputs;
-    uint32_t position = 0, flags = 0;
-    basalt_sampling sampling{};
+    std::vector<uint32_t> tokens, seqs, parents, positions, picks;
+    uint32_t flags = 0, masks = 0;
+  };
+  // CPU で書いた Batch と表を、GPU へ写して使うための領域
+  struct RefBuf {
+    Shared<uint32_t> host;
+    uint32_t* dev = nullptr;
+    Batch& batch() const { return *reinterpret_cast<Batch*>(host.host); }
   };
 
   void loop();
   void step(const Job& j);
-  void gpu_ffn_step(const GpuFfn& f, int T);
+  void gpu_ffn_step(const GpuFfn& f, int ff, int T);
   void ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point start);
   void finish(const Job& j, const Gpu::Vec& last);
   void check_alive() const;
+  void check_idle() const;
+  void check_seq(const basalt_seq& s, uint32_t length) const;
+  // 系列の表を buf に書く
+  void put_seq(const RefBuf& buf, uint32_t i, const basalt_seq& s, uint32_t length) const;
+  Refs send(const RefBuf& buf, uint32_t n_seqs);
+  void fill_rope(float* out, int t, uint32_t position, double theta) const;
   std::pair<int, int> shape(const basalt_tensor& t) const;
+  void commit_draft(const Refs& r, const uint32_t* src, int n);
+  void draft_some(const basalt_draft* d, int n, uint32_t* ids, float* scores);
+  void start_stream();
+  size_t ffn_bytes() const;
+  size_t attn_bytes() const;
 
   basalt_config c_;
   int D_, FF_, QD_, KD_, V_;
@@ -76,9 +110,13 @@ class Engine {
   Pool pool_;
   Gpu gpu_;
   std::vector<Layer> layers_;
+  // ドラフター。層がなければ使わない
+  basalt_draft_config dc_{};
+  std::vector<uint32_t> targets_;
+  std::vector<DraftLayer> draft_;
 
   // --- 読み込み ---
-  std::set<std::pair<uint32_t, uint32_t>> loaded_;
+  std::set<std::array<uint32_t, 3>> loaded_;
   std::optional<basalt_tensor> open_;
   HostMem staging_;
   void* dst_ = nullptr;
@@ -89,7 +127,12 @@ class Engine {
   Act x_{};
   float *h_, *tmp_, *qkvg_, *q_, *att_, *f_, *gu_, *p_, *raw_, *logits_, *out_norm_;
   uint8_t *head_mem_, *sampler_, *ring_[2]{};
+  size_t ring_bytes_ = 0;
   Mat head_{};
+  KvPool global_, local_, draft_kv_;
+  // 中間特徴 [層 * D][T]、畳み込みの係数、特徴をまとめる行列、候補を絞る行列
+  float *feat_ = nullptr, *dyn_ = nullptr, *feat_norm_ = nullptr, *draft_norm_ = nullptr;
+  uint8_t *feat_mem_ = nullptr, *selector_ = nullptr;
 
   // --- CPU とやり取りする領域 ---
   HostMem embed_;
@@ -98,7 +141,13 @@ class Engine {
   std::vector<double> thetas_;
   std::vector<Shared<float>> rope_;
   Shared<uint32_t> map_, mask_;
+  Shared<Draw> draws_;
   Shared<basalt_output> out_;
+  RefBuf step_refs_, commit_refs_, draft_refs_;
+  int stride_ = 0;  // 表の 1 系列分の長さ
+  Shared<uint32_t> commit_src_, commit_order_, cand_ids_;
+  Shared<float> commit_rope_, draft_rope_, cand_values_, gate_;
+  HostMem selector_prev_, selector_next_;
   HostMem g_, u_, act_, q2_, sum2_, scale2_;
   std::vector<float> host_logits_;
 
@@ -119,9 +168,11 @@ class Engine {
   std::condition_variable cv_;
   std::optional<Job> job_;
   bool running_ = false, stop_ = false, masked_ = false;
+  std::atomic<bool> cancel_{false};
   uint64_t ticket_ = 0;
-  uint32_t length_ = 0, last_tokens_ = 1;
-  size_t last_outputs_ = 0;
+  uint32_t last_tokens_ = 1;
+  Job last_;              // 直前に終わったステップ
+  bool committable_ = false;
   uint64_t step_wait_ns_ = 0, step_ram_ns_ = 0, step_igpu_bytes_ = 0;  // 実行中のステップの分
   std::optional<Error> error_, dead_;
   basalt_stats stats_{};

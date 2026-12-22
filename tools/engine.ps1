@@ -27,6 +27,8 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 cmake --build $build
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if (-not $NoTest) {
-    ctest --test-dir $build --output-on-failure --no-tests=error -R "$Test"
+    # 空の -R は PowerShell 5.1 で値なしになるため、指定されたときだけ渡す
+    $filter = if ($Test) { '-R', $Test } else { @() }
+    ctest --test-dir $build --output-on-failure --no-tests=error @filter
     exit $LASTEXITCODE
 }
