@@ -90,11 +90,12 @@ fn main() -> Result<()> {
         kv_tokens: 8 * 1024,
         ..Options::default()
     };
-    let mut n = 40;
+    let (mut n, mut cancels) = (40, 100);
     for a in args {
         let bad = || Error::invalid(format!("引数 {a}"));
         match a.split_once('=') {
             Some(("n", v)) => n = v.parse().map_err(|_| bad())?,
+            Some(("cancels", v)) => cancels = v.parse().map_err(|_| bad())?,
             Some(("vram", v)) => {
                 o.vram_limit = Some(v.parse::<u64>().map_err(|_| bad())? << 20);
             }
@@ -212,8 +213,7 @@ fn main() -> Result<()> {
 
     // さまざまな時点で取り消す
     let (used, mut slow, mut count) = (r.engine.info()?.vram_used, Duration::ZERO, 0);
-    let t = Instant::now();
-    while t.elapsed().as_secs() < 25 {
+    while count < cancels {
         let id = r.sched.submit(all[count % 8].clone())?;
         let c = r.sched.canceller();
         let wait = Duration::from_micros(count as u64 * 7919 % 400_000);
