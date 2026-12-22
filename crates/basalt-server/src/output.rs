@@ -55,6 +55,7 @@ impl Cut {
 /// チャットの応答の、宛先ごとの状態。
 struct Chat {
     channels: Channels,
+    style: Style,
     now: Channel,
     /// 本文を JSON だけにする。途中経過は推論に回す。
     strict: bool,
@@ -84,6 +85,7 @@ impl Assembler {
     ) -> Self {
         let chat = Chat {
             channels: Channels::new(style),
+            style,
             now: Channel::Reasoning,
             strict,
             functions,
@@ -151,6 +153,7 @@ impl Assembler {
         };
         let Chat {
             channels,
+            style,
             now,
             strict,
             functions,
@@ -177,7 +180,7 @@ impl Assembler {
                     }
                     if let Channel::Tool(name) = &c {
                         let f = functions.iter().find(|f| &f.name == name);
-                        *arguments = Some(Arguments::new(f.cloned()));
+                        *arguments = style.syntax().map(|s| Arguments::new(f.cloned(), s));
                         out.push(Delta::Call {
                             index: self.calls,
                             name: name.clone(),

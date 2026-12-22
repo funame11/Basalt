@@ -1,6 +1,9 @@
 //! モデルが必要とする容量。作業領域の式は engine/src の確保量と対応させる。
 
-use basalt_core::{DraftConfig, DraftKind, Error, ModelConfig, Result, TensorKind, tensor::GROUP};
+use basalt_core::{
+    DraftConfig, DraftKind, Encoding, Error, LinearConfig, ModelConfig, Result, TensorKind,
+    tensor::GROUP,
+};
 use basalt_format::dnst::{Draft, Entry, Index};
 
 /// 1 回にまとめて計算するトークン数の上限。
@@ -69,8 +72,10 @@ pub struct Sizes {
     pub n_layer: u32,
     /// FFN 1 層分の重み。
     pub ffn_layer: u64,
-    /// Attention と正規化の重み 1 層分。
+    /// Attention と正規化の重み 1 層分。種類の違う層があれば、最大のもの。
     pub attn_layer: u64,
+    /// 全層の Attention と正規化。
+    pub attn_total: u64,
     /// 出力ヘッドと最後の正規化。
     pub head: u64,
     /// 入力埋め込みと、ドラフターの候補選択表。
@@ -79,8 +84,10 @@ pub struct Sizes {
     pub draft: u64,
     pub kv: u64,
     pub work: u64,
-    /// すべて VRAM に置く必要があるモデルの、(Attention と正規化, FFN) の全層の合計。
-    pub fixed: Option<(u64, u64)>,
+    /// 線形 Attention の、系列 1 つの全層の状態。
+    pub state: u64,
+    /// すべて VRAM に置く必要があるモデルの、FFN の全層の合計。
+    pub fixed: Option<u64>,
 }
 
 impl Sizes {
@@ -99,9 +106,13 @@ impl Sizes {
             })
         };
         let layer = |ffn| each(ffn).max().unwrap_or(0);
-        let fixed = i.block_weights();
+        let encodings = i.encodings();
         // Q4_K の計算に使う、32 要素ごとの和
-        let sums = u64::from(c.d_model.max(c.d_ff).max(c.q_dim())) / 32 * u64::from(MAX_BATCH) * 4;
+        let q4k = match encodings {
+            Some((matrix, head)) => matrix == Encoding::Q4K || head == Encoding::Q4K,
+            None => true,
+        } || draft.is_some_and(|d| d.encoding() == Some(Encoding::Q4K));
+        let sums = u64::from(widest(c)) / 32 * u64::from(MAX_BATCH) * 4;
         let table = |t: &&Entry| DraftKind::parse(&t.name).is_some_and(|k| k.0.in_ram());
         let bytes = |ram: bool| -> u64 {
             let all = draft.iter().flat_map(|d| &d.tensors);
@@ -113,12 +124,14 @@ impl Sizes {
             n_layer: c.n_layer(),
             ffn_layer: layer(true),
             attn_layer: layer(false),
+            attn_total: each(false).sum(),
             head: get(TensorKind::Output, None) + get(TensorKind::OutputNorm, None),
             embedding: get(TensorKind::TokenEmbd, None) + bytes(true),
             draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape)),
             kv: kv_bytes(c, shape),
-            work: work_bytes(c, shape) + if fixed { sums } else { 0 },
-            fixed: fixed.then(|| (each(false).sum(), each(true).sum())),
+            work: work_bytes(c, shape) + if q4k { sums } else { 0 },
+            state: state_bytes(c),
+            fixed: encodings.is_none().then(|| each(true).sum()),
         }
     }
 
@@ -126,16 +139,13 @@ impl Sizes {
     pub fn weights(&self) -> u64 {
         let ffn = self
             .fixed
-            .map_or(u64::from(self.n_layer) * self.ffn_layer, |f| f.1);
+            .unwrap_or(u64::from(self.n_layer) * self.ffn_layer);
         self.tier2() + ffn
     }
 
     /// Attention と出力ヘッド。
     pub fn tier2(&self) -> u64 {
-        let attn = self
-            .fixed
-            .map_or(u64::from(self.n_layer) * self.attn_layer, |f| f.0);
-        attn + self.head
+        self.attn_total + self.head
     }
 }
 
@@ -149,8 +159,37 @@ fn pool(layers: u64, heads: u32, blocks: u32, each: u64) -> u64 {
 pub fn kv_bytes(c: &ModelConfig, s: Shape) -> u64 {
     let (dim, heads) = (u64::from(c.head_dim), c.n_kv_head);
     let local = c.layers.iter().filter(|l| l.window.is_some()).count() as u64;
-    let global = c.layers.len() as u64 - local;
+    let linear = c.layers.iter().filter(|l| l.linear).count() as u64;
+    let global = c.layers.len() as u64 - local - linear;
     pool(local, heads, s.local_blocks, dim * 2) + pool(global, heads, s.global_blocks, dim + 4)
+}
+
+/// 線形 Attention の、系列 1 つの全層の状態。行列と、畳み込みがさかのぼる入力(f16)。
+fn state_bytes(c: &ModelConfig) -> u64 {
+    let Some(l) = &c.linear else { return 0 };
+    let layers = c.layers.iter().filter(|l| l.linear).count() as u64;
+    let dim = u64::from(LinearConfig::HEAD_DIM);
+    let past = u64::from(l.channels()) * u64::from(l.kernel - 1) * 2;
+    let layer = u64::from(l.heads) * dim * dim * 4 + past.next_multiple_of(256);
+    (layer * layers).next_multiple_of(PAGE)
+}
+
+/// 線形 Attention が、1 ステップの間の更新量を置く領域。
+fn linear_work_bytes(c: &ModelConfig) -> u64 {
+    let Some(l) = &c.linear else { return 0 };
+    let layers = c.layers.iter().filter(|l| l.linear).count() as u64;
+    let (heads, keys) = (u64::from(l.heads), u64::from(l.key_heads));
+    let dim = u64::from(LinearConfig::HEAD_DIM);
+    // 畳み込みの入力、K、更新量は f16。減衰は f32
+    let each = (u64::from(l.channels()) + (keys + heads) * dim) * 2 + heads * 4;
+    let once = ((keys + heads) * dim + 2 * heads) * 4;
+    (layers * each + once) * u64::from(MAX_BATCH) + 6 * PAGE
+}
+
+/// 行列の入力の、最大の幅。
+fn widest(c: &ModelConfig) -> u32 {
+    let linear = c.linear.map_or(0, |l| l.width());
+    c.d_model.max(c.d_ff).max(c.q_dim()).max(linear)
 }
 
 /// ドラフターの KV と、ドラフターがあるときだけ増える作業領域。
@@ -178,12 +217,16 @@ pub fn work_bytes(c: &ModelConfig, s: Shape) -> u64 {
         u64::from(c.q_dim()),
         u64::from(c.kv_dim()),
     );
-    let widest = d.max(ff).max(q);
+    let widest = u64::from(widest(c));
+    let (into, out) = c
+        .linear
+        .map_or((0, 0), |l| (l.channels() + l.width(), l.width()));
     let quantized = widest * t + widest / GROUP as u64 * t * 8;
     // 隠れ状態、正規化の途中、FFN の出力 / QKV とゲート、Q、Attention の出力 / gate と up、その積
-    let floats = 3 * d + (2 * q + 2 * kv) + 2 * q + 3 * ff;
+    let floats = 3 * d + (2 * q + 2 * kv).max(into.into()) + 2 * q.max(out.into()) + 3 * ff;
     let vocab = u64::from(c.vocab);
     // 補正前後のロジットと、サンプリングのための整列と累積和
     let logits = (vocab * 8 + 40_000) * u64::from(s.picks) + vocab * 40;
-    quantized + floats * t * 4 + logits + (16 << 20)
+    let states = state_bytes(c) * u64::from(s.sequences) + linear_work_bytes(c);
+    quantized + floats * t * 4 + logits + states + (16 << 20)
 }

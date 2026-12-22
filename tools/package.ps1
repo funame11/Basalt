@@ -1,0 +1,29 @@
+﻿# 配布する zip を dist\ に作る。計算エンジンは、対応するすべての GPU 向けにビルドする。
+#   tools\package.ps1            全体をビルドし、テストしてから作る
+#   tools\package.ps1 -NoBuild   ビルド済みのものを使う
+param([switch]$NoBuild)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$dist = Join-Path $root 'dist'
+$name = 'basalt-windows-x64'
+if (-not $NoBuild) {
+    & (Join-Path $PSScriptRoot 'engine.ps1') -Gpu all
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    cargo build --release --locked --manifest-path (Join-Path $root 'Cargo.toml')
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
+$stage = Join-Path $dist $name
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory $stage -Force | Out-Null
+foreach ($f in 'target\release\basalt.exe', 'engine\build\basalt_engine.dll', 'THIRD_PARTY.md') { Copy-Item (Join-Path $root $f) $stage }
+$license = Join-Path $root 'LICENSE'
+if (Test-Path $license) { Copy-Item $license $stage } else { Write-Warning 'LICENSE がありません。このまま配布しないでください。' }
+# CUDA ランタイムと CUB の条件
+Copy-Item (Join-Path ([Environment]::GetEnvironmentVariable('CUDA_PATH', 'Machine')) 'EULA.txt') (Join-Path $stage 'CUDA-EULA.txt')
+# 使っているクレートのライセンスの全文
+uv run --no-project --python 3.12 (Join-Path $PSScriptRoot 'licenses.py') --texts (Join-Path $stage 'LICENSES.txt')
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$zip = Join-Path $dist "$name.zip"
+Compress-Archive (Join-Path $stage '*') $zip -Force
+"$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $name.zip" | Set-Content "$zip.sha256" -Encoding ascii
+Get-ChildItem $dist -File | Select-Object Name, Length

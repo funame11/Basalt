@@ -1,7 +1,8 @@
 # API サーバー
 
 ```powershell
-basalt serve models\muse-glimmer-1.5-30b.dnst --port 8080 --parallel 4
+basalt launch --serve                                 # モデルを選んで動かす
+basalt serve <モデル.dnst> --port 8080 --parallel 2   # 細かく指定して動かす
 ```
 
 既定では `127.0.0.1` だけで待ち受ける。認証はないので、`--host` で外に公開する場合は、手前に認証を置くこと。`127.0.0.1` で待ち受けている間は、`localhost`、`127.0.0.1`、`[::1]` 以外の名前(Host)で届いたリクエストを断る。ブラウザーで開いた別のサイトから、名前解決をすり替えて読まれるのを防ぐためである。
@@ -40,9 +41,16 @@ print(r.choices[0].message.content)
 | `stream`、`stream_options.include_usage` | |
 | `response_format` | `text`、`json_object`、`json_schema` |
 | `tools`、`tool_choice`、`parallel_tool_calls` | |
-| `reasoning_effort` | テンプレートにそのまま渡す。Muse Glimmer では `low`、`medium`、`high`、`xhigh`(既定) |
+| `reasoning_effort` | 推論の強さ。下の表を参照 |
 | `chat_template_kwargs` | テンプレートに渡す追加の変数 |
 | `mode` | Basalt だけの指定。`strict` か `fast` |
+
+| `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 |
+|---|---|---|
+| `none` | テンプレートに渡す | 推論をしない |
+| `minimal` | テンプレートに渡す | `low` と同じ |
+| `low`、`medium`、`xhigh` | 使える | 使える |
+| `high` | 使える | `xhigh` と同じ |
 
 結果を変える指定で、対応していないもの(`n` が 2 以上、`logprobs`、`logit_bias`、`presence_penalty`、`frequency_penalty`、画像や音声など)は、無視せずに 400 エラーで断る。
 
@@ -69,7 +77,7 @@ print(r.choices[0].message.content)
 
 - 使えるのは llguidance が対応する JSON Schema。対応していない書き方は 400 エラーで断る。
 - 値の間に置ける空白は、1 つの空白か、改行と 32 文字までの字下げに限る。
-- ツールの引数のうち、文字列型の値は Muse Glimmer の書式ではそのまま書かれる。検査するのは `enum` と `const` だけで、`pattern`、`minLength`、`maxLength`、`format` は検査しない。ほかの型はスキーマどおりに制約する。
+- ツールの引数のうち、文字列型の値は、Muse Glimmer でも Qwen でも、引用符なしでそのまま書かれる。検査するのは `enum` と `const` だけで、`pattern`、`minLength`、`maxLength`、`format` は検査しない。ほかの型はスキーマどおりに制約する。
 - `tool_choice` が `auto` のときも、モデルがツールを呼べば、名前と引数は定義に合う。
 
 形の正しさは保証するが、内容の正しさは保証しない。指示とスキーマが食い違うと、モデルはスキーマに合う別の内容を書く。

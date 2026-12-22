@@ -23,6 +23,11 @@ fn pre_tokenizer(name: &str) -> Result<(String, bool)> {
     match name {
         n if LLAMA3.contains(&n) => Ok((words(r"\p{N}{1,3}"), true)),
         "qwen2" => Ok((words(r"\p{N}"), false)),
+        // qwen2 との違いは、結合文字を文字に含めることと、記号の扱い
+        "qwen35" => Ok((
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".into(),
+            false,
+        )),
         "inkling2" => Ok((format!("{CASED}{TAIL}"), true)),
         "gpt-4o" | "llama4" => Ok((format!("{CASED}{TAIL}"), false)),
         n => Err(Error::unsupported(format!("トークナイザの分割規則 {n}"))),
@@ -46,8 +51,16 @@ impl Tokenizer {
             Some(s) => s.clone(),
             None => to_json(spec)?,
         };
+        let inner = tokenizers::from_bytes(text.as_bytes()).map_err(bad)?;
+        // 番号がずれると、エラーにならずに出力だけがおかしくなる
+        let marks = spec.tokens.iter().zip(&spec.types).enumerate();
+        for (id, (t, _)) in marks.filter(|(_, (_, ty))| matches!(**ty, CONTROL | USER_DEFINED)) {
+            if inner.token_to_id(t) != Some(id as u32) {
+                return Err(bad(format!("{t:?} の番号が {id} になりません")));
+            }
+        }
         Ok(Self {
-            inner: tokenizers::from_bytes(text.as_bytes()).map_err(bad)?,
+            inner,
             bos: spec.bos,
             stops: spec.stops.clone(),
         })
@@ -166,7 +179,9 @@ fn to_json(spec: &TokenizerSpec) -> Result<String> {
                 "id": id, "content": token, "single_word": false, "lstrip": false,
                 "rstrip": false, "normalized": false, "special": ty == CONTROL,
             }));
-        } else if vocab.insert(token.clone(), Value::from(id)).is_some() {
+        }
+        // 制御トークンも語彙に入れる。入れないと、番号が語彙の最後から振り直される
+        if vocab.insert(token.clone(), Value::from(id)).is_some() {
             return Err(Error::format(format!(
                 "トークン {token:?} が重複しています"
             )));
@@ -181,10 +196,11 @@ fn to_json(spec: &TokenizerSpec) -> Result<String> {
                 .ok_or_else(|| Error::format(format!("結合規則 {m:?} が不正です")))
         })
         .collect::<Result<Vec<_>>>()?;
+    let normalizer = spec.nfc.then(|| json!({"type": "NFC"}));
     let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false});
     Ok(json!({
         "version": "1.0", "truncation": null, "padding": null,
-        "added_tokens": added, "normalizer": null,
+        "added_tokens": added, "normalizer": normalizer,
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
             {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false},
             byte_level,
@@ -219,6 +235,21 @@ pub(crate) mod tests {
             stops: vec![258],
             ..Default::default()
         }
+    }
+
+    /// 制御トークンの後にも語彙が続くモデルで、番号がずれない。
+    #[test]
+    fn control_tokens_keep_their_ids() {
+        let mut s = tiny();
+        s.tokens.insert(3, "<x>".into());
+        s.types.insert(3, USER_DEFINED);
+        let t = Tokenizer::new(&s).unwrap();
+        assert_eq!(
+            t.encode("<x>a<|eot|>").unwrap(),
+            [3, u32::from(b'a') + 1, 259]
+        );
+        assert_eq!(t.pieces(260)[3], b"<x>");
+        assert_eq!(t.pieces(260)[259], b"\xFF<|eot|>");
     }
 
     #[test]
@@ -268,6 +299,16 @@ pub(crate) mod tests {
         };
         assert_eq!(split("qwen2"), ["it", "'S", " x", "1", "2"]);
         assert_eq!(split("llama-bpe"), ["it", "'S", " x", "12"]);
+    }
+
+    #[test]
+    fn composes_characters_when_asked() {
+        let mut s = tiny();
+        let ids = |s: &TokenizerSpec, x: &str| Tokenizer::new(s).unwrap().encode(x).unwrap();
+        let (one, two) = ("\u{30AC}<|eot|>", "\u{30AB}\u{3099}<|eot|>");
+        assert_ne!(ids(&s, one), ids(&s, two));
+        s.nfc = true;
+        assert_eq!(ids(&s, one), ids(&s, two));
     }
 
     #[test]

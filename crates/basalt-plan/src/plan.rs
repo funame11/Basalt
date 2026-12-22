@@ -79,6 +79,8 @@ pub struct Plan {
     pub backed: bool,
     /// 固定メモリに置く FFN。いま転送していない写しも含む。
     pub pinned_pool: u64,
+    /// 書き出しを使い回すために、RAM に残す線形 Attention の状態の数。
+    pub saved_states: u32,
     pub draft: bool,
     pub vram: VramUse,
     pub ram: RamUse,
@@ -113,11 +115,13 @@ pub struct RamUse {
     pub attn: u64,
     /// 担当を変えるための写し。
     pub spare: u64,
+    /// 線形 Attention の、残しておく状態。
+    pub states: u64,
 }
 
 impl RamUse {
     pub fn total(&self) -> u64 {
-        self.embedding + self.pinned + self.shared + self.attn + self.spare
+        self.embedding + self.pinned + self.shared + self.attn + self.spare + self.states
     }
 }
 
@@ -160,10 +164,12 @@ const PREFILL: f64 = 64.0;
 
 /// 実行中に増やせる、転送する層の数。
 const SPARE_STREAMS: u32 = 12;
+/// RAM に残す、線形 Attention の状態の数の上限。会話ごとに 2 つほど使う。
+const SAVED_STATES: u64 = 8;
 
 /// 計画を立てる。ドラフターが入らなければ外して計算し直す。
 pub fn plan(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
-    if let Some((_, ffn)) = s.fixed {
+    if let Some(ffn) = s.fixed {
         return all_resident(s, ffn, b, r, cal);
     }
     let first = solve(s, b, r, cal);
@@ -219,6 +225,7 @@ fn all_resident(s: &Sizes, ffn: u64, b: Budget, r: Request, cal: &Calibration) -
         movable: vec![false; n as usize],
         backed: false,
         pinned_pool: 0,
+        saved_states: 0,
         draft: false,
         vram,
         ram: RamUse {
@@ -253,7 +260,20 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             available: b.vram,
         }]));
     }
-    let fit = |free: u64| u32::try_from(free / s.attn_layer.max(1)).map_or(n, |f| f.min(n));
+    // 載りきらないときは、どの層を外しても足りるよう、最大の層で数える
+    let fit = |free: u64| {
+        if free >= s.attn_total {
+            return n;
+        }
+        u32::try_from(free / s.attn_layer.max(1)).map_or(n, |f| f.min(n))
+    };
+    let resident_attn = |k: u32| {
+        if k == n {
+            s.attn_total
+        } else {
+            u64::from(k) * s.attn_layer
+        }
+    };
     let mut attn_fit = fit(b.vram - base);
     if attn_fit < n {
         // 送り先の分だけ、常駐できる Attention が減る
@@ -268,8 +288,8 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         attn_fit = fit(b.vram - need);
     }
     let attn_in_ram = n - attn_fit;
-    let tier2 = s.head + u64::from(attn_fit) * s.attn_layer;
-    let free = b.vram - base - u64::from(attn_fit) * s.attn_layer;
+    let tier2 = s.head + resident_attn(attn_fit);
+    let free = b.vram - base - resident_attn(attn_fit);
 
     let candidate = |streamed: u32| -> Option<Plan> {
         // Attention も載りきらないときは、リングバッファより Attention を優先する
@@ -296,6 +316,7 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             shared: u64::from(in_ram) * s.ffn_layer,
             attn,
             spare: 0,
+            states: 0,
         };
         let predicted = cal
             .predict(ram.shared, pinned + attn, resident + streamed, r.tokens)
@@ -315,6 +336,7 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             movable: vec![false; n as usize],
             backed: false,
             pinned_pool: pinned,
+            saved_states: 0,
             draft: r.draft,
             vram: VramUse {
                 kv_and_work,
@@ -366,6 +388,13 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             required: best.ram.total(),
             available: b.ram,
         }]));
+    }
+    // 転送のための写しにも、半分は残す
+    let left = (b.ram - best.ram.total()) / 2;
+    if let Some(n) = left.checked_div(s.state) {
+        let n = n.min(SAVED_STATES);
+        best.saved_states = n as u32;
+        best.ram.states = n * s.state;
     }
     if r.streamed.is_none() {
         spare(&mut best, s, b, r);
@@ -434,11 +463,13 @@ mod tests {
             n_layer: 52,
             ffn_layer: 207_200_000,
             attn_layer: 44_400_000,
+            attn_total: 52 * 44_400_000,
             head: 698_700_000,
             embedding: 698_700_000,
             draft: 1_761_100_000,
             kv: 200_000_000,
             work: 60_000_000,
+            state: 0,
             fixed: None,
         }
     }
@@ -520,7 +551,8 @@ mod tests {
     #[test]
     fn weights_that_cannot_move_are_all_resident() {
         let s = Sizes {
-            fixed: Some((GB, 3 * GB)),
+            attn_total: GB,
+            fixed: Some(3 * GB),
             draft: 0,
             ..muse()
         };
@@ -558,10 +590,12 @@ mod tests {
         #[test]
         fn never_exceeds_the_budget(
             vram in 0u64..24_000, ram in 0u64..32_000, n in 1u32..80, ffn in 1u64..400, attn in 1u64..100,
-            head in 0u64..900, draft in 0u64..2000, kv in 0u64..2000, use_draft: bool, streamed in prop::option::of(0u32..80), tokens in 1f64..64.0,
+            head in 0u64..900, draft in 0u64..2000, kv in 0u64..2000, state in 0u64..400, uneven in 0u64..20, use_draft: bool, streamed in prop::option::of(0u32..80), tokens in 1f64..64.0,
         ) {
             const M: u64 = 1 << 20;
-            let s = Sizes { n_layer: n, ffn_layer: ffn * M, attn_layer: attn * M, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, fixed: None };
+            // 最大の層より小さい層があるモデル
+            let less = (u64::from(n) - 1) * (attn * M / 100 * uneven);
+            let s = Sizes { n_layer: n, ffn_layer: ffn * M, attn_layer: attn * M, attn_total: u64::from(n) * attn * M - less, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, state: state * M, fixed: None };
             let b = budget(vram * M, ram * M);
             let r = Request { tokens, draft: use_draft, streamed, ..Request::default() };
             let cal = Calibration::default();
@@ -578,7 +612,12 @@ mod tests {
                     prop_assert_eq!(p.vram.tier3, u64::from(p.count(Place::Resident)) * s.ffn_layer);
                     let ffn = p.vram.tier3 + p.ram.pinned + p.ram.shared;
                     prop_assert_eq!(ffn, u64::from(n) * s.ffn_layer);
-                    prop_assert_eq!(p.vram.tier2 + p.ram.attn, s.tier2());
+                    prop_assert_eq!(p.ram.states, u64::from(p.saved_states) * s.state);
+                    if p.attn_in_ram() == 0 || uneven == 0 {
+                        prop_assert_eq!(p.vram.tier2 + p.ram.attn, s.tier2());
+                    } else {
+                        prop_assert!(p.vram.tier2 + p.ram.attn >= s.tier2());
+                    }
                 }
                 Err(Error::Shortage(list)) => {
                     prop_assert!(list.iter().all(|x| x.missing() > 0));

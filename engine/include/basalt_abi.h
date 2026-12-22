@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define BASALT_ABI_VERSION 3u
+#define BASALT_ABI_VERSION 4u
 
 #if defined(_WIN32)
 #  if defined(BASALT_BUILDING_ENGINE)
@@ -47,6 +47,7 @@ typedef struct basalt_layer {
   uint32_t attn_place;  // Attention の担当。常駐か転送
   uint32_t window;      // 直近何トークンまで見るか。0 はグローバル層
   float rope_theta;     // 0 は RoPE なし
+  uint32_t linear;      // 1 なら、KV の代わりに系列ごとの状態を持つ線形 Attention(Gated DeltaNet)
 } basalt_layer;
 
 // DFlash-2 ドラフター
@@ -57,6 +58,7 @@ typedef struct basalt_draft_config {
   uint32_t conv_kernel, conv_group;
   uint32_t window, mask_token, n_targets;
   float rope_theta, norm_eps;
+  uint32_t matrix_encoding, reserved;  // 層の行列と、中間特徴をまとめる行列の形式。INT4_GROUP か Q4_K
   const uint32_t* targets;  // 入力を受け取る本体の層。n_targets 個
 } basalt_draft_config;
 
@@ -66,7 +68,7 @@ typedef struct basalt_draft_config {
 #define BASALT_MODEL_QK_NORM 4u      // Q と K をヘッドごとに正規化する
 #define BASALT_MODEL_POST_NORM 8u    // 残差に足す前にも正規化する
 #define BASALT_MODEL_HALF_ROPE 16u   // RoPE で、前半と後半の要素を組にする
-#define BASALT_MODEL_BLOCK_WEIGHTS 32u  // 行列に Q4_K と Q6_K も使う。すべて常駐で、ドラフターは使えない
+#define BASALT_MODEL_BLOCK_WEIGHTS 32u  // 行列ごとに形式が違ってよい。すべて常駐で、ドラフターと線形 Attention は使えない
 
 typedef struct basalt_config {
   uint32_t struct_size;  // sizeof(basalt_config)
@@ -81,12 +83,19 @@ typedef struct basalt_config {
   float norm_eps, post_norm_eps, logit_scale;
   float logit_softcap;    // 0 は上限なし
   uint32_t features;      // BASALT_MODEL_* の組み合わせ
-  uint32_t reserved;
+  uint32_t matrix_encoding;  // 層の行列の形式。INT4_GROUP か Q4_K。BLOCK_WEIGHTS では使わない
   uint64_t vram_budget;   // このエンジンが確保してよい VRAM(バイト)
   uint64_t pinned_budget; // 転送用に固定してよい RAM(バイト)
   const basalt_layer* layers;        // n_layer 個。呼び出しの間だけ有効ならよい
   const basalt_draft_config* draft;  // NULL ならドラフターなし
   const float* rope_factors;  // RoPE の周波数を割る値(head_dim / 2 個)。NULL ならそのまま。呼び出しの間だけ有効ならよい
+  uint32_t head_encoding; // 出力ヘッドの形式。INT4_GROUP、Q4_K、Q6_K。BLOCK_WEIGHTS では使わない
+  uint32_t rope_dims;     // ヘッドの先頭から、RoPE で回す要素の数。0 は全部
+  // 線形 Attention。ヘッドの次元は 128。Q と K のヘッドは、V のヘッドが番号の余りで分け合う。なければ 0
+  uint32_t linear_heads, linear_key_heads, linear_kernel;
+  uint32_t states;        // 線形 Attention の状態を、VRAM に置く数
+  uint32_t saved_states;  // RAM に置く数。使い始めるまで確保しない
+  uint32_t reserved;
 } basalt_config;
 
 // kind は basalt_core::TensorKind。encoding は 0 = F32、1 = INT4_GROUP(docs/FORMAT.md)、2 = BF16、3 = Q4_K、4 = Q6_K(ggml と同じ並び)
@@ -96,6 +105,14 @@ typedef struct basalt_config {
 #define BASALT_ENC_Q4_K 3u
 #define BASALT_ENC_Q6_K 4u
 #define BASALT_NO_LAYER 0xFFFFFFFFu
+// 線形 Attention のテンソルの kind。L = linear_heads、K = linear_key_heads、C = (2K + L) * 128
+#define BASALT_KIND_LINEAR_IN 26u     // [C + L * 128][d_model] Q、K、V とゲート
+#define BASALT_KIND_LINEAR_CTL 27u    // [2L][d_model] β と α。形式は Q6_K
+#define BASALT_KIND_LINEAR_CONV 28u   // [C][linear_kernel] 古い位置から順の係数。F32
+#define BASALT_KIND_LINEAR_DECAY 29u  // [1][L] 減衰の係数(負の値)。F32
+#define BASALT_KIND_LINEAR_BIAS 30u   // [1][L] α に足す値。F32
+#define BASALT_KIND_LINEAR_NORM 31u   // [1][128] F32
+#define BASALT_KIND_LINEAR_OUT 32u    // [d_model][L * 128]
 
 typedef struct basalt_tensor {
   uint32_t kind, layer, encoding, rows, cols;
@@ -110,6 +127,8 @@ typedef struct basalt_seq {
   const uint32_t* local_blocks;
   uint32_t n_blocks;
   uint32_t length;  // 確定したトークン数
+  uint32_t state;   // 線形 Attention の状態の番号(states 未満)。線形 Attention がなければ使わない
+  uint32_t reserved;
 } basalt_seq;
 
 typedef struct basalt_token {
@@ -152,7 +171,10 @@ typedef struct basalt_output {
 typedef struct basalt_commit {
   basalt_seq seq;
   const uint32_t* tokens;  // tokens の添字。親子の順
-  uint32_t n_tokens, reserved;
+  uint32_t n_tokens;
+  uint32_t save_at;  // 先頭から save_at 個まで進めた状態を、save_to に写す
+  uint32_t save_to;  // 状態の番号。BASALT_NONE なら写さない
+  uint32_t reserved;
 } basalt_commit;
 
 typedef struct basalt_draft {
@@ -192,18 +214,18 @@ typedef struct basalt_layer_time {
   uint64_t begin, cpu_done, igpu_done, end;
 } basalt_layer_time;
 
-static_assert(sizeof(basalt_layer) == 20, "basalt_layer");
-static_assert(sizeof(basalt_draft_config) == 64, "basalt_draft_config");
-static_assert(sizeof(basalt_config) == 128, "basalt_config");
+static_assert(sizeof(basalt_layer) == 24, "basalt_layer");
+static_assert(sizeof(basalt_draft_config) == 72, "basalt_draft_config");
+static_assert(sizeof(basalt_config) == 160, "basalt_config");
 static_assert(sizeof(basalt_tensor) == 32, "basalt_tensor");
-static_assert(sizeof(basalt_seq) == 24, "basalt_seq");
+static_assert(sizeof(basalt_seq) == 32, "basalt_seq");
 static_assert(sizeof(basalt_token) == 12, "basalt_token");
 static_assert(sizeof(basalt_sampling) == 24, "basalt_sampling");
 static_assert(sizeof(basalt_pick) == 32, "basalt_pick");
 static_assert(sizeof(basalt_step) == 48, "basalt_step");
 static_assert(sizeof(basalt_output) == 8, "basalt_output");
-static_assert(sizeof(basalt_commit) == 40, "basalt_commit");
-static_assert(sizeof(basalt_draft) == 32, "basalt_draft");
+static_assert(sizeof(basalt_commit) == 56, "basalt_commit");
+static_assert(sizeof(basalt_draft) == 40, "basalt_draft");
 static_assert(sizeof(basalt_info) == 368, "basalt_info");
 static_assert(sizeof(basalt_stats) == 128, "basalt_stats");
 static_assert(sizeof(basalt_layer_time) == 40, "basalt_layer_time");
@@ -238,6 +260,10 @@ BASALT_API basalt_status basalt_draft_run(basalt_engine* e, const basalt_draft* 
 
 // KV のブロックを写す。pairs は (元, 先) の組の列。
 BASALT_API basalt_status basalt_kv_copy(basalt_engine* e, const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
+
+// 線形 Attention の状態を写す。pairs は (元, 先) の組の列。番号は、VRAM の states 個、RAM の saved_states 個の順。
+// 元が BASALT_NONE なら、先を系列の初めの状態にする。
+BASALT_API basalt_status basalt_state_copy(basalt_engine* e, const uint32_t* pairs, uint32_t n);
 
 // FFN の担当を変える。常駐以外へは、copies に含めた場所にだけ移せる。
 BASALT_API basalt_status basalt_engine_set_places(basalt_engine* e, const uint32_t* places, uint32_t n);

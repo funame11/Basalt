@@ -36,7 +36,7 @@
 | `tokenizer` | トークナイザの定義(JSON)の位置、大きさ、BLAKE3 |
 | `draft` | ドラフター領域。設定とテンソルの一覧。なければ `null` |
 
-`model.structure` は系列ごとの計算の違いで、書かれていない古いファイルは Muse Glimmer として読む。`model.rope_factors` は GGUF の `rope_freqs.weight` から移す。出力ヘッドのない GGUF では、`token_embd` を `output` としても格納する。
+`model.structure` は系列ごとの計算の違いで、書かれていない古いファイルは Muse Glimmer として読む。`model.layers[].linear` は線形 Attention の層を表し、寸法は `model.linear` にある。`model.rope_factors` は GGUF の `rope_freqs.weight` から移す。出力ヘッドのない GGUF では、`token_embd` を `output` としても格納する。
 
 テンソル名は GGUF と同じ。ベクトルは 1 行の行列として扱う。
 
@@ -60,7 +60,19 @@
 
 公式 INT4 の GGUF は Q4_K の 8 つの小ブロックがすべて同じ係数を持つので、値を変えずにこの形式へ移せる。係数が一様でないか、`scale` が f16 で正確に表せないブロックが 1 つでもあるテンソルは、`q4_k` のまま格納する。
 
-行列に `q4_k` か `q6_k` を 1 つでも含むモデルは、すべての重みが VRAM に載る場合だけ動く。一般の GGUF(Q4_K_M など)がこれに当たる。
+### 変換での読み替え
+
+| モデル | 層の行列 | 出力ヘッド | 正規化など |
+|---|---|---|---|
+| Muse Glimmer(INT4 の GGUF) | 可逆に `int4_group` | 同じ | そのまま |
+| Qwen3.5〜3.8 | **すべて `q4_k` にそろえる** | そのまま | `f32` |
+| Llama 系、Qwen3 | そのまま | そのまま | そのまま |
+| ドラフター(Q8_0、BF16 など) | `q4_k` | — | `bf16` |
+
+- Qwen3.5〜3.8 の Q4_K_M では、一部の行列が `q6_k` になっている。どの層も CPU、内蔵 GPU、NVIDIA GPU の間で移せるように、これを `q4_k` に量子化し直す。**この部分は可逆ではない。** 影響は `QUALITY.md` にある。
+- 層によって形式が違うモデル(Llama 系、Qwen3)は、すべての重みが VRAM に載る場合だけ動く。
+- Qwen3.5〜3.8 の `attn_q` は、ヘッドごとに Q とゲートが並んでいるので、`attn_q` と `attn_gate` に分ける。GGUF の `post_attention_norm` は FFN の前の正規化なので、`ffn_norm` として格納する。
+- 画像の入力と、先読み用の追加の層(MTP)は格納しない。
 
 下限の値を `min_base × min_mul` の積で持つのは、積が最大 17 bit の有効桁を必要とし、f16 1 つでは表せないためだ。本体では約 95% のブロックが該当する。
 

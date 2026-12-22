@@ -14,6 +14,7 @@ struct Error {
 };
 [[noreturn]] inline void fail(basalt_status s, std::string what) { throw Error{s, std::move(what)}; }
 
+// HEAD_DIM はドラフターと線形 Attention のヘッドの次元。本体の Attention は 128 か 256
 constexpr int GROUP = 256, HEAD_DIM = 128, KV_BLOCK = BASALT_KV_BLOCK, MAX_BATCH = 64;
 constexpr size_t PAGE = 4096;
 constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
@@ -22,7 +23,8 @@ constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 // 領域は 符号[rows * groups * 128]、{scale, min_base}[rows * groups * 4]、min_mul[rows * groups] の順に続く。
 // CPU 用は行、群の順。NVIDIA GPU 用は 32 行を 1 組にし、組、群、(16 バイトごとの)行の順に並べる。
 //
-// ggml の Q4_K と Q6_K も、NVIDIA GPU でだけ計算できる。GPU 用の並びは同じ組の順で、1 群につき次を持つ。
+// ggml の Q4_K と Q6_K も使う。CPU 用は ggml と同じ並びで、codes だけがその先頭を指す。計算できるのは Q4_K だけ。
+// GPU 用の並びは INT4 と同じ組の順で、1 群につき次を持つ。
 //   Q4_K: 符号 128、{d, dmin, 6 ビットの係数 16 個} 16
 //   Q6_K: 下位 4 ビット 128 と上位 2 ビット 64、係数 16、d 2
 enum class Enc : uint32_t { Int4 = BASALT_ENC_INT4_GROUP, Q4K = BASALT_ENC_Q4_K, Q6K = BASALT_ENC_Q6_K };
@@ -47,7 +49,8 @@ struct Mat {
   // 行 [r, r + n)。GPU 用の並びでは、どちらも 32 の倍数にする。
   Mat slice(int r, int n) const {
     const size_t o = size_t(r) * groups();
-    return {codes + o * 128, aux + o * 4, mul + o, n, cols};
+    const Parts s = parts(enc);
+    return {codes + o * s.codes, aux + o * s.aux, mul + o * s.mul, n, cols, enc};
   }
 };
 

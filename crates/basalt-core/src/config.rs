@@ -12,6 +12,32 @@ pub struct LayerConfig {
     pub window: Option<u32>,
     /// RoPE の基数。`None` は位置の回転をしない層。
     pub rope_theta: Option<f32>,
+    /// KV の代わりに、大きさの決まった状態を持つ線形 Attention の層。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linear: bool,
+}
+
+/// 線形 Attention(Gated DeltaNet)の寸法。ヘッドの次元は 128 で、Q と K のヘッドは、V のヘッドが
+/// 番号の余りで分け合う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearConfig {
+    pub heads: u32,
+    pub key_heads: u32,
+    /// 深さごとの畳み込みの長さ。
+    pub kernel: u32,
+}
+
+impl LinearConfig {
+    pub const HEAD_DIM: u32 = 128;
+
+    /// 畳み込みを通す Q、K、V の幅。
+    pub fn channels(&self) -> u32 {
+        (2 * self.key_heads + self.heads) * Self::HEAD_DIM
+    }
+    /// V と出力の幅。
+    pub fn width(&self) -> u32 {
+        self.heads * Self::HEAD_DIM
+    }
 }
 
 /// 系列(アーキテクチャ)による計算の違い。既定は Muse Glimmer のもの。
@@ -75,11 +101,18 @@ pub struct ModelConfig {
     /// RoPE の周波数を割る値(ヘッドの次元の半分の個数)。空ならそのまま。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rope_factors: Vec<f32>,
+    /// ヘッドの先頭から、RoPE で回す要素の数。`None` なら全部。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_dims: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearConfig>,
 }
 
 pub const MUSE_GLIMMER: &str = "muse-glimmer";
+/// Qwen3.5 から Qwen3.8 まで。4 層に 3 層が線形 Attention。
+pub const QWEN35: &str = "qwen35";
 /// 形を読める構造の一覧。
-pub const ARCHITECTURES: [&str; 3] = [MUSE_GLIMMER, "llama", "qwen3"];
+pub const ARCHITECTURES: [&str; 4] = [MUSE_GLIMMER, "llama", "qwen3", QWEN35];
 
 impl ModelConfig {
     pub fn from_meta(m: &Meta) -> Result<Self> {
@@ -94,6 +127,12 @@ impl ModelConfig {
                 half_rope: true,
                 ..Structure::PLAIN
             },
+            QWEN35 => Structure {
+                attn_gate: true,
+                qk_norm: true,
+                half_rope: true,
+                ..Structure::PLAIN
+            },
             _ => {
                 return Err(Error::unsupported(format!(
                     "モデルの構造 {arch}(対応しているのは {} だけです)",
@@ -102,7 +141,9 @@ impl ModelConfig {
             }
         };
         let k = |s: &str| format!("{arch}.{s}");
-        let n_layer = m.u32(&k("block_count"))?;
+        // 複数のトークンを予測するための層は、最後に付いている。使わないので数えない
+        let extra = m.u32_opt(&k("nextn_predict_layers"))?.unwrap_or(0);
+        let n_layer = m.u32(&k("block_count"))?.saturating_sub(extra);
         if !(1..=1024).contains(&n_layer) {
             return Err(Error::format(format!("層数 {n_layer} が範囲外です")));
         }
@@ -120,8 +161,10 @@ impl ModelConfig {
         {
             return Err(Error::unsupported("K と V でヘッドの次元が異なるモデル"));
         }
-        if let Some(d) = m.u32_opt(&k("rope.dimension_count"))?
-            && d != head_dim
+        let rope_dims = m.u32_opt(&k("rope.dimension_count"))?;
+        let rope_dims = rope_dims.filter(|&d| d != head_dim);
+        if let Some(d) = rope_dims
+            && arch != QWEN35
         {
             return Err(Error::unsupported(format!(
                 "ヘッドの一部だけを回転する RoPE({d} / {head_dim} 次元)"
@@ -149,6 +192,7 @@ impl ModelConfig {
                 .map(|local| LayerConfig {
                     window: local.then_some(window),
                     rope_theta: local.then_some(theta_local),
+                    linear: false,
                 })
                 .collect()
         } else {
@@ -156,8 +200,40 @@ impl ModelConfig {
             let global = LayerConfig {
                 window: None,
                 rope_theta: Some(theta),
+                linear: false,
             };
-            vec![global; n_layer as usize]
+            let mut v = vec![global; n_layer as usize];
+            if arch == QWEN35 {
+                let every = m.u32_opt(&k("full_attention_interval"))?.unwrap_or(4);
+                let listed = k("attention.recurrent_layers");
+                let linear = match m.get(&listed) {
+                    Some(_) => m.bools(&listed, (n_layer + extra) as usize)?,
+                    None if every > 0 => (1..=n_layer).map(|i| i % every != 0).collect(),
+                    None => return Err(Error::format("通常の Attention の間隔が 0 です")),
+                };
+                for (l, _) in v.iter_mut().zip(linear).filter(|x| x.1) {
+                    l.linear = true;
+                    l.rope_theta = None;
+                }
+            }
+            v
+        };
+        let linear = if layers.iter().any(|l: &LayerConfig| l.linear) {
+            let ssm = |s: &str| m.u32(&k(&format!("ssm.{s}")));
+            let c = LinearConfig {
+                heads: ssm("time_step_rank")?,
+                key_heads: ssm("group_count")?,
+                kernel: ssm("conv_kernel")?,
+            };
+            let (state, inner) = (ssm("state_size")?, ssm("inner_size")?);
+            if state != LinearConfig::HEAD_DIM || Some(inner) != c.heads.checked_mul(state) {
+                return Err(Error::unsupported(format!(
+                    "線形 Attention の寸法(ヘッドの次元 {state}、幅 {inner})"
+                )));
+            }
+            Some(c)
+        } else {
+            None
         };
         let vocab = match (m.u32_opt(&k("vocab_size"))?, m.get("tokenizer.ggml.tokens")) {
             (Some(n), _) => n,
@@ -187,6 +263,8 @@ impl ModelConfig {
             layers,
             structure,
             rope_factors: Vec::new(),
+            rope_dims,
+            linear,
         };
         c.validate()?;
         Ok(c)
@@ -206,8 +284,28 @@ impl ModelConfig {
                 return no(format!("{name} {v}({unit} の倍数だけに対応)"));
             }
         }
-        if self.head_dim != 128 {
-            return no(format!("ヘッドの次元 {}(128 だけに対応)", self.head_dim));
+        if !matches!(self.head_dim, 128 | 256) {
+            return no(format!(
+                "ヘッドの次元 {}(128 と 256 だけに対応)",
+                self.head_dim
+            ));
+        }
+        let turned = self.rope_dims.unwrap_or(self.head_dim);
+        if turned == 0 || turned > self.head_dim || !turned.is_multiple_of(2) {
+            return Err(Error::format(format!("RoPE で回す要素の数 {turned}")));
+        }
+        if self.linear.is_none() && self.layers.iter().any(|l| l.linear) {
+            return Err(Error::format("線形 Attention の寸法がありません"));
+        }
+        if let Some(l) = &self.linear {
+            let fits = (1..=1024).contains(&l.heads)
+                && l.heads % 16 == 0
+                && l.key_heads > 0
+                && l.heads.is_multiple_of(l.key_heads)
+                && (2..=16).contains(&l.kernel);
+            if !fits {
+                return no(format!("線形 Attention の寸法 {l:?}"));
+            }
         }
         if self.n_kv_head == 0 || !self.n_head.is_multiple_of(self.n_kv_head) {
             return no(format!(
@@ -215,7 +313,7 @@ impl ModelConfig {
                 self.n_head, self.n_kv_head
             ));
         }
-        let half = self.head_dim as usize / 2;
+        let half = turned as usize / 2;
         if !self.rope_factors.is_empty() && self.rope_factors.len() != half {
             return Err(Error::format("RoPE の周波数の係数の個数が不正です"));
         }
@@ -251,10 +349,19 @@ impl ModelConfig {
         self.n_kv_head.saturating_mul(self.head_dim)
     }
 
-    /// この構造に、その役割のテンソルがあるか。
-    pub fn has(&self, kind: TensorKind) -> bool {
+    /// その層(層によらないものは `None`)に、その役割のテンソルがあるか。
+    pub fn has(&self, kind: TensorKind, layer: Option<u32>) -> bool {
         use TensorKind::*;
         let s = &self.structure;
+        let config = layer.map(|l| self.layers.get(l as usize));
+        let linear = match config {
+            None => return !kind.per_layer(),
+            Some(None) => return false,
+            Some(Some(l)) => l.linear,
+        };
+        if !kind.per_layer() || (linear && kind.is_softmax()) || (!linear && kind.is_linear()) {
+            return false;
+        }
         match kind {
             AttnGate => s.attn_gate,
             AttnQNorm | AttnKNorm => s.qk_norm,
@@ -267,7 +374,18 @@ impl ModelConfig {
     pub fn shape(&self, kind: TensorKind) -> (u32, u32) {
         use TensorKind::*;
         let (d, ff) = (self.d_model, self.d_ff);
+        let l = self.linear.unwrap_or(LinearConfig {
+            heads: 0,
+            key_heads: 0,
+            kernel: 0,
+        });
         match kind {
+            LinearIn => (l.channels() + l.width(), d),
+            LinearCtl => (2 * l.heads, d),
+            LinearConv => (l.channels(), l.kernel),
+            LinearDecay | LinearBias => (1, l.heads),
+            LinearNorm => (1, LinearConfig::HEAD_DIM),
+            LinearOut => (d, l.width()),
             TokenEmbd | Output => (self.vocab, d),
             OutputNorm | AttnNorm | AttnPostNorm | FfnNorm | FfnPostNorm => (1, d),
             AttnQNorm | AttnKNorm => (1, self.head_dim),
@@ -357,11 +475,11 @@ impl DraftConfig {
         for (what, a, b) in [
             ("隠れ層の次元", self.d_model, c.d_model),
             ("語彙数", self.vocab, c.vocab),
-            ("ヘッドの次元", self.head_dim, c.head_dim),
+            ("ヘッドの次元", self.head_dim, 128),
         ] {
             if a != b {
                 return no(format!(
-                    "ドラフターの{what} {a} が本体の {b} と異なる組み合わせ"
+                    "ドラフターの{what} {a}({b} だけに対応)の組み合わせ"
                 ));
             }
         }
@@ -517,7 +635,7 @@ pub(crate) mod tests {
                 TensorKind::FfnPostNorm,
                 TensorKind::AttnQ,
             ]
-            .map(|k| c.has(k))
+            .map(|k| c.has(k, Some(0)))
         };
         assert_eq!(has(&q), [true, false, false, true]);
         let l = other("llama", &[]).unwrap();
@@ -527,6 +645,55 @@ pub(crate) mod tests {
         assert!(matches!(scaled, Err(Error::Unsupported(_))));
         let small = other("qwen3", &[("attention.key_length", Value::U64(64))]);
         assert!(matches!(small, Err(Error::Unsupported(m)) if m.contains("64")));
+    }
+
+    /// Qwen3.8-27B の GGUF と同じ設定。
+    #[test]
+    fn reads_the_hybrid_layers_of_qwen35() {
+        let n = Value::U64;
+        let mut more = vec![
+            ("block_count", n(9)),
+            ("nextn_predict_layers", n(1)),
+            ("full_attention_interval", n(4)),
+            ("embedding_length", n(5120)),
+            ("feed_forward_length", n(17408)),
+            ("attention.head_count", n(24)),
+            ("attention.head_count_kv", n(4)),
+            ("attention.key_length", n(256)),
+            ("attention.value_length", n(256)),
+            ("rope.dimension_count", n(64)),
+            ("ssm.conv_kernel", n(4)),
+            ("ssm.state_size", n(128)),
+            ("ssm.group_count", n(16)),
+            ("ssm.time_step_rank", n(48)),
+            ("ssm.inner_size", n(6144)),
+        ];
+        let c = other(QWEN35, &more).unwrap();
+        let kinds: Vec<_> = c.layers.iter().map(|l| l.linear).collect();
+        assert_eq!(kinds, [true, true, true, false].repeat(2));
+        assert_eq!(
+            (c.layers[0].rope_theta, c.layers[3].rope_theta),
+            (None, Some(1e6))
+        );
+        assert_eq!(
+            (c.head_dim, c.rope_dims, c.q_dim(), c.kv_dim()),
+            (256, Some(64), 6144, 1024)
+        );
+        assert_eq!(c.shape(TensorKind::LinearIn), (16384, 5120));
+        assert_eq!(c.shape(TensorKind::LinearCtl), (96, 5120));
+        assert_eq!(c.shape(TensorKind::LinearConv), (10240, 4));
+        use TensorKind::*;
+        assert!(c.has(LinearIn, Some(0)) && !c.has(LinearIn, Some(3)) && !c.has(LinearIn, None));
+        assert!(c.has(AttnGate, Some(3)) && !c.has(AttnGate, Some(0)) && !c.has(AttnGate, Some(8)));
+        assert!(c.has(FfnUp, Some(0)) && c.has(Output, None) && !c.has(AttnPostNorm, Some(0)));
+        let list = [false, true, true, true, true, true, true, true, false];
+        more.push((
+            "attention.recurrent_layers",
+            Value::Array(list.map(Value::Bool).to_vec()),
+        ));
+        assert!(!other(QWEN35, &more).unwrap().layers[0].linear);
+        more.push(("ssm.state_size", n(64)));
+        assert!(matches!(other(QWEN35, &more), Err(Error::Unsupported(_))));
     }
 
     #[test]

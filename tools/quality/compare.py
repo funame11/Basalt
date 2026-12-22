@@ -1,12 +1,12 @@
 """ロジットのファイルどうしを比べる(P1-21)。
 
 使い方: uv run --with numpy compare.py <入力.txt> <基準.bin> <名前=対象.bin>...
+語彙の大きさは、ファイルの大きさと位置の数から求める。
 位置ごとに softmax し、基準の分布に対する差を調べる。
 """
+import os
 import sys
 import numpy as np
-
-V = 202048
 
 
 def positions(path):
@@ -29,8 +29,9 @@ def log_softmax(x):
 
 def main():
     rows = positions(sys.argv[1])
+    V, rest = divmod(os.path.getsize(sys.argv[2]), len(rows) * 4)
+    assert not rest, "位置の数とファイルの大きさが合わない"
     ref = np.memmap(sys.argv[2], "<f4", "r").reshape(-1, V)
-    assert len(ref) == len(rows), (len(ref), len(rows))
     named = [a.split("=", 1) for a in sys.argv[3:]]
     files = [(n, np.memmap(f, "<f4", "r").reshape(-1, V)) for n, f in named]
     res = {n: [] for n, _ in files}

@@ -5,14 +5,15 @@ use crate::gguf::{Gguf, TensorInfo};
 use crate::hf::HfModel;
 use crate::tokenizer::TokenizerSpec;
 use crate::{int4, quant};
-use basalt_core::config::MUSE_GLIMMER;
+use basalt_core::config::{MUSE_GLIMMER, QWEN35};
 use basalt_core::{
-    DraftConfig, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, Value,
+    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, Value,
 };
-use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ops::Range;
 use std::path::Path;
 
-/// SafeTensors から変換するときの精度。GGUF は元の精度のまま扱う。
+/// 新しく量子化するときの形式。4 bit と 6 bit の GGUF は、元の精度のまま扱う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quant {
     pub matrix: Encoding,
@@ -71,7 +72,7 @@ pub fn convert(
         check_draft(&draft, &config)?;
         let spec = TokenizerSpec::from_meta(&g.meta)?;
         let mut w = Writer::create(out)?;
-        let tensors = from_gguf(&g, &config, &mut w, progress)?;
+        let tensors = from_gguf(&g, &config, q, &mut w, progress)?;
         let tokenizer = w.json(&spec)?;
         let sampling = SamplingHint {
             temperature: g.meta.f32_opt("general.sampling.temp")?,
@@ -114,7 +115,18 @@ fn finish(
         Some((g, config)) => {
             let mut tensors = Vec::new();
             for t in &g.tensors {
-                tensors.push(copy(&g, t, &mut w)?);
+                let (kind, _) = DraftKind::parse(&t.name).ok_or_else(|| {
+                    Error::unsupported(format!("ドラフターのテンソル {}", t.name))
+                })?;
+                let to = match t.encoding {
+                    Encoding::Q80 | Encoding::F16 | Encoding::Bf16 if kind.is_matrix() => {
+                        Encoding::Q4K
+                    }
+                    Encoding::Q80 | Encoding::F16 => Encoding::Bf16,
+                    e => e,
+                };
+                let all = Rows { t, rows: 0..t.rows };
+                tensors.push(copy(&g, &t.name, &[all], to, true, &mut w)?);
                 progress(tensors.last().map_or(0, |t: &Entry| t.blob.len), &t.name);
             }
             let d = Draft { config, tensors };
@@ -132,25 +144,66 @@ fn finish(
     })
 }
 
-/// 可逆に詰め直せるなら詰め、できなければ元の形式のまま書く。
-fn copy<B: AsRef<[u8]>>(g: &Gguf<B>, t: &TensorInfo, w: &mut Writer) -> Result<Entry> {
-    let src = g.bytes(t);
-    let packed = (t.encoding == Encoding::Q4K)
-        .then(|| int4::from_q4k(src))
-        .flatten();
-    let (encoding, bytes) = match packed {
-        Some(b) => (Encoding::Int4Group, Cow::Owned(b)),
-        None => (t.encoding, Cow::Borrowed(src)),
-    };
+/// テンソルの一部の行。書くときは、いくつかを縦につなぐ。
+struct Rows<'a> {
+    t: &'a TensorInfo,
+    rows: Range<usize>,
+}
+
+/// 指定した形式で書く。形式が同じなら元のまま、`pack` なら、可逆に詰め直せる Q4_K を INT4 にする。
+fn copy<B: AsRef<[u8]>>(
+    g: &Gguf<B>,
+    name: &str,
+    parts: &[Rows],
+    to: Encoding,
+    pack: bool,
+    w: &mut Writer,
+) -> Result<Entry> {
+    let cols = parts[0].t.cols;
+    let rows: usize = parts.iter().map(|p| p.rows.len()).sum();
     let dim = |n: usize| {
-        u32::try_from(n).map_err(|_| Error::format(format!("テンソル {} が大きすぎます", t.name)))
+        u32::try_from(n).map_err(|_| Error::format(format!("テンソル {name} が大きすぎます")))
+    };
+    let bytes = |p: &Rows, r: &Range<usize>| {
+        let each = p.t.encoding.bytes(1, cols).expect("寸法は確認済み");
+        &g.bytes(p.t)[r.start * each..r.end * each]
+    };
+    let mut encoding = to;
+    let blob = if parts.iter().all(|p| p.t.encoding == to) {
+        let whole = parts.len() == 1 && pack && to == Encoding::Q4K;
+        let packed = whole.then(|| int4::from_q4k(bytes(&parts[0], &parts[0].rows)));
+        if let Some(b) = packed.flatten() {
+            encoding = Encoding::Int4Group;
+            w.blob(|put| put(&b))?
+        } else {
+            w.blob(|put| parts.iter().try_for_each(|p| put(bytes(p, &p.rows))))?
+        }
+    } else {
+        const STEP: usize = 1024;
+        w.blob(|put| {
+            // 行を集めてから変換する。ブロックは行をまたがないので、区切り方で結果は変わらない
+            let mut x: Vec<f32> = Vec::with_capacity((STEP + 1) * cols);
+            for p in parts {
+                for at in p.rows.clone().step_by(STEP) {
+                    let r = at..(at + STEP).min(p.rows.end);
+                    let from = x.len();
+                    x.resize(from + r.len() * cols, 0.0);
+                    quant::decode(bytes(p, &r), p.t.encoding, cols, &mut x[from..])?;
+                    if x.len() >= STEP * cols {
+                        put(&quant::encode(&x, to)?)?;
+                        x.clear();
+                    }
+                }
+            }
+            put(&quant::encode(&x, to)?)
+        })?
     };
     Ok(Entry {
-        name: t.name.clone(),
+        name: name.to_owned(),
         encoding,
-        rows: dim(t.rows)?,
-        cols: dim(t.cols)?,
-        blob: w.blob(|put| put(&bytes))?,
+        rows: dim(rows)?,
+        cols: dim(cols)?,
+        blob,
     })
 }
 
@@ -173,49 +226,125 @@ fn rope_factors<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<f32>> {
 
 /// 書く順序。1 層の FFN は続けて置き、まとめて読めるようにする。
 pub fn roles(c: &ModelConfig) -> impl Iterator<Item = TensorRole> {
-    let global = TensorKind::ALL.into_iter().filter(|k| !k.per_layer());
-    let layers = (0..c.n_layer()).flat_map(move |l| {
+    let layers = std::iter::once(None).chain((0..c.n_layer()).map(Some));
+    layers.flat_map(move |layer| {
         TensorKind::ALL
             .into_iter()
-            .filter(move |&k| k.per_layer() && c.has(k))
-            .map(move |kind| TensorRole {
-                kind,
-                layer: Some(l),
-            })
-    });
-    global
-        .map(|kind| TensorRole { kind, layer: None })
-        .chain(layers)
+            .filter(move |&k| c.has(k, layer))
+            .map(move |kind| TensorRole { kind, layer })
+    })
+}
+
+/// 役割ごとに、GGUF のどのテンソルのどの行を使うか。
+fn sources<'a, B: AsRef<[u8]>>(
+    g: &'a Gguf<B>,
+    c: &ModelConfig,
+    role: TensorRole,
+) -> Result<Vec<Rows<'a>>> {
+    use TensorKind::*;
+    let find = |stem: &str| {
+        let name = match role.layer {
+            Some(l) => format!("blk.{l}.{stem}"),
+            None => stem.to_owned(),
+        };
+        g.tensor(&name)
+            .ok_or_else(|| Error::format(format!("テンソル {name} がありません")))
+    };
+    let all = |t: &'a TensorInfo| Rows { t, rows: 0..t.rows };
+    // 2 つに分かれていることのあるテンソル
+    let either = |one: &str, two: [&str; 2]| match find(one) {
+        Ok(t) => Ok(vec![all(t)]),
+        Err(_) => Ok(vec![all(find(two[0])?), all(find(two[1])?)]),
+    };
+    let own = format!("{}.weight", role.kind.stem());
+    let v = match role.kind {
+        LinearIn => either(&own, ["attn_qkv.weight", "attn_gate.weight"])?,
+        LinearCtl => either(&own, ["ssm_beta.weight", "ssm_alpha.weight"])?,
+        LinearDecay => vec![all(find("ssm_a")?)],
+        LinearBias => vec![all(find("ssm_dt.bias")?)],
+        // この構造では、FFN の前の正規化に Attention の後という名前が付いている
+        FfnNorm if c.arch == QWEN35 => vec![all(find("post_attention_norm.weight")?)],
+        // ヘッドごとに、Q とゲートが交互に並んでいる
+        AttnQ | AttnGate if c.arch == QWEN35 => {
+            let t = find("attn_q.weight")?;
+            let hd = c.head_dim as usize;
+            let skip = if role.kind == AttnGate { hd } else { 0 };
+            let heads = 0..c.n_head as usize;
+            if t.rows != 2 * hd * heads.len() {
+                return Err(Error::format(format!(
+                    "テンソル {} の寸法が不正です",
+                    t.name
+                )));
+            }
+            heads
+                .map(|h| 2 * h * hd + skip)
+                .map(|r| Rows { t, rows: r..r + hd })
+                .collect()
+        }
+        // 出力ヘッドのないモデルは、入力埋め込みを出力にも使う
+        Output if c.arch != MUSE_GLIMMER => {
+            vec![all(find(&own).or_else(|_| find("token_embd.weight"))?)]
+        }
+        _ => vec![all(find(&own)?)],
+    };
+    let rows: usize = v.iter().map(|p| p.rows.len()).sum();
+    let (r, cols) = c.shape(role.kind);
+    if rows != r as usize || v.iter().any(|p| p.t.cols != cols as usize) {
+        return Err(Error::format(format!(
+            "テンソル {} の寸法が不正です",
+            role.name()
+        )));
+    }
+    Ok(v)
+}
+
+/// 書く形式。4 bit と 6 bit の行列は、元の精度を保つ。ただし、線形 Attention のあるモデルでは、どの担当でも
+/// 計算できるように、層の行列の形式をそろえる。
+fn target(c: &ModelConfig, kind: TensorKind, from: Encoding, q: Quant) -> Encoding {
+    use TensorKind::*;
+    let blocks = matches!(from, Encoding::Q4K | Encoding::Q6K);
+    match kind {
+        LinearCtl => Encoding::Q6K,
+        _ if c.shape(kind).0 == 1 || kind == LinearConv => Encoding::F32,
+        TokenEmbd | Output if blocks => from,
+        Output => q.output,
+        _ if blocks && c.linear.is_none() => from,
+        _ => q.matrix,
+    }
 }
 
 fn from_gguf<B: AsRef<[u8]>>(
     g: &Gguf<B>,
     c: &ModelConfig,
+    q: Quant,
     w: &mut Writer,
     progress: Progress,
 ) -> Result<Vec<Entry>> {
+    let plan = roles(c)
+        .map(|r| Ok((r, sources(g, c, r)?)))
+        .collect::<Result<Vec<_>>>()?;
     // 知らないテンソルを黙って捨てると、誤った出力になりかねない
-    if let Some(t) = g.tensors.iter().find(|t| {
-        let known = |r: TensorRole| c.has(r.kind) && r.layer.is_none_or(|l| l < c.n_layer());
-        t.name != ROPE_FACTORS && !TensorRole::parse(&t.name).is_some_and(known)
-    }) {
+    let used: HashSet<&str> = plan
+        .iter()
+        .flat_map(|(_, v)| v.iter().map(|p| p.t.name.as_str()))
+        .collect();
+    let extra = |name: &str| {
+        let layer = name.strip_prefix("blk.").and_then(|s| s.split_once('.'));
+        c.arch == QWEN35 && layer.is_some_and(|l| l.0.parse().is_ok_and(|l: u32| l >= c.n_layer()))
+    };
+    if let Some(t) = g
+        .tensors
+        .iter()
+        .find(|t| t.name != ROPE_FACTORS && !used.contains(t.name.as_str()) && !extra(&t.name))
+    {
         return Err(Error::unsupported(format!("テンソル {}", t.name)));
     }
     let mut out = Vec::new();
-    for role in roles(c) {
-        let name = role.name();
-        // 出力ヘッドのないモデルは、入力埋め込みを出力にも使う
-        let shared = (role.kind == TensorKind::Output && c.arch != MUSE_GLIMMER)
-            .then_some("token_embd.weight");
-        let t = g
-            .tensor(&name)
-            .or_else(|| g.tensor(shared?))
-            .ok_or_else(|| Error::format(format!("テンソル {name} がありません")))?;
-        out.push(Entry {
-            name: name.clone(),
-            ..copy(g, t, w)?
-        });
-        progress(out.last().map_or(0, |t: &Entry| t.blob.len), &name);
+    for (role, parts) in plan {
+        let to = target(c, role.kind, parts[0].t.encoding, q);
+        let e = copy(g, &role.name(), &parts, to, c.linear.is_none(), w)?;
+        progress(e.blob.len, &e.name);
+        out.push(e);
     }
     Ok(out)
 }
@@ -411,6 +540,133 @@ pub(crate) mod tests {
         let mut y = [0f32; 256];
         int4::q4k_block(&got[9 * 2 * 144..][..144], &mut y);
         assert!(want.iter().zip(&y).all(|(a, b)| (a - b).abs() < 0.3));
+    }
+
+    /// 層の種類が混ざったモデルで、並びや名前の違うテンソルを読み替える。
+    #[test]
+    fn rearranges_the_tensors_of_qwen35() {
+        let mut m = meta();
+        for (k, v) in &mut m {
+            if let Some(rest) = k.strip_prefix("muse-glimmer.") {
+                *k = Box::leak(format!("qwen35.{rest}").into_boxed_str());
+            }
+            match (*k, v) {
+                ("general.architecture", v) => *v = Value::Str("qwen35".into()),
+                ("qwen35.block_count", v) => *v = Value::U64(5),
+                ("qwen35.embedding_length", v) => *v = Value::U64(512),
+                ("qwen35.attention.head_count", v) => *v = Value::U64(2),
+                ("qwen35.attention.key_length" | "qwen35.attention.value_length", v) => {
+                    *v = Value::U64(256)
+                }
+                _ => {}
+            }
+        }
+        for (k, v) in [
+            ("qwen35.nextn_predict_layers", 1),
+            ("qwen35.full_attention_interval", 4),
+            ("qwen35.rope.dimension_count", 64),
+            ("qwen35.ssm.conv_kernel", 4),
+            ("qwen35.ssm.state_size", 128),
+            ("qwen35.ssm.group_count", 16),
+            ("qwen35.ssm.time_step_rank", 16),
+            ("qwen35.ssm.inner_size", 2048),
+        ] {
+            m.push((k, Value::U64(v)));
+        }
+        // どの行も、行番号と同じ値にする
+        let rows = |name: &str, rows: usize, cols: usize| {
+            let data = (0..rows * cols).flat_map(|i| ((i / cols) as f32).to_le_bytes());
+            let dims = match rows {
+                1 => vec![cols as u64],
+                _ => vec![cols as u64, rows as u64],
+            };
+            (name.to_owned(), dims, 0u32, data.collect::<Vec<u8>>())
+        };
+        let mut t = vec![
+            rows("token_embd.weight", 32, 512),
+            rows("output.weight", 32, 512),
+            rows("output_norm.weight", 1, 512),
+            rows("blk.4.nextn.eh_proj.weight", 2, 512),
+        ];
+        for l in 0..4 {
+            let mut add = |n: &str, r, c| t.push(rows(&format!("blk.{l}.{n}"), r, c));
+            for (n, r, c) in [
+                ("ffn_gate", 512, 512),
+                ("ffn_up", 512, 512),
+                ("ffn_down", 512, 512),
+            ] {
+                add(&format!("{n}.weight"), r, c);
+            }
+            add("attn_norm.weight", 1, 512);
+            add("post_attention_norm.weight", 1, 512);
+            if l == 3 {
+                add("attn_q.weight", 1024, 512);
+                add("attn_k.weight", 256, 512);
+                add("attn_v.weight", 256, 512);
+                add("attn_output.weight", 512, 512);
+                add("attn_q_norm.weight", 1, 256);
+                add("attn_k_norm.weight", 1, 256);
+                continue;
+            }
+            // 1 つにまとまっているものと、分かれているもの
+            match l {
+                0 => add("attn_qkv_gate.weight", 8192, 512),
+                _ => {
+                    add("attn_qkv.weight", 6144, 512);
+                    add("attn_gate.weight", 2048, 512);
+                }
+            }
+            match l {
+                0 => add("ssm_beta_alpha.weight", 32, 512),
+                _ => {
+                    add("ssm_beta.weight", 16, 512);
+                    add("ssm_alpha.weight", 16, 512);
+                }
+            }
+            add("ssm_conv1d.weight", 6144, 4);
+            add("ssm_a", 1, 16);
+            add("ssm_dt.bias", 1, 16);
+            add("ssm_norm.weight", 1, 128);
+            add("ssm_out.weight", 512, 2048);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("q.gguf"), dir.path().join("q.dnst"));
+        let refs: Vec<_> = t
+            .iter()
+            .map(|(n, d, t, b)| (n.as_str(), &d[..], *t, &b[..]))
+            .collect();
+        std::fs::write(&src, build(&m, &refs)).unwrap();
+        convert(&src, None, &out, Quant::default(), &mut |_, _| {}).unwrap();
+        let d = Dnst::open(&out).unwrap();
+        assert_eq!(d.index.model.n_layer(), 4);
+        assert_eq!(d.index.encodings(), Some((Encoding::Q4K, Encoding::Q6K)));
+        // 各行の元の行番号
+        let first = |kind, l| -> Vec<f32> {
+            let e = d.index.tensor(kind, Some(l)).unwrap();
+            let mut x = vec![0f32; (e.rows * e.cols) as usize];
+            let b = d.read(&e.name, &e.blob).unwrap();
+            quant::decode(&b, e.encoding, e.cols as usize, &mut x).unwrap();
+            x.into_iter().step_by(e.cols as usize).collect()
+        };
+        let near = |got: Vec<f32>, want: &mut dyn Iterator<Item = usize>| {
+            let want: Vec<f32> = want.map(|r| r as f32).collect();
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() <= 0.02 * w + 1e-3, "{g} {w}");
+            }
+        };
+        use TensorKind::*;
+        near(first(AttnQ, 3), &mut (0..256).chain(512..768));
+        near(first(AttnGate, 3), &mut (256..512).chain(768..1024));
+        near(first(LinearIn, 0), &mut (0..8192));
+        near(first(LinearIn, 1), &mut (0..6144).chain(0..2048));
+        near(first(LinearCtl, 2), &mut (0..16).chain(0..16));
+        near(first(LinearConv, 2), &mut (0..6144));
+        assert_eq!(
+            d.index.tensor(LinearCtl, Some(0)).unwrap().encoding,
+            Encoding::Q6K
+        );
+        assert!(d.index.tensor(FfnNorm, Some(0)).is_some());
     }
 
     /// 実物のモデルで、変換後の値が元とビット単位で一致することを確かめる。

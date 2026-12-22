@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 4.0)
 # RTX 20、30、40、50 シリーズ
 set(CMAKE_CUDA_ARCHITECTURES 75 86 89 120 CACHE STRING "対象の GPU")
+# Visual C++ の再頒布パッケージがない PC でも動くようにする
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(basalt_engine VERSION 0.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -48,7 +50,6 @@ target_include_directories(basalt_engine PUBLIC include)
 option(BASALT_BUILD_TESTS "テストをビルドする" ON)
 if(BASALT_BUILD_TESTS)
   include(FetchContent)
-  set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
   set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
   FetchContent_Declare(googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
@@ -58,7 +59,7 @@ if(BASALT_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
 
-  add_executable(basalt_engine_tests src/abi.cpp tests/blocks_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
+  add_executable(basalt_engine_tests src/abi.cpp tests/blocks_test.cpp tests/linear_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
   target_link_libraries(basalt_engine_tests PRIVATE engine_objects GTest::gtest_main)
   target_compile_options(basalt_engine_tests PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W3>")
   gtest_discover_tests(basalt_engine_tests DISCOVERY_TIMEOUT 60 PROPERTIES RUN_SERIAL ON)

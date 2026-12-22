@@ -3,7 +3,8 @@
 //! 応答は推論や途中経過を含む複数のメッセージからなる(`channel.rs`)。制約は本文だけでなく、
 //! 見出しも含めた全体にかける。区切りの制御トークンは、文法で書いた場所にしか出ない。
 
-use crate::channel::{END_THINK, Style, THINK};
+use crate::calls::Syntax;
+use crate::channel::{CALL, END_THINK, Style, THINK};
 use crate::tokenizer::Tokenizer;
 use basalt_core::{Error, Result};
 use llguidance::api::TopLevelGrammar;
@@ -34,6 +35,8 @@ impl TokenizerEnv for Env {
 pub struct Grammars {
     factory: ParserFactory,
     words: usize,
+    /// `</think>` と、推論の間に出してよいトークン。`</think>` が 1 トークンでないモデルでは `None`。
+    thought: Option<(u32, Arc<[u32]>)>,
 }
 
 impl Grammars {
@@ -49,14 +52,35 @@ impl Grammars {
             ParserFactory::new_simple(&env).map_err(|e| Error::format(format!("{e:#}")))?;
         factory.quiet();
         factory.limits_mut().verbose_errors = false;
-        Ok(Self {
+        let mut g = Self {
             factory,
             words: vocab.div_ceil(32) as usize,
-        })
+            thought: None,
+        };
+        if let Some(end) = t.id(END_THINK) {
+            let mut mask = vec![0; g.words];
+            let mut any = g.start("start: /(?s:.+)/".into(), false)?;
+            any.mask(&mut mask)?;
+            g.thought = Some((end, mask.into()));
+        }
+        Ok(g)
     }
 
     /// 応答の文法を作る。未対応か不正な定義は [`Error::Invalid`] になる。
     pub fn compile(&self, r: &Rules) -> Result<Grammar> {
+        let mut r = r.clone();
+        // 推論の間は何でも書ける。文法に含めると、トークンごとに語彙の全体を調べ直すことになる
+        let inside = match &mut r.style {
+            Style::Think { open, done, .. } if *open && self.thought.is_some() => {
+                (*open, *done) = (false, true);
+                true
+            }
+            _ => false,
+        };
+        self.start(r.lark()?, inside)
+    }
+
+    fn start(&self, lark: String, inside: bool) -> Result<Grammar> {
         // 2 行目からは、内部で組み立てた文法の全文
         let bad = |e: String| {
             let first = e.lines().next().unwrap_or_default();
@@ -64,7 +88,7 @@ impl Grammars {
         };
         let parser = self
             .factory
-            .create_parser(TopLevelGrammar::from_lark(r.lark()?))
+            .create_parser(TopLevelGrammar::from_lark(lark))
             .map_err(|e| bad(format!("{e:#}")))?;
         let mut m = Matcher::new(Ok(parser));
         // 最初のマスクまで求めて、大きすぎる文法もここで断る
@@ -74,6 +98,9 @@ impl Grammars {
             words: self.words,
             stops: self.factory.tok_env().tok_trie().eos_tokens().to_vec(),
             closed: false,
+            thought: self.thought.clone().filter(|_| inside),
+            inside,
+            after: 0,
         })
     }
 }
@@ -85,6 +112,12 @@ pub struct Grammar {
     /// 終わりを示すトークン。文法の終端に達した matcher は受け取らないので、ここで管理する。
     stops: Vec<u32>,
     closed: bool,
+    /// 推論から始まるときの、[`Grammars::thought`]。
+    thought: Option<(u32, Arc<[u32]>)>,
+    /// まだ推論の中か。文法は、推論が終わってから始まる。
+    inside: bool,
+    /// 推論の後に進めた数。
+    after: usize,
 }
 
 fn broken(e: impl std::fmt::Display) -> Error {
@@ -94,6 +127,17 @@ fn broken(e: impl std::fmt::Display) -> Error {
 impl Grammar {
     /// 次に `token` を出してよければ進めて `true` を返す。だめなら何も変えない。
     pub fn push(&mut self, token: u32) -> Result<bool> {
+        if let (true, Some((end, mask))) = (self.inside, &self.thought) {
+            self.inside = token != *end;
+            let word = mask.get(token as usize / 32).copied().unwrap_or(0);
+            return Ok(!self.inside || word >> (token % 32) & 1 == 1);
+        }
+        let ok = self.advance(token)?;
+        self.after += usize::from(ok);
+        Ok(ok)
+    }
+
+    fn advance(&mut self, token: u32) -> Result<bool> {
         if self.closed {
             return Ok(false);
         }
@@ -109,6 +153,13 @@ impl Grammar {
 
     /// 最後に進めた `n` 個を取り消す。
     pub fn pop(&mut self, n: usize) -> Result<()> {
+        // 文法の始まりより前に戻るなら、推論の中に戻る
+        self.inside |= self.thought.is_some() && n > self.after;
+        let n = match self.thought {
+            Some(_) => n.min(self.after),
+            None => n,
+        };
+        self.after = self.after.saturating_sub(n);
         let end = usize::from(self.closed && n > 0);
         self.closed &= n == 0;
         self.m.rollback(n - end).map_err(broken)
@@ -116,6 +167,11 @@ impl Grammar {
 
     /// 次に出してよいトークンのビット列を書く。終わっていれば、終わりを示すトークンだけになる。
     pub fn mask(&mut self, out: &mut [u32]) -> Result<()> {
+        if let (true, Some((end, mask))) = (self.inside, &self.thought) {
+            out.copy_from_slice(mask);
+            out[*end as usize / 32] |= 1 << (end % 32);
+            return Ok(());
+        }
         if self.closed {
             out.fill(0);
             for &t in &self.stops {
@@ -267,8 +323,10 @@ fn schema(s: &Value, defs: Option<&Value>) -> Result<String> {
     Ok(format!("%json {}", Value::from(m)))
 }
 
-const OPEN: &str = "<atem:function_calls>\n<atem:invoke name=\"";
-const CLOSE: &str = "</atem:parameter>\n";
+/// 正規表現の中に、そのままの文字列として書く。
+fn literal(s: &str) -> String {
+    s.replace('/', "\\/").replace('\n', "\\n")
+}
 
 /// 属性の値の書き方。モデルのテンプレートと同じ順に置き換える。
 pub(crate) fn attribute(s: &str) -> String {
@@ -307,11 +365,17 @@ impl Rules {
         if forced && calls.is_empty() {
             return Err(Error::invalid("呼び出せる関数がありません"));
         }
-        if self.style != Style::Messages && !self.functions.is_empty() {
-            return Err(Error::unsupported(
-                "このモデルのツール呼び出し(対応しているのは Muse Glimmer だけです)",
-            ));
-        }
+        let syntax = match self.style.syntax() {
+            Some(s) => Some(s),
+            None if self.functions.is_empty() => None,
+            None => {
+                return Err(Error::unsupported(
+                    "このモデルのツール呼び出し(対応しているのは、Muse Glimmer と Qwen3.5 以降の書式です)",
+                ));
+            }
+        };
+        let again =
+            self.parallel && !calls.is_empty() && !matches!(self.choice, Choice::Function(_));
         let mut g = String::from("TEXT: /(?s:.*)/\n");
         let mut line = |s: String| g.push_str(&(s + "\n"));
         let body = match &self.format {
@@ -325,12 +389,39 @@ impl Rules {
             line(format!("thought[lazy]: /(?s:.*){close}/"));
             line("gap: /\\n{0,4}/".into());
             line(match self.style {
-                Style::Think { open: true } => "start: thought gap answer".into(),
-                Style::Think { open: false } => {
-                    format!("start: ({} thought gap)? answer", quoted(THINK))
+                Style::Think { open: true, .. } => "start: thought gap body".into(),
+                // 閉じた推論をもう一度始めさせない。始められると、JSON を書きたくないモデルが逃げ込む
+                Style::Think { done: false, .. } => {
+                    format!("start: ({} thought gap)? body", quoted(THINK))
                 }
-                _ => "start: answer".into(),
+                Style::Think { .. } => "start: gap body".into(),
+                _ => "start: body".into(),
             });
+            let (Some(syntax), false) = (syntax, calls.is_empty()) else {
+                line("body: answer".into());
+                return Ok(g);
+            };
+            // 呼び出しの前に説明を書いてよいのは、本文の形が決まっていないときだけ
+            let mark = quoted(CALL);
+            let list = format!(
+                "call{}",
+                if again {
+                    format!(" (\"\\n\" {mark} call)*")
+                } else {
+                    String::new()
+                }
+            );
+            let body = match (forced, self.format == Format::Text) {
+                (true, _) => format!("body: {mark} {list}"),
+                (_, false) => format!("body: answer | {mark} {list}"),
+                _ => {
+                    line(format!("into[lazy]: /(?s:.*){CALL}/"));
+                    line(format!("PLAIN: /(?s:.*)/ & ~/(?s:.*){CALL}(?s:.*)/"));
+                    format!("body: PLAIN | into {list}")
+                }
+            };
+            line(body);
+            self.calls(&calls, syntax, &mut g)?;
             return Ok(g);
         }
         line("private: \" to=\" (\"self\" | \"commentary\") <|message|> TEXT".into());
@@ -340,29 +431,38 @@ impl Rules {
             (_, true) => "call".into(),
             _ => format!("{answer} | call"),
         };
-        let again =
-            self.parallel && !calls.is_empty() && !matches!(self.choice, Choice::Function(_));
         line(format!(
             "before: {}",
             if again { "private | call" } else { "private" }
         ));
         line(format!("last: {last}"));
         line("start: (before <|eom|> <|start|> \"assistant\")* last".into());
-        if calls.is_empty() {
-            return Ok(g);
-        }
-        let names: Vec<_> = calls.iter().map(|i| format!("call{i}")).collect();
-        line(format!("call: {}", names.join(" | ")));
-        for i in calls {
-            self.functions[i].rules(i, &mut g)?;
+        if let (Some(syntax), false) = (syntax, calls.is_empty()) {
+            self.calls(&calls, syntax, &mut g)?;
         }
         Ok(g)
+    }
+
+    /// `calls` 番目の関数のどれかを呼ぶ規則。
+    fn calls(&self, calls: &[usize], syntax: &Syntax, g: &mut String) -> Result<()> {
+        let names: Vec<_> = calls.iter().map(|i| format!("call{i}")).collect();
+        g.push_str(&format!("call: {}\n", names.join(" | ")));
+        for &i in calls {
+            let f = &self.functions[i];
+            // 宛先のあるモデルでは、メッセージの見出しも書く
+            let head = match self.style {
+                Style::Messages => format!("{} <|message|> ", quoted(&format!(" to={}", f.name))),
+                _ => String::new(),
+            };
+            f.rules(i, &head, syntax, g)?;
+        }
+        Ok(())
     }
 }
 
 impl Function {
     /// 関数 `i` を呼ぶメッセージの規則。引数は、どの順に書いてもよいが、同じものは 1 度だけ。
-    fn rules(&self, i: usize, g: &mut String) -> Result<()> {
+    fn rules(&self, i: usize, head: &str, syntax: &Syntax, g: &mut String) -> Result<()> {
         let bad = |m: &str| Err(Error::invalid(format!("関数 {} の{m}", self.name)));
         let named = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
         if self.name.is_empty() || self.name.len() > 128 || !self.name.chars().all(named) {
@@ -384,16 +484,34 @@ impl Function {
         if let Some(m) = must.iter().find(|m| !props.contains_key(**m)) {
             return bad(&format!("必須の引数 {m} が properties にありません"));
         }
-        let head = format!(" to={}", self.name);
-        let open = format!("{OPEN}{}\">\n", attribute(&self.name));
-        let end = "</atem:invoke>\n</atem:function_calls>";
+        // 名前を閉じる記号を含むと、書かれた呼び出しを読み取れない
+        if !syntax.escaped
+            && let Some(p) = props.keys().find(|p| p.contains(['>', '\n']))
+        {
+            return bad(&format!(
+                "引数の名前 {p:?} には、このモデルでは使えない文字があります"
+            ));
+        }
+        let written = |s: &str| match syntax.escaped {
+            true => attribute(s),
+            false => s.to_owned(),
+        };
+        let close = format!("{}\n", syntax.close);
+        let open = format!(
+            "{}{}{}{}\n",
+            syntax.before,
+            syntax.invoke,
+            written(&self.name),
+            syntax.named
+        );
+        let end = format!("{}{}", syntax.end, syntax.after);
         let mut line = |s: String| writeln!(g, "{s}").expect("String への書き込みは失敗しない");
-        let (head, open, end) = (quoted(&head), quoted(&open), quoted(end));
+        let (open, end) = (quoted(&open), quoted(&end));
         if props.is_empty() {
-            line(format!("call{i}: {head} <|message|> {open} {end}"));
+            line(format!("call{i}: {head}{open} {end}"));
             return Ok(());
         }
-        line(format!("call{i}: {head} <|message|> {open} args{i}::0x0"));
+        line(format!("call{i}: {head}{open} args{i}::0x0"));
         let done = must
             .iter()
             .filter_map(|m| props.keys().position(|k| k == m))
@@ -410,10 +528,10 @@ impl Function {
         }
         line(rule);
         for (k, (name, s)) in props.iter().enumerate() {
-            let open = quoted(&format!("<atem:parameter name=\"{}\">", attribute(name)));
-            let close = quoted(CLOSE);
+            let open = format!("{}{}{}", syntax.parameter, written(name), syntax.value);
+            let open = quoted(&open);
             let choices = |v: &Value| -> Option<Vec<String>> {
-                let text = |v: &Value| v.as_str().map(|s| quoted(&format!("{s}{CLOSE}")));
+                let text = |v: &Value| v.as_str().map(|s| quoted(&format!("{s}{close}")));
                 match (v.get("const"), v.get("enum")) {
                     (Some(c), _) => Some(vec![text(c)?]),
                     (_, Some(Value::Array(a))) => a.iter().map(text).collect(),
@@ -422,7 +540,7 @@ impl Function {
             };
             match kind(s, whole) {
                 Kind::Json => {
-                    line(format!("arg{i}_{k}: {open} val{i}_{k} {close}"));
+                    line(format!("arg{i}_{k}: {open} val{i}_{k} {}", quoted(&close)));
                     line(format!("val{i}_{k}: {}", schema(s, Some(whole))?));
                 }
                 // 選択肢があれば、そのどれかにする
@@ -433,7 +551,7 @@ impl Function {
                 // 閉じるタグが出るまでが値になる
                 _ => {
                     line(format!("arg{i}_{k}: {open} val{i}_{k}"));
-                    line(format!("val{i}_{k}[lazy]: /(?s:.*)<\\/atem:parameter>\\n/"));
+                    line(format!("val{i}_{k}[lazy]: /(?s:.*){}/", literal(&close)));
                 }
             }
         }
@@ -457,6 +575,46 @@ mod tests {
         // モデルの語彙は、トークナイザより大きいことがある
         let g = Grammars::new(&t, 320).unwrap();
         (t, g)
+    }
+
+    /// `</think>` が 1 トークンのモデルでは、推論を文法の外で扱う。結果は変わらない。
+    #[test]
+    fn thoughts_can_be_one_token() {
+        let mut spec = tiny();
+        for (t, ty) in [("<think>", 4), ("</think>", 4), ("<|x|>", 3)] {
+            spec.tokens.push(t.into());
+            spec.types.push(ty);
+        }
+        let t = Tokenizer::new(&spec).unwrap();
+        let s = (t.clone(), Grammars::new(&t, 320).unwrap());
+        let open = Rules {
+            format: Format::JsonSchema(person()),
+            style: Style::Think {
+                open: true,
+                done: false,
+                calls: false,
+            },
+            ..Rules::default()
+        };
+        let ok = "{\"name\": \"a\", \"age\": 3}";
+        check(&s, &open, &format!("a <think> {ok}\n</think>\n\n{ok}")).unwrap();
+        assert_eq!(check(&s, &open, &format!("a</think>{ok}{ok}")), Err(25));
+        assert_eq!(check(&s, &open, "ab<|x|>"), Err(1));
+        assert_eq!(check(&s, &open, "a"), Err(1));
+
+        // 推論の終わりをまたいで戻る
+        let ids = t.encode(&format!("ab</think>{ok}<|eot|>")).unwrap();
+        let mut m = s.1.compile(&open).unwrap();
+        for n in 1..=ids.len() {
+            for &id in &ids {
+                assert!(m.push(id).unwrap());
+            }
+            m.pop(n).unwrap();
+            for &id in &ids[ids.len() - n..] {
+                assert!(m.push(id).unwrap());
+            }
+            m.pop(ids.len()).unwrap();
+        }
     }
 
     /// 出力全体が文法に合うか。途中までしか合わなければ、合った文字数を返す。
@@ -495,14 +653,29 @@ mod tests {
             style,
             ..Rules::default()
         };
-        let closed = rules(Style::Think { open: false });
+        let closed = rules(Style::Think {
+            open: false,
+            done: false,
+            calls: false,
+        });
         let think = "\nまず {考える <b>\n</think>\n\n";
         check(&s, &closed, &format!("<think>{think}{ok}")).unwrap();
         check(&s, &closed, ok).unwrap();
         assert!(check(&s, &closed, "<think>\n</think>\n\nはい").is_err());
-        let open = rules(Style::Think { open: true });
+        let open = rules(Style::Think {
+            open: true,
+            done: false,
+            calls: false,
+        });
         check(&s, &open, &format!("{think}{ok}")).unwrap();
         assert!(check(&s, &open, ok).is_err());
+        let done = rules(Style::Think {
+            open: false,
+            done: true,
+            calls: false,
+        });
+        check(&s, &done, ok).unwrap();
+        assert!(check(&s, &done, &format!("<think>{think}{ok}")).is_err());
         check(&s, &rules(Style::Plain), ok).unwrap();
         assert!(check(&s, &rules(Style::Plain), "<think>").is_err());
         let tools = Rules {
@@ -617,6 +790,71 @@ mod tests {
         for t in bad {
             assert!(check(&s, &r, &t).is_err(), "{t}");
         }
+    }
+
+    /// 同じ決まりを、本文の最後に呼び出しを並べる書式で確かめる。
+    #[test]
+    fn calls_can_follow_the_answer() {
+        let s = setup();
+        let rules = |choice, parallel| Rules {
+            style: Style::Think {
+                open: true,
+                done: false,
+                calls: true,
+            },
+            ..tools(choice, parallel)
+        };
+        let call = |name: &str, args: &[(&str, &str)]| {
+            let args = args.iter();
+            let args = args.map(|(k, v)| format!("<parameter={k}>\n{v}\n</parameter>\n"));
+            let args: String = args.collect();
+            format!("<tool_call>\n<function={name}>\n{args}</function>\n</tool_call>")
+        };
+        let think = "まず\n</think>\n\n";
+        let city = ("city", "<東京>\n</tool_call> \"x\"");
+        let now = call("now", &[]);
+        let weather = call("get_weather", &[("days", "3"), ("unit", "f"), city]);
+        let r = rules(Choice::Auto, true);
+        for t in [
+            "こんにちは <tool_cal です".to_owned(),
+            now.clone(),
+            format!("調べます。\n\n{weather}\n{now}"),
+            call("get_weather", &[city, ("tags", "[\"a\"]")]),
+        ] {
+            check(&s, &r, &format!("{think}{t}")).unwrap_or_else(|i| panic!("{i}: {t}"));
+        }
+        for t in [
+            call("missing", &[]),
+            call("now", &[city]),
+            call("get_weather", &[]),
+            call("get_weather", &[city, city]),
+            call("get_weather", &[city, ("days", "0")]),
+            call("get_weather", &[city, ("unit", "k")]),
+            format!("{now}終わり"),
+            "説明 <tool_call> です".into(),
+        ] {
+            assert!(check(&s, &r, &format!("{think}{t}")).is_err(), "{t}");
+        }
+        let two = format!("{now}\n{now}");
+        let named = Choice::Function("now".into());
+        for (choice, parallel, want) in [
+            (Choice::Auto, false, [true, true, true, false]),
+            (Choice::None, true, [true, true, true, true]),
+            (Choice::Required, true, [false, true, true, true]),
+            (named, true, [false, true, false, false]),
+        ] {
+            let r = rules(choice, parallel);
+            let got = ["はい", &now, &weather, &two];
+            let got = got.map(|t| check(&s, &r, &format!("{think}{t}")).is_ok());
+            assert_eq!(got, want, "{:?} {parallel}", r.choice);
+        }
+        let json = Rules {
+            format: Format::JsonObject,
+            ..rules(Choice::Auto, true)
+        };
+        check(&s, &json, &format!("{think}{{}}")).unwrap();
+        check(&s, &json, &format!("{think}{now}")).unwrap();
+        assert!(check(&s, &json, &format!("{think}はい")).is_err());
     }
 
     #[test]

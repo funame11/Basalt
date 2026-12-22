@@ -2,6 +2,7 @@
 
 use basalt_core::{Error, Result};
 use serde::Serialize;
+use std::path::Path;
 
 const MIB: u64 = 1 << 20;
 
@@ -66,12 +67,18 @@ impl Machine {
     }
 }
 
+/// フォルダのあるドライブで、利用者が使える空き。
+pub fn free_space(dir: &Path) -> Result<u64> {
+    os::free_space(dir)
+}
+
 #[cfg(windows)]
 mod os {
     use super::*;
     use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows::core::Interface;
+    use windows::core::{HSTRING, Interface};
 
     const NVIDIA: u32 = 0x10DE;
 
@@ -84,6 +91,14 @@ mod os {
         unsafe { GlobalMemoryStatusEx(&mut m) }
             .map_err(|e| Error::Engine(format!("RAM の量を取得できません: {e}")))?;
         Ok((m.ullTotalPhys, m.ullAvailPhys))
+    }
+
+    pub fn free_space(dir: &Path) -> Result<u64> {
+        let mut free = 0;
+        // SAFETY: 終端のある文字列と、有効な変数を渡している。
+        unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir), Some(&mut free), None, None) }
+            .map_err(|e| Error::io(dir.display(), e.into()))?;
+        Ok(free)
     }
 
     pub fn gpu() -> Result<Option<Gpu>> {
@@ -121,6 +136,21 @@ mod os {
         let s =
             std::fs::read_to_string("/proc/meminfo").map_err(|e| Error::io("/proc/meminfo", e))?;
         super::meminfo(&s).ok_or_else(|| Error::format("/proc/meminfo を読めません"))
+    }
+
+    pub fn free_space(dir: &Path) -> Result<u64> {
+        let out = std::process::Command::new("df")
+            .args(["-PB1", "--"])
+            .arg(dir)
+            .output()
+            .map_err(|e| Error::io("df", e))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let free = text
+            .lines()
+            .nth(1)
+            .and_then(|l| l.split_whitespace().nth(3));
+        free.and_then(|s| s.parse().ok())
+            .ok_or_else(|| Error::format("df の結果を読めません"))
     }
 
     pub fn gpu() -> Result<Option<Gpu>> {
@@ -168,6 +198,12 @@ mod tests {
             );
         }
         println!("{m:?}");
+    }
+
+    #[test]
+    fn finds_the_free_space() {
+        assert!(free_space(&std::env::temp_dir()).unwrap() > 0);
+        assert!(free_space(Path::new("no/such/folder")).is_err());
     }
 
     #[test]

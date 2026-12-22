@@ -16,6 +16,8 @@ pub enum Encoding {
     Q4K,
     /// ggml の Q6_K(6.5625 bit)。
     Q6K,
+    /// ggml の Q8_0(8.5 bit)。変換の入力だけに使い、`.dnst` には書かない。
+    Q80,
 }
 
 impl Encoding {
@@ -33,6 +35,7 @@ impl Encoding {
             Self::Int4Group => grouped(133),
             Self::Q4K => grouped(144),
             Self::Q6K => grouped(210),
+            Self::Q80 => cols.is_multiple_of(32).then(|| (n / 32).checked_mul(34))?,
         }
     }
 
@@ -44,6 +47,7 @@ impl Encoding {
             Self::Int4Group => "INT4_G256",
             Self::Q4K => "Q4_K",
             Self::Q6K => "Q6_K",
+            Self::Q80 => "Q8_0",
         }
     }
 }
@@ -70,10 +74,30 @@ pub enum TensorKind {
     FfnUp = 14,
     FfnDown = 15,
     FfnPostNorm = 16,
+    // 17〜25 はドラフターだけにある([`DraftKind`])
+    /// 線形 Attention の Q、K、V と、出力のゲート。
+    LinearIn = 26,
+    /// 線形 Attention の β と α。
+    LinearCtl = 27,
+    LinearConv = 28,
+    LinearDecay = 29,
+    LinearBias = 30,
+    LinearNorm = 31,
+    LinearOut = 32,
 }
 
 impl TensorKind {
-    pub const ALL: [Self; 17] = [
+    /// 層ごとの、量子化して計算する大きな行列か。
+    pub fn is_matrix(self) -> bool {
+        use TensorKind::*;
+        self.is_ffn_weight()
+            || matches!(
+                self,
+                AttnQ | AttnK | AttnV | AttnGate | AttnOutput | LinearIn | LinearOut
+            )
+    }
+
+    pub const ALL: [Self; 24] = [
         Self::TokenEmbd,
         Self::OutputNorm,
         Self::Output,
@@ -91,6 +115,13 @@ impl TensorKind {
         Self::FfnUp,
         Self::FfnDown,
         Self::FfnPostNorm,
+        Self::LinearIn,
+        Self::LinearCtl,
+        Self::LinearConv,
+        Self::LinearDecay,
+        Self::LinearBias,
+        Self::LinearNorm,
+        Self::LinearOut,
     ];
 
     pub fn per_layer(self) -> bool {
@@ -101,7 +132,21 @@ impl TensorKind {
         matches!(self, Self::FfnGate | Self::FfnUp | Self::FfnDown)
     }
 
-    /// 内部名。GGUF の名前と同じにする。
+    /// 線形 Attention の層だけにあるか。
+    pub fn is_linear(self) -> bool {
+        self as u32 >= Self::LinearIn as u32
+    }
+
+    /// 通常の Attention の層だけにあるか。
+    pub fn is_softmax(self) -> bool {
+        use TensorKind::*;
+        matches!(
+            self,
+            AttnQ | AttnK | AttnV | AttnGate | AttnOutput | AttnQNorm | AttnKNorm
+        )
+    }
+
+    /// 内部名。GGUF の名前と同じにする。違う名前の構造は、変換するときに読み替える。
     pub fn stem(self) -> &'static str {
         match self {
             Self::TokenEmbd => "token_embd",
@@ -121,6 +166,13 @@ impl TensorKind {
             Self::FfnUp => "ffn_up",
             Self::FfnDown => "ffn_down",
             Self::FfnPostNorm => "post_ffw_norm",
+            Self::LinearIn => "attn_qkv_gate",
+            Self::LinearCtl => "ssm_beta_alpha",
+            Self::LinearConv => "ssm_conv1d",
+            Self::LinearDecay => "ssm_a",
+            Self::LinearBias => "ssm_dt",
+            Self::LinearNorm => "ssm_norm",
+            Self::LinearOut => "ssm_out",
         }
     }
 }
@@ -221,6 +273,15 @@ impl DraftKind {
         matches!(self, Self::SelectorPrev | Self::SelectorNext)
     }
 
+    /// 量子化して計算する行列か。残りは、ベクトルか、精度を落とさない小さな行列。
+    pub fn is_matrix(self) -> bool {
+        use DraftKind::*;
+        matches!(
+            self,
+            FeatureProj | AttnQ | AttnK | AttnV | AttnOutput | FfnGate | FfnUp | FfnDown
+        )
+    }
+
     /// 名前から、役割と層番号を求める。
     pub fn parse(name: &str) -> Option<(Self, Option<u32>)> {
         let (layer, stem) = match name.strip_prefix("blk.") {
@@ -285,6 +346,8 @@ mod tests {
         assert_eq!(Encoding::Q4K.bytes(1, 256), Some(144));
         assert_eq!(Encoding::Q6K.bytes(1, 256), Some(210));
         assert_eq!(Encoding::Q4K.bytes(1, 255), None);
+        assert_eq!(Encoding::Q80.bytes(2, 64), Some(136));
+        assert_eq!(Encoding::Q80.bytes(1, 33), None);
         assert_eq!(Encoding::F32.bytes(usize::MAX, 2), None);
     }
 }

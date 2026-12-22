@@ -16,6 +16,9 @@ pub struct TokenizerSpec {
     pub stops: Vec<u32>,
     pub add_bos: bool,
     pub chat_template: Option<String>,
+    /// 文字列を NFC(合成済みの形)に正規化してから分割する。
+    #[serde(default)]
+    pub nfc: bool,
     /// Hugging Face の `tokenizer.json`。ある場合は、上の語彙の代わりに使う。
     pub hf_json: Option<String>,
 }
@@ -84,6 +87,9 @@ impl TokenizerSpec {
             },
             tokens,
             types,
+            nfc: m
+                .bool_opt("tokenizer.ggml.normalizer.nfc")?
+                .unwrap_or(pre == "qwen35"),
             hf_json: None,
         })
     }

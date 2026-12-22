@@ -8,7 +8,7 @@ bool cpu_supported();
 bool cpu_has_vnni();
 
 // 行 [r0, r1) と T 本の活性値の積。out は [行][T]。vnni が偽なら AVX2 だけを使う。結果は同じになる。
-// x.sum と x.scale の後ろには、8 個分の読める領域が要る。
+// INT4 では x.sum、Q4_K では x.sub を使う。x.sum と x.scale の後ろには、8 個分の読める領域が要る。
 void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, bool vnni);
 // n は 8 の倍数。
 void cpu_swiglu(size_t n, const float* g, const float* u, float* p);
@@ -18,9 +18,7 @@ void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x);
 void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride);
 // ドラフターの候補の相性。out[c] = bias[c] + Σ before[i] * gate[i] * after[c][i]。表は BF16 で、rank は 8 の倍数。
 void cpu_pair_scores(const uint16_t* before, const uint16_t* const* after, int n, const float* gate, int rank, const float* bias, float* out);
-// CPU 用の並びの行 [r0, r1)(32 の倍数)を、GPU 用の並びの行 at から先へ書く。
+// CPU 用の並びの行 [r0, r1) を、GPU 用の並びの行 r0 + at から先へ書く。どれも 32 の倍数。
 void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at);
-// ggml と同じ並びの Q4_K か Q6_K の行 [r0, r1)(32 の倍数)を、GPU 用の並びの同じ行へ書く。
-void blocks_to_gpu_layout(const uint8_t* src, int r0, int r1, const Mat& dst);
 
 }  // namespace basalt

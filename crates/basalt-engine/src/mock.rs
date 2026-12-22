@@ -1,11 +1,12 @@
 //! GPU も共有ライブラリも使わない模擬実装。時間は実際には待たず、仮想の時計を進める。
 //!
 //! ブロックには、KV の代わりに (位置, トークン) を書く。ステップのたびに表をたどって列を読み戻すので、
-//! ブロックの使い回しや解放を誤ると、出力が変わるか、エラーになる。
+//! ブロックの使い回しや解放を誤ると、出力が変わるか、エラーになる。線形 Attention の状態の代わりには、
+//! そこまでのトークン列そのものを持ち、KV の列と一致するかを確かめる。
 
 use crate::{
     Backend, Commit, Draft, DraftLimits, Interrupt, KV_BLOCK, Lattice, Limits, NONE, Output,
-    SeqView, Stats, Step, StepResult, Ticket, check, check_seq,
+    SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_states,
 };
 use basalt_core::{Error, Result};
 use std::sync::Arc;
@@ -25,6 +26,8 @@ pub struct MockBackend {
     clock: Clock,
     global: Vec<Block>,
     local: Vec<Block>,
+    /// 状態の番号ごとの、それまでに進めたトークン列。`None` は、まだ使っていない領域。
+    states: Vec<Option<Vec<u32>>>,
     pending: Option<Pending>,
     /// 直前に終わったステップの (番号, 位置とトークンと親)。
     done: Option<(Ticket, Vec<[u32; 3]>)>,
@@ -75,6 +78,10 @@ impl MockBackend {
             clock,
             global: blocks(limits.global_blocks),
             local: blocks(limits.local_blocks),
+            states: match limits.states {
+                0 => Vec::new(),
+                n => vec![None; (n + limits.saved_states) as usize],
+            },
             pending: None,
             done: None,
             next: 1,
@@ -102,7 +109,7 @@ impl MockBackend {
     /// 表をたどって、確定した列を読み戻す。
     fn read(&self, s: &SeqView) -> Result<Vec<u32>> {
         let first = self.limits.first_local(s.length);
-        (0..s.length)
+        let tokens: Vec<u32> = (0..s.length)
             .map(|p| {
                 let (b, at) = ((p / KV_BLOCK) as usize, (p % KV_BLOCK) as usize);
                 let g = self.global[s.global[b] as usize][at];
@@ -112,7 +119,14 @@ impl MockBackend {
                     _ => Err(Error::Engine(format!("位置 {p} の KV が壊れています"))),
                 }
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        if !self.states.is_empty() && self.states[s.state as usize].as_ref() != Some(&tokens) {
+            return Err(Error::Engine(format!(
+                "状態 {} が、長さ {} の列と一致しません",
+                s.state, s.length
+            )));
+        }
+        Ok(tokens)
     }
 
     /// 温度が 0 でなければ、シードと位置で決まるずれを加える。
@@ -231,7 +245,7 @@ impl Backend for MockBackend {
             return Err(Error::invalid("記録できるステップではありません"));
         };
         for c in commits {
-            check_seq(&c.seq, c.seq.length + c.tokens.len() as u32, self.limits)?;
+            check_commit(c, self.limits)?;
             let mut parent = NONE;
             for (i, &t) in c.tokens.iter().enumerate() {
                 let p = c.seq.length + i as u32;
@@ -244,6 +258,15 @@ impl Backend for MockBackend {
                     _ => return Err(Error::invalid("採用するトークンが 1 本の枝ではありません")),
                 }
                 parent = t;
+                if !self.states.is_empty() {
+                    let id = tokens[t as usize][1];
+                    let state = self.states[c.seq.state as usize].as_mut();
+                    let state = state.ok_or_else(|| Error::invalid("初期化していない状態"))?;
+                    state.push(id);
+                    if let Some(s) = c.save.filter(|s| s.at as usize == i + 1) {
+                        self.states[s.to as usize] = Some(state.clone());
+                    }
+                }
             }
         }
         Ok(())
@@ -300,6 +323,17 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    fn copy_states(&mut self, pairs: &[[u32; 2]]) -> Result<()> {
+        check_states(pairs, self.limits)?;
+        for &[from, to] in pairs {
+            self.states[to as usize] = match from {
+                NONE => Some(Vec::new()),
+                f => self.states[f as usize].clone(),
+            };
+        }
+        Ok(())
+    }
+
     fn set_places(&mut self, places: &[u32]) -> Result<()> {
         self.places = places.to_vec();
         Ok(())
@@ -317,7 +351,7 @@ impl Backend for MockBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Pick, Sampling, Token};
+    use crate::{Pick, Sampling, Save, Token};
 
     const LIMITS: Limits = Limits {
         vocab: 100,
@@ -328,6 +362,8 @@ mod tests {
         global_blocks: 4,
         local_blocks: 4,
         window: 100,
+        states: 0,
+        saved_states: 0,
         draft: Some(DraftLimits { depth: 5, top_k: 3 }),
     };
 
@@ -362,6 +398,7 @@ mod tests {
         global: &[],
         local: &[],
         length: 0,
+        state: 0,
     };
 
     fn step<'a>(seqs: &'a [SeqView], tokens: &'a [Token], picks: &'a [Pick]) -> Step<'a> {
@@ -388,10 +425,12 @@ mod tests {
             global: &[3],
             local: &[1],
             length: 0,
+            state: 0,
         };
         let bad = Commit {
             seq,
             tokens: &[0, 1, 2],
+            save: None,
         };
         assert!(m.commit(k, &[bad]).is_err(), "兄弟は続かない");
         let k = m.submit(&step(&[EMPTY], &t, &p)).unwrap();
@@ -399,6 +438,7 @@ mod tests {
         let good = Commit {
             seq,
             tokens: &[0, 2],
+            save: None,
         };
         m.commit(k, &[good]).unwrap();
         assert!(m.commit(k, &[good]).is_err(), "2 度は書けない");
@@ -409,11 +449,59 @@ mod tests {
             global: &[0],
             local: &[0],
             length: 2,
+            state: 0,
         };
         assert_eq!(m.read(&copy).unwrap(), [5, 9]);
         let wrong = SeqView { local: &[2], ..seq };
         assert!(m.read(&wrong).is_err(), "書いていないブロック");
         assert_eq!(m.now(), Duration::from_millis(208));
+    }
+
+    #[test]
+    fn states_must_match_the_committed_tokens() {
+        let l = Limits {
+            states: 1,
+            saved_states: 1,
+            ..LIMITS
+        };
+        let mut m = MockBackend::new(
+            l,
+            Box::new(|h| h[h.len() - 1] + 1),
+            Box::new(|_| Duration::ZERO),
+        );
+        let t = chain(&[5, 6, 7], 0);
+        assert!(
+            m.submit(&step(&[EMPTY], &t, &[])).is_err(),
+            "初期化していない"
+        );
+        m.copy_states(&[[NONE, 0]]).unwrap();
+        let run = |m: &mut MockBackend| {
+            let k = m.submit(&step(&[EMPTY], &t, &[])).unwrap();
+            m.wait(k).unwrap();
+            k
+        };
+        let seq = SeqView {
+            global: &[0],
+            local: &[0],
+            ..EMPTY
+        };
+        let c = |at, to| Commit {
+            seq,
+            tokens: &[0, 1, 2],
+            save: Some(Save { at, to }),
+        };
+        for (at, to) in [(0, 1), (4, 1), (2, 0), (2, 2)] {
+            let k = run(&mut m);
+            assert!(m.commit(k, &[c(at, to)]).is_err());
+        }
+        let k = run(&mut m);
+        m.commit(k, &[c(2, 1)]).unwrap();
+        let at = |length| SeqView { length, ..seq };
+        assert_eq!(m.read(&at(3)).unwrap(), [5, 6, 7]);
+        assert!(m.read(&at(2)).is_err(), "状態は戻らない");
+        m.copy_states(&[[1, 0]]).unwrap();
+        assert_eq!(m.read(&at(2)).unwrap(), [5, 6]);
+        assert!(m.copy_states(&[[0, 2]]).is_err());
     }
 
     #[test]
@@ -472,11 +560,13 @@ mod tests {
             global: &[0],
             local: &[0],
             length: 300,
+            state: 0,
         };
         let gone = SeqView {
             global: &[0, 1],
             local: &[NONE, NONE],
             length: 300,
+            state: 0,
         };
         let t = chain(&[1, 2], 0);
         let mut orphan = t.clone();

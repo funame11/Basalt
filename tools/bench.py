@@ -133,14 +133,25 @@ def show(o):
           f"VRAM {g.get('vram_max_mib', 0):.0f} MiB {g.get('temp_max_c', 0):.0f}C {g.get('power_mean_w', 0)}W", flush=True)
 
 
-def llama_cmd(parallel, spec, cpu_ffn, n_max, threads, extra=()):
-    m = LLAMA / "models"
-    cmd = [LLAMA / "bin" / "llama-server.exe", "-m", m / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+# モデルごとの (本体, ドラフター, Basalt のファイル, llama.cpp の設定)
+MODELS = {
+    "muse": (LLAMA / "models" / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+             LLAMA / "models" / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+             ROOT / "models" / "muse-glimmer-1.5-30b.dnst", ROOT / "bench" / "llama_config.json"),
+    "qwen3.8": (ROOT / "models" / "gguf" / "qwen3.8-same-precision.gguf",  # Basalt と同じ精度にそろえたもの(BASELINE.md)
+                ROOT / "models" / "gguf" / "dflash-qwen3.8-same-precision.gguf",
+                ROOT / "models" / "qwen3.8-27b.dnst", ROOT / "bench" / "llama_config_qwen.json"),
+}
+
+
+def llama_cmd(parallel, spec, cpu_ffn, n_max, threads, extra=(), model="muse"):
+    main_file, draft, _, _ = MODELS[model]
+    cmd = [LLAMA / "bin" / "llama-server.exe", "-m", main_file,
            "-ngl", "99", "--n-cpu-ffn", str(cpu_ffn), "-t", str(threads), "-np", str(parallel),
            "-c", str(CTX_PER_REQUEST * parallel), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--fit", "off",
            "--jinja", "--host", "127.0.0.1", "--port", str(PORT)]
     if spec:
-        cmd += ["-md", m / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "-ngld", "99",
+        cmd += ["-md", draft, "-ngld", "99",
                 "--spec-type", "draft-dflash2", "--spec-draft-n-max", str(n_max)]
     return [str(c) for c in cmd] + list(extra)
 
@@ -156,9 +167,10 @@ def main():
     r.add_argument("--prompts", type=int, default=4)
     r.add_argument("--temperature", type=float, default=0.0)
     m = sub.add_parser("matrix")
-    m.add_argument("--config", default=str(ROOT / "bench" / "llama_config.json"))
     m.add_argument("--only", help="例: 1-on,4-off")
     t = sub.add_parser("tune", help="llama.cpp の設定を 1 つ試す")
+    for p in (m, t):
+        p.add_argument("--model", choices=MODELS, default="muse")
     t.add_argument("--concurrency", type=int, default=1)
     t.add_argument("--cpu-ffn", type=int, required=True)
     t.add_argument("--n-max", type=int, default=5)
@@ -178,16 +190,16 @@ def main():
             ap.error("-- の後にサーバーの起動コマンドが必要です")
         show(measure(a.name, tail, a.concurrency, a.tokens, a.temperature, prompts[:a.prompts]))
     elif a.mode == "tune":
-        name = f"tune-c{a.concurrency}-ffn{a.cpu_ffn}-n{0 if a.no_spec else a.n_max}-t{a.threads}"
-        cmd = llama_cmd(a.concurrency, not a.no_spec, a.cpu_ffn, a.n_max, a.threads, tail)
+        name = f"tune-{a.model}-c{a.concurrency}-ffn{a.cpu_ffn}-n{0 if a.no_spec else a.n_max}-t{a.threads}"
+        cmd = llama_cmd(a.concurrency, not a.no_spec, a.cpu_ffn, a.n_max, a.threads, tail, a.model)
         show(measure(name, cmd, a.concurrency, a.tokens, 0.0, prompts[:a.prompts]))
     else:
-        for c in json.loads(Path(a.config).read_text(encoding="utf-8")):
+        for c in json.loads(MODELS[a.model][3].read_text(encoding="utf-8")):
             key = f"{c['concurrency']}-{'on' if c['spec'] else 'off'}"
             if a.only and key not in a.only.split(","):
                 continue
-            cmd = llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"])
-            show(measure(f"llama-{key}", cmd, c["concurrency"], c["tokens"], 0.0,
+            cmd = llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"], model=a.model)
+            show(measure(f"llama-{a.model}-{key}", cmd, c["concurrency"], c["tokens"], 0.0,
                          prompts[:max(4, c["concurrency"])], {"config": c}))
 
 

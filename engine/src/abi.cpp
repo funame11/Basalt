@@ -70,6 +70,9 @@ basalt_status basalt_draft_run(basalt_engine* e, const basalt_draft* d, uint32_t
 basalt_status basalt_kv_copy(basalt_engine* e, const uint32_t* g, uint32_t ng, const uint32_t* l, uint32_t nl) {
   return guard([&] { ref(e).kv_copy(g, ng, l, nl); });
 }
+basalt_status basalt_state_copy(basalt_engine* e, const uint32_t* pairs, uint32_t n) {
+  return guard([&] { ref(e).state_copy(pairs, n); });
+}
 basalt_status basalt_engine_set_places(basalt_engine* e, const uint32_t* places, uint32_t n) {
   return guard([&] { ref(e).set_places(places, n); });
 }
