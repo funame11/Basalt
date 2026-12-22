@@ -104,7 +104,7 @@ pub fn work_bytes(c: &ModelConfig) -> u64 {
     // 隠れ状態、正規化の途中、FFN の出力 / QKV とゲート、Q、Attention の出力 / gate と up、その積
     let floats = 3 * d + (2 * q + 2 * kv) + 2 * q + 3 * ff;
     let vocab = u64::from(c.vocab);
-    // ロジットと、サンプリングのための整列と累積和
-    let logits = vocab * 4 * u64::from(MAX_OUTPUTS) + vocab * 40;
+    // 補正前後のロジットと、サンプリングのための整列と累積和
+    let logits = vocab * 8 * u64::from(MAX_OUTPUTS) + vocab * 40;
     quantized + floats * t * 4 + logits + (16 << 20)
 }

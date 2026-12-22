@@ -14,7 +14,11 @@ basalt-core.workspace = true
 basalt-format.workspace = true
 clap.workspace = true
 basalt-server.workspace = true
+basalt-engine.workspace = true
+basalt-plan.workspace = true
 basalt-sched.workspace = true
+basalt-text.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

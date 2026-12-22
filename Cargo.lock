@@ -110,10 +110,14 @@ name = "basalt-cli"
 version = "0.1.0"
 dependencies = [
  "basalt-core",
+ "basalt-engine",
  "basalt-format",
+ "basalt-plan",
  "basalt-sched",
  "basalt-server",
+ "basalt-text",
  "clap",
+ "serde_json",
 ]
 
 [[package]]
@@ -168,6 +172,7 @@ version = "0.1.0"
 dependencies = [
  "basalt-core",
  "basalt-engine",
+ "basalt-format",
  "basalt-plan",
  "basalt-text",
  "serde_json",

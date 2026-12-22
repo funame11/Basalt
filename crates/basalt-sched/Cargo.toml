@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 basalt-core.workspace = true
+basalt-format.workspace = true
 basalt-plan.workspace = true
 basalt-engine.workspace = true
 basalt-text.workspace = true
