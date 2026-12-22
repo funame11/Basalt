@@ -1,0 +1,8 @@
+[
+  {"concurrency": 1, "spec": true, "cpu_ffn": 46, "n_max": 2, "threads": 6, "tokens": 96},
+  {"concurrency": 1, "spec": false, "cpu_ffn": 35, "threads": 6, "tokens": 64},
+  {"concurrency": 4, "spec": true, "cpu_ffn": 46, "n_max": 2, "threads": 10, "tokens": 64},
+  {"concurrency": 4, "spec": false, "cpu_ffn": 36, "threads": 10, "tokens": 48},
+  {"concurrency": 8, "spec": true, "cpu_ffn": 48, "n_max": 2, "threads": 10, "tokens": 48},
+  {"concurrency": 8, "spec": false, "cpu_ffn": 37, "threads": 10, "tokens": 48}
+]

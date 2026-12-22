@@ -1,0 +1,10 @@
+[
+  {"kind": "code", "text": "PythonでLRUキャッシュを実装し、テストも書いてください。"},
+  {"kind": "ja",   "text": "日本の四季の特徴と、それぞれの季節の行事を説明してください。"},
+  {"kind": "en",   "text": "Explain how TCP congestion control works, step by step."},
+  {"kind": "json", "text": "次の情報を持つ架空の社員10人分のJSON配列を出力してください: id, name, department, email, skills(配列)。JSONのみ。"},
+  {"kind": "code", "text": "Rustで二分探索木を実装してください。挿入、検索、削除を含め、簡単な使用例も付けてください。"},
+  {"kind": "ja",   "text": "初めて一人暮らしをする人に向けて、引っ越しまでに準備することを順に説明してください。"},
+  {"kind": "en",   "text": "Write a short story about a lighthouse keeper who finds a message in a bottle."},
+  {"kind": "json", "text": "架空の書籍8冊の情報をJSON配列で出力してください: isbn, title, author, year, price, tags(配列)。JSONのみ。"}
+]
