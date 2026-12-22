@@ -1,0 +1,17 @@
+[package]
+name = "basalt-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "basalt"
+path = "src/main.rs"
+
+[dependencies]
+basalt-server.workspace = true
+basalt-sched.workspace = true
+
+[lints]
+workspace = true

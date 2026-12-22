@@ -18,6 +18,8 @@ CMake と Ninja は管理者権限なしで入る。導入後は、新しいタ�
 
 ## ビルドの手順
 
+リポジトリの `tools\engine.ps1` を実行すると、環境変数の設定、ビルド、テストまで行う。以下は手動で行う場合の手順である。
+
 CUDA のビルドには MSVC の環境変数が要る。「x64 Native Tools Command Prompt for VS」を開くか、次のファイルを先に実行する。
 
 ```
@@ -40,6 +42,8 @@ add_compile_options(
   "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>")
 ```
+
+日本語の MSVC では、ビルド中に「メモ: インクルード ファイル」が大量に表示されることがある。依存関係の記録には影響しない。`tools\engine.ps1` はコンソールを UTF-8 にして、この表示を抑える。
 
 ## 動作確認の結果
 
