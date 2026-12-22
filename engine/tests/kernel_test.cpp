@@ -72,7 +72,7 @@ const int COUNTS[] = {1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 17, 31, 64};
 
 // 行列積は、どの担当でも参照実装とビット単位で一致する。
 TEST(Matmul, EveryDeviceMatchesTheReference) {
-  const int rows = 320, cols = 1024;
+  const int rows = 320, cols = 6656;  // 列は実際のモデルと同じ幅。CPU 版が群を区切る経路も通る
   const auto m = ref::Matrix::random(rows, cols, rng());
   Pool pool({0, 0});
   Gpu g;
@@ -96,8 +96,8 @@ TEST(Matmul, EveryDeviceMatchesTheReference) {
     for (bool vnni : {false, true}) {
       if (vnni && !cpu_has_vnni()) continue;
       ref::Vec out(size_t(rows) * T + 1, 5.f);
-      cpu_matmul(m.mat(), 0, 64, T, x.host(), out.data(), vnni);
-      cpu_matmul(m.mat(), 64, rows, T, x.host(), out.data(), vnni);
+      cpu_matmul(m.mat(), 0, 61, T, x.host(), out.data(), vnni);
+      cpu_matmul(m.mat(), 61, rows, T, x.host(), out.data(), vnni);
       EXPECT_TRUE(same(out.data(), expect.data(), expect.size())) << "CPU T=" << T << " VNNI=" << vnni;
       EXPECT_EQ(out.back(), 5.f);
     }
@@ -113,6 +113,25 @@ TEST(Matmul, EveryDeviceMatchesTheReference) {
     ig->wait();
     EXPECT_TRUE(same(o.host + 64 * T, expect.data() + 64 * T, expect.size() - 64 * T)) << "内蔵 GPU T=" << T;
     EXPECT_EQ(o.host[64 * T - 1], 0.f);
+  }
+}
+
+// CPU 版は、T = 1〜64 のすべてで参照実装と一致する。
+TEST(Matmul, CpuMatchesForEveryTokenCount) {
+  const int rows = 19, cols = 6656;
+  const auto m = ref::Matrix::random(rows, cols, rng());
+  const auto v = tokens(64, cols);
+  std::vector<ref::Vec> want;
+  for (const auto& x : v) want.push_back(ref::matmul(m, ref::quantize(x)));
+  for (int T = 1; T <= 64; ++T) {
+    const auto expect = interleave({want.begin(), want.begin() + T});
+    const Input x({v.begin(), v.begin() + T});
+    for (bool vnni : {false, true}) {
+      if (vnni && !cpu_has_vnni()) continue;
+      ref::Vec out(size_t(rows) * T);
+      cpu_matmul(m.mat(), 0, rows, T, x.host(), out.data(), vnni);
+      EXPECT_TRUE(same(out.data(), expect.data(), expect.size())) << "T=" << T << " VNNI=" << vnni;
+    }
   }
 }
 

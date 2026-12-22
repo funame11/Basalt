@@ -1,6 +1,8 @@
-﻿# 手元の llama.cpp の DLL に合わせて probe.exe をビルドする。ヘッダーは同じコミットのものを取得する。
-param([string]$Bin = 'C:\MyFolder\AI\llama-cpp\bin', [string]$Commit = 'a902b6a89')
+﻿# 手元の llama.cpp の DLL に合わせて、-Source のプログラム(既定は probe.cpp)を build/ にビルドする。ヘッダーは同じコミットのものを取得する。
+param([string]$Bin = 'C:\MyFolder\AI\llama-cpp\bin', [string]$Commit = 'a902b6a89', [string]$Source = "$PSScriptRoot\probe.cpp")
 $ErrorActionPreference = 'Stop'
+$Source = (Resolve-Path $Source).Path
+$exe = [IO.Path]::GetFileNameWithoutExtension($Source) + '.exe'
 $out = Join-Path $PSScriptRoot 'build'
 New-Item -ItemType Directory -Force "$out\inc" | Out-Null
 $headers = 'include/llama.h', 'ggml/include/ggml.h', 'ggml/include/ggml-alloc.h', 'ggml/include/ggml-backend.h', 'ggml/include/ggml-cpu.h', 'ggml/include/ggml-opt.h', 'ggml/include/gguf.h'
@@ -19,6 +21,6 @@ try {
         & lib /nologo "/def:$d.def" "/out:$d.lib" /machine:x64 | Out-Null
         if ($LASTEXITCODE) { throw "$d.lib を作れませんでした" }
     }
-    & cl /nologo /utf-8 /O2 /EHsc /std:c++20 /DLLAMA_SHARED /DGGML_SHARED /DGGML_BACKEND_SHARED /Iinc ..\probe.cpp /link llama.lib ggml.lib ggml-base.lib /out:probe.exe
+    & cl /nologo /utf-8 /O2 /EHsc /std:c++20 /DLLAMA_SHARED /DGGML_SHARED /DGGML_BACKEND_SHARED /Iinc $Source /link llama.lib ggml.lib ggml-base.lib /out:$exe
     exit $LASTEXITCODE
 } finally { Pop-Location }
