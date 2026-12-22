@@ -1,0 +1,13 @@
+[package]
+name = "basalt-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+basalt-core.workspace = true
+basalt-format.workspace = true
+
+[lints]
+workspace = true

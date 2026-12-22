@@ -1,0 +1,8 @@
+/target/
+/models/
+build/
+*.gguf
+*.dnst
+__pycache__/
+.venv/
+/bench/raw/

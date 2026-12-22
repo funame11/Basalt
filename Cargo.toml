@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+basalt-core = { path = "crates/basalt-core" }
+basalt-format = { path = "crates/basalt-format" }
+basalt-plan = { path = "crates/basalt-plan" }
+basalt-engine = { path = "crates/basalt-engine" }
+basalt-sched = { path = "crates/basalt-sched" }
+basalt-text = { path = "crates/basalt-text" }
+basalt-server = { path = "crates/basalt-server" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
