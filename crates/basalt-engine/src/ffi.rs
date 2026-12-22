@@ -2,15 +2,17 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
+pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 pub const ENC_F32: u32 = 0;
 pub const ENC_INT4_GROUP: u32 = 1;
-pub const STEP_MASK: u32 = 1;
-pub const STEP_LOGITS: u32 = 2;
+pub const ENC_BF16: u32 = 2;
+pub const STEP_LOGITS: u32 = 1;
 
 pub const NO_MEMORY: i32 = 2;
 pub const UNSUPPORTED: i32 = 3;
+pub const CANCELLED: i32 = 5;
 
 #[repr(C)]
 pub struct Engine {
@@ -20,9 +22,31 @@ pub struct Engine {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Layer {
-    pub place: u32,
+    pub ffn_place: u32,
+    pub ffn_copies: u32,
+    pub attn_place: u32,
     pub window: u32,
     pub rope_theta: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DraftConfig {
+    pub n_layer: u32,
+    pub d_ff: u32,
+    pub n_head: u32,
+    pub n_kv_head: u32,
+    pub block: u32,
+    pub top_k: u32,
+    pub rank: u32,
+    pub conv_kernel: u32,
+    pub conv_group: u32,
+    pub window: u32,
+    pub mask_token: u32,
+    pub n_targets: u32,
+    pub rope_theta: f32,
+    pub norm_eps: f32,
+    pub targets: *const u32,
 }
 
 #[repr(C)]
@@ -38,17 +62,20 @@ pub struct Config {
     pub vocab: u32,
     pub context: u32,
     pub max_batch: u32,
-    pub max_outputs: u32,
+    pub max_picks: u32,
+    pub max_seqs: u32,
+    pub global_blocks: u32,
+    pub local_blocks: u32,
     pub threads: u32,
     pub use_igpu: u32,
     pub norm_eps: f32,
     pub post_norm_eps: f32,
     pub logit_scale: f32,
     pub logit_softcap: f32,
-    pub reserved: u32,
     pub vram_budget: u64,
     pub pinned_budget: u64,
     pub layers: *const Layer,
+    pub draft: *const DraftConfig,
 }
 
 #[repr(C)]
@@ -59,30 +86,93 @@ pub struct Tensor {
     pub encoding: u32,
     pub rows: u32,
     pub cols: u32,
-    pub reserved: u32,
+    pub draft: u32,
     pub bytes: u64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct Seq {
+    pub global_blocks: *const u32,
+    pub local_blocks: *const u32,
+    pub n_blocks: u32,
+    pub length: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    pub id: u32,
+    /// 系列の添字。
+    pub seq: u32,
+    /// 直前のトークンの添字。[`NONE`] なら、確定した列の続き。
+    pub parent: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sampling {
     pub seed: u64,
+    /// 0 なら最も確率の高いトークンを選ぶ。
     pub temperature: f32,
+    /// 1 なら無効。
     pub top_p: f32,
+    /// 0 なら無効。
     pub min_p: f32,
+    /// 0 なら無効。
     pub top_k: u32,
+}
+
+impl Sampling {
+    pub const GREEDY: Self = Self {
+        seed: 0,
+        temperature: 0.0,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_k: 0,
+    };
+}
+
+/// 次のトークンを選ぶ位置。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pick {
+    /// トークンの添字(昇順)。
+    pub token: u32,
+    /// 使うマスクの番号。[`NONE`] ならなし。
+    pub mask: u32,
+    pub sampling: Sampling,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Step {
-    pub tokens: *const u32,
-    pub outputs: *const u32,
+    pub seqs: *const Seq,
+    pub tokens: *const Token,
+    pub picks: *const Pick,
+    pub n_seqs: u32,
     pub n_tokens: u32,
-    pub n_outputs: u32,
-    pub position: u32,
+    pub n_picks: u32,
+    pub n_masks: u32,
     pub flags: u32,
-    pub sampling: Sampling,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Commit {
+    pub seq: Seq,
+    pub tokens: *const u32,
+    pub n_tokens: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Draft {
+    pub seq: Seq,
+    pub token: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -124,6 +214,8 @@ pub struct Stats {
     pub copy_bytes: u64,
     pub resident_bytes: u64,
     pub streamed_bytes: u64,
+    pub drafts: u64,
+    pub draft_ns: u64,
     pub igpu_share: [f32; 2],
 }
 
@@ -144,18 +236,24 @@ impl Stats {
             copy_bytes: self.copy_bytes - b.copy_bytes,
             resident_bytes: self.resident_bytes - b.resident_bytes,
             streamed_bytes: self.streamed_bytes - b.streamed_bytes,
+            drafts: self.drafts - b.drafts,
+            draft_ns: self.draft_ns - b.draft_ns,
             igpu_share: self.igpu_share,
         }
     }
 
-    /// PCIe の実効利用率。転送量 ÷(実測上限帯域 × 経過時間)。
+    /// PCIe の実効利用率。転送量 ÷(実測上限帯域 × 経過時間)。経過時間はドラフトを含む。
     pub fn pcie_utilization(&self, peak: f64) -> f64 {
-        ratio(self.copy_bytes as f64, peak * self.step_ns as f64 / 1e9)
+        let ns = self.step_ns + self.draft_ns;
+        ratio(self.copy_bytes as f64, peak * ns as f64 / 1e9)
     }
 
     /// GPU が計算していた時間の割合。
     pub fn gpu_utilization(&self) -> f64 {
-        ratio(self.gpu_busy_ns as f64, self.step_ns as f64)
+        ratio(
+            self.gpu_busy_ns as f64,
+            (self.step_ns + self.draft_ns) as f64,
+        )
     }
 
     /// FFN の重みのうち、VRAM に常駐する層で済んだ割合。
@@ -211,6 +309,11 @@ api! {
     submit = b"basalt_step_submit\0": fn(E, *const Step, *mut u64) -> Status;
     mask = b"basalt_step_mask\0": fn(E, u64, *const u32, u32) -> Status;
     wait = b"basalt_step_wait\0": fn(E, u64, *mut Output, *mut f32) -> Status;
+    cancel = b"basalt_step_cancel\0": fn(E, u64) -> Status;
+    commit = b"basalt_step_commit\0": fn(E, u64, *const Commit, u32) -> Status;
+    draft = b"basalt_draft_run\0": fn(E, *const Draft, u32, *mut u32, *mut f32) -> Status;
+    kv_copy = b"basalt_kv_copy\0": fn(E, *const u32, u32, *const u32, u32) -> Status;
+    set_places = b"basalt_engine_set_places\0": fn(E, *const u32, u32) -> Status;
     set_igpu_share = b"basalt_engine_set_igpu_share\0": fn(E, f32, f32) -> Status;
     info = b"basalt_engine_info\0": fn(E, *mut Info) -> Status;
     stats = b"basalt_engine_stats\0": fn(E, *mut Stats) -> Status;
@@ -236,19 +339,26 @@ mod tests {
         assert_eq!(size("basalt_config"), size_of::<Config>());
         assert_eq!(size("basalt_tensor"), size_of::<Tensor>());
         assert_eq!(size("basalt_sampling"), size_of::<Sampling>());
+        assert_eq!(size("basalt_draft_config"), size_of::<DraftConfig>());
+        assert_eq!(size("basalt_seq"), size_of::<Seq>());
+        assert_eq!(size("basalt_token"), size_of::<Token>());
+        assert_eq!(size("basalt_pick"), size_of::<Pick>());
         assert_eq!(size("basalt_step"), size_of::<Step>());
+        assert_eq!(size("basalt_commit"), size_of::<Commit>());
+        assert_eq!(size("basalt_draft"), size_of::<Draft>());
         assert_eq!(size("basalt_output"), size_of::<Output>());
         assert_eq!(size("basalt_info"), size_of::<Info>());
         assert_eq!(size("basalt_stats"), size_of::<Stats>());
         assert_eq!(size("basalt_layer_time"), size_of::<LayerTime>());
-        assert_eq!(header.matches("static_assert(sizeof(").count(), 9);
+        assert_eq!(header.matches("static_assert(sizeof(").count(), 15);
         assert!(header.contains(&format!("BASALT_ABI_VERSION {ABI_VERSION}u")));
     }
 
     #[test]
     fn padding_is_where_we_expect() {
-        assert_eq!(offset_of!(Config, vram_budget), 72);
-        assert_eq!(offset_of!(Step, sampling), 32);
+        assert_eq!(offset_of!(Config, vram_budget), 80);
+        assert_eq!(offset_of!(DraftConfig, targets), 56);
+        assert_eq!(offset_of!(Pick, sampling), 8);
         assert_eq!(offset_of!(Info, vram_used), 320);
     }
 }

@@ -7,6 +7,6 @@ pub mod machine;
 pub mod plan;
 
 pub use calibrate::{Calibration, Sample};
-pub use layout::Sizes;
+pub use layout::{Shape, Sizes};
 pub use machine::{Budget, Machine, Reserve};
 pub use plan::{Place, Plan, Region, Request, plan};

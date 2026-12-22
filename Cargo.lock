@@ -125,6 +125,7 @@ name = "basalt-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -175,6 +176,7 @@ dependencies = [
  "basalt-format",
  "basalt-plan",
  "basalt-text",
+ "proptest",
  "serde_json",
 ]
 

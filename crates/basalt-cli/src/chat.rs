@@ -3,9 +3,10 @@
 use crate::open::Open;
 use basalt_core::{Error, Result};
 use basalt_engine::{Backend, Sampling};
-use basalt_sched::{Params, Runtime, Session, Stop, Summary};
+use basalt_sched::{Config, Event, Id, Params, Request, Runtime, Speculation, Stop};
 use basalt_text::channel::{Channel, Channels, Piece};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -53,6 +54,24 @@ pub struct Bench {
     prompts: PathBuf,
     #[arg(short = 'n', long, default_value_t = 64)]
     max_tokens: u32,
+    /// 同時に進めるリクエストの数
+    #[arg(short, long, default_value_t = 1)]
+    parallel: u32,
+    /// 使う質問の数。省略するとすべて
+    #[arg(long)]
+    count: Option<usize>,
+    /// 投機の方法
+    #[arg(long, value_enum, default_value_t = Spec::Auto)]
+    spec: Spec,
+    /// 投機ありのステップのトークン数を固定する
+    #[arg(long, value_name = "トークン数")]
+    width: Option<usize>,
+    /// 同じ書き出しの計算を使い回す
+    #[arg(long)]
+    reuse: bool,
+    /// 0 なら greedy
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f32,
     /// 質問の代わりに、指定したトークン数のステップを繰り返し、時間の変化を見る
     #[arg(long, value_name = "トークン数", value_parser = clap::value_parser!(u32).range(1..=64))]
     steps: Option<u32>,
@@ -62,6 +81,16 @@ pub struct Bench {
     /// 結果を書き出す JSON ファイル
     #[arg(short, long)]
     out: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Spec {
+    /// 使わない
+    Off,
+    /// 過去の文の繰り返しだけ
+    Ngram,
+    /// ドラフターと、過去の文の繰り返し
+    Auto,
 }
 
 fn encode(r: &Runtime, messages: &[Value], reasoning: Option<&str>) -> Result<Vec<u32>> {
@@ -78,7 +107,7 @@ fn encode(r: &Runtime, messages: &[Value], reasoning: Option<&str>) -> Result<Ve
 }
 
 pub fn run(a: Run) -> Result<()> {
-    let mut r = a.open.start()?;
+    let mut r = a.open.start(1, Config::default())?;
     let hint = r.prepared.file.index.sampling;
     let clock = SystemTime::now().duration_since(UNIX_EPOCH);
     let mut params = Params {
@@ -92,7 +121,6 @@ pub fn run(a: Run) -> Result<()> {
         },
         stops: r.tokenizer.stops().to_vec(),
     };
-    let mut session = Session::new();
     let mut messages = Vec::new();
     if let Some(s) = &a.system {
         messages.push(json!({"role": "system", "content": s}));
@@ -123,7 +151,7 @@ pub fn run(a: Run) -> Result<()> {
         };
         messages.push(json!({"role": "user", "content": text}));
         let prompt = encode(&r, &messages, a.reasoning.as_deref())?;
-        let answer = reply(&mut r, &mut session, &prompt, &params, !a.hide_reasoning)?;
+        let answer = reply(&mut r, prompt, &params, !a.hide_reasoning)?;
         messages.push(json!({"role": "assistant", "content": answer}));
         if one_shot {
             return Ok(());
@@ -133,13 +161,7 @@ pub fn run(a: Run) -> Result<()> {
 }
 
 /// 1 回分の返答を表示しながら生成し、利用者向けの本文を返す。
-fn reply(
-    r: &mut Runtime,
-    s: &mut Session,
-    prompt: &[u32],
-    p: &Params,
-    reasoning: bool,
-) -> Result<String> {
+fn reply(r: &mut Runtime, prompt: Vec<u32>, p: &Params, reasoning: bool) -> Result<String> {
     let color = std::io::stdout().is_terminal();
     let (mut decoder, mut channels) = (r.tokenizer.decoder(), Channels::default());
     let (mut now, mut answer, mut failed) = (Channel::Answer, String::new(), None);
@@ -171,7 +193,11 @@ fn reply(
     };
     let t0 = Instant::now();
     let mut first = None;
-    let sum = s.generate(&mut r.engine, prompt, p, &mut |o| {
+    let q = Request {
+        prompt,
+        params: p.clone(),
+    };
+    let sum = r.generate(q, &mut |o| {
         first.get_or_insert_with(Instant::now);
         match decoder.push(o.token) {
             Ok(t) => {
@@ -195,21 +221,16 @@ fn reply(
     let why = match sum.stop {
         Stop::MaxTokens => "、最大の長さで終了",
         Stop::Context => "、コンテキスト長で終了",
-        Stop::Token | Stop::Caller => "",
+        Stop::Token | Stop::Cancelled => "",
     };
     eprintln!(
         "[入力 {} トークン {:.1} 秒、生成 {} トークン {:.1} tok/s{why}]",
-        sum.prefilled,
+        sum.prompt - sum.reused,
         (first - t0).as_secs_f64(),
         sum.generated,
-        speed(&sum, first)
+        f64::from(sum.generated.saturating_sub(1)) / first.elapsed().as_secs_f64().max(1e-9)
     );
     Ok(answer)
-}
-
-/// 最初のトークンが出たあとの速度。
-fn speed(s: &Summary, first: Instant) -> f64 {
-    f64::from(s.generated.saturating_sub(1)) / first.elapsed().as_secs_f64().max(1e-9)
 }
 
 fn soak(r: &mut Runtime, t: u32, seconds: u64) -> Result<()> {
@@ -220,7 +241,7 @@ fn soak(r: &mut Runtime, t: u32, seconds: u64) -> Result<()> {
     while start.elapsed().as_secs() < seconds {
         let (begin, first, mut times) = (Instant::now(), r.engine.stats()?, Vec::new());
         while begin.elapsed().as_secs_f64() < 2.5 {
-            times.push(r.step(t)?);
+            times.push(r.time_once(t)?);
         }
         times.sort_by(f64::total_cmp);
         let s = r.engine.stats()?.since(&first);
@@ -242,88 +263,170 @@ fn soak(r: &mut Runtime, t: u32, seconds: u64) -> Result<()> {
     Ok(())
 }
 
+/// 測定した 1 リクエスト。
+struct Row {
+    kind: String,
+    tokens: Vec<u32>,
+    start: Instant,
+    first: Option<Instant>,
+    last: Instant,
+    prompt: u32,
+}
+
+impl Row {
+    fn ttft(&self) -> f64 {
+        (self.first.unwrap_or(self.last) - self.start).as_secs_f64()
+    }
+    /// 最初のトークンが出たあとの速度。
+    fn speed(&self) -> f64 {
+        let t = (self.last - self.first.unwrap_or(self.last)).as_secs_f64();
+        self.tokens.len().saturating_sub(1) as f64 / t.max(1e-9)
+    }
+}
+
 pub fn bench(a: Bench) -> Result<()> {
+    let config = Config {
+        speculation: match a.spec {
+            Spec::Off => Speculation::Off,
+            Spec::Ngram => Speculation::Ngram,
+            Spec::Auto => Speculation::Auto,
+        },
+        fixed_tokens: a.width,
+        reuse: a.reuse,
+        ..Config::default()
+    };
     if let Some(t) = a.steps {
-        return soak(&mut a.open.start()?, t, a.seconds);
+        return soak(&mut a.open.start(a.parallel, config)?, t, a.seconds);
     }
     let text = std::fs::read(&a.prompts).map_err(|e| Error::io(a.prompts.display(), e))?;
-    let prompts: Vec<Value> = serde_json::from_slice(&text)
+    let mut prompts: Vec<Value> = serde_json::from_slice(&text)
         .map_err(|e| Error::format(format!("{}: {e}", a.prompts.display())))?;
-    let mut r = a.open.start()?;
+    prompts.truncate(a.count.unwrap_or(usize::MAX));
+    let mut r = a.open.start(a.parallel, config)?;
     let params = Params {
         max_tokens: a.max_tokens,
-        sampling: Sampling::GREEDY,
+        sampling: Sampling {
+            temperature: a.temperature,
+            seed: 1,
+            ..Sampling::GREEDY
+        },
         stops: r.tokenizer.stops().to_vec(),
     };
-    let warm = encode(
-        &r,
-        &[json!({"role": "user", "content": "こんにちは"})],
-        Some("low"),
-    )?;
-    Session::new().generate(
-        &mut r.engine,
-        &warm,
-        &Params {
-            max_tokens: 12,
-            ..params.clone()
-        },
-        &mut |_| ControlFlow::Continue(()),
-    )?;
-    println!("質問   入力   最初のトークン  生成   速度");
+    let ask = |r: &Runtime, text: &Value, max_tokens: u32| -> Result<Request> {
+        let message = json!({"role": "user", "content": text});
+        Ok(Request {
+            prompt: encode(r, &[message], Some("low"))?,
+            params: Params {
+                max_tokens,
+                ..params.clone()
+            },
+        })
+    };
+    let warm = ask(&r, &"こんにちは".into(), 12)?;
+    r.generate(warm, &mut |_| ControlFlow::Continue(()))?;
     let peak = r.engine.info()?.pcie_peak;
-    let mut rows = Vec::new();
-    let (mut rate, mut ttft) = (0.0, 0.0);
-    let start = r.engine.stats()?;
+    let (start, before) = (r.engine.stats()?, r.sched.counters());
+    let (mut rows, mut index): (Vec<Row>, HashMap<Id, usize>) = Default::default();
+    let mut left = prompts.iter();
     let wall = Instant::now();
-    for p in &prompts {
-        let q = encode(
-            &r,
-            &[json!({"role": "user", "content": p["text"]})],
-            Some("low"),
-        )?;
-        let (t0, mut first, mut out) = (Instant::now(), None, Vec::new());
-        // 質問ごとに新しい会話として始め、前の質問と共通する部分も計算し直す
-        let s = Session::new().generate(&mut r.engine, &q, &params, &mut |o| {
-            first.get_or_insert_with(Instant::now);
-            out.push(o.token);
-            ControlFlow::Continue(())
-        })?;
-        let first = first.unwrap_or(t0);
-        let (tok_s, wait) = (speed(&s, first), (first - t0).as_secs_f64());
-        let kind = p["kind"].as_str().unwrap_or("?");
-        println!(
-            "{kind:<6} {:<6} {wait:6.2} 秒       {:<6} {tok_s:.2} tok/s",
-            s.prefilled, s.generated
-        );
-        rate += tok_s;
-        ttft += wait;
-        rows.push(json!({"kind": kind, "prompt": s.prefilled, "tokens": s.generated, "ttft_s": wait, "tok_s": tok_s,
-            "text": r.tokenizer.decode(&out)?}));
+    loop {
+        // 1 つ終わるたびに、次の質問を始める
+        while r.sched.active() + r.sched.waiting() < a.parallel as usize {
+            let Some(p) = left.next() else { break };
+            let id = r.sched.submit(ask(&r, &p["text"], a.max_tokens)?)?;
+            let now = Instant::now();
+            index.insert(id, rows.len());
+            rows.push(Row {
+                kind: p["kind"].as_str().unwrap_or("?").into(),
+                tokens: Vec::new(),
+                start: now,
+                first: None,
+                last: now,
+                prompt: 0,
+            });
+        }
+        if r.sched.is_idle() {
+            break;
+        }
+        for e in r.step()? {
+            match e {
+                Event::Token { id, output } => {
+                    let row = &mut rows[index[&id]];
+                    row.last = Instant::now();
+                    row.first.get_or_insert(row.last);
+                    row.tokens.push(output.token);
+                }
+                Event::Done { id, summary } => {
+                    let row = &mut rows[index[&id]];
+                    row.prompt = summary.prompt - summary.reused;
+                    println!(
+                        "{:<6} 入力 {:<4} 最初のトークン {:5.2} 秒  生成 {:<4} {:5.2} tok/s",
+                        row.kind,
+                        row.prompt,
+                        row.ttft(),
+                        row.tokens.len(),
+                        row.speed()
+                    );
+                }
+            }
+        }
+        for l in r.take_log() {
+            println!("({:.0} 秒)", wall.elapsed().as_secs_f64());
+            println!("  {l}");
+        }
     }
     let wall = wall.elapsed().as_secs_f64();
-    let s = r.engine.stats()?.since(&start);
-    let (n, sec) = (prompts.len() as f64, s.step_ns as f64 / 1e9);
-    let total: f64 = rows.iter().filter_map(|r| r["tokens"].as_f64()).sum();
+    let (s, c) = (r.engine.stats()?.since(&start), r.sched.counters());
+    let n = rows.len().max(1) as f64;
+    let (mean, turns) = (
+        rows.iter().map(Row::speed).sum::<f64>() / n,
+        (c.turns - before.turns).max(1) as f64,
+    );
+    let ttft = rows.iter().map(Row::ttft).sum::<f64>() / n;
+    let total = rows.iter().map(|r| r.tokens.len()).sum::<usize>() as f64;
+    let per_step = (c.generated - before.generated) as f64 / turns;
+    if let Some(t) = &r.sched.tuner {
+        println!(
+            "\n転送する FFN は最後に {} 層、変更 {} 回",
+            t.streamed(),
+            t.changes
+        );
+    }
     let gb = |b: u64, ns: u64| b as f64 / ns.max(1) as f64;
+    let steps = s.steps.max(1) as f64;
     println!(
-        "\n平均 {:.2} tok/s、最初のトークン {:.2} 秒、入力処理を含む全体 {:.2} tok/s",
-        rate / n,
-        ttft / n,
+        "1 リクエストの平均 {mean:.2} tok/s、最初のトークン {ttft:.2} 秒、入力処理を含む全体 {:.2} tok/s",
         total / wall
+    );
+    println!(
+        "1 ステップで進むトークン {per_step:.2}、計算したトークン {:.1}、ステップ {:.0} ms、ドラフト {:.1} ms",
+        s.tokens as f64 / steps,
+        s.step_ns as f64 / steps / 1e6,
+        s.draft_ns as f64 / steps / 1e6
     );
     println!(
         "RAM 側 {:.1} GB/s(内蔵 GPU {:.0}%)、PCIe {:.1} GB/s(利用率 {:.0}%)、GPU 稼働 {:.0}%、Tier 3 ヒット率 {:.0}%",
         gb(s.ram_bytes, s.ram_ns),
         s.igpu_bytes as f64 / s.ram_bytes.max(1) as f64 * 100.0,
-        s.copy_bytes as f64 / sec / 1e9,
+        gb(s.copy_bytes, s.step_ns + s.draft_ns),
         s.pcie_utilization(peak) * 100.0,
         s.gpu_utilization() * 100.0,
         s.tier3_hit_rate() * 100.0
     );
     if let Some(p) = &a.out {
-        let v = json!({"concurrency": 1, "max_tokens": a.max_tokens, "request_tok_s_mean": rate / n, "ttft_s_mean": ttft / n,
-            "total_tok_s_wall": total / wall, "ram_side_gb_s": gb(s.ram_bytes, s.ram_ns), "pcie_utilization": s.pcie_utilization(peak),
-            "gpu_utilization": s.gpu_utilization(), "tier3_hit_rate": s.tier3_hit_rate(), "requests": rows});
+        let requests = rows
+            .iter()
+            .map(|q| {
+                Ok(json!({"kind": q.kind, "prompt": q.prompt, "tokens": q.tokens.len(), "ttft_s": q.ttft(),
+                    "tok_s": q.speed(), "text": r.tokenizer.decode(&q.tokens)?}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let v = json!({"concurrency": a.parallel, "max_tokens": a.max_tokens, "request_tok_s_mean": mean,
+            "ttft_s_mean": ttft, "total_tok_s_wall": total / wall, "tokens_per_step_mean": per_step,
+            "step_ms": s.step_ns as f64 / steps / 1e6, "draft_ms": s.draft_ns as f64 / steps / 1e6,
+            "computed_per_step": s.tokens as f64 / steps, "ram_side_gb_s": gb(s.ram_bytes, s.ram_ns),
+            "pcie_utilization": s.pcie_utilization(peak), "gpu_utilization": s.gpu_utilization(),
+            "tier3_hit_rate": s.tier3_hit_rate(), "requests": requests});
         let v = serde_json::to_vec_pretty(&v).map_err(|e| Error::invalid(e.to_string()))?;
         std::fs::write(p, v).map_err(|e| Error::io(p.display(), e))?;
     }

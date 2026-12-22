@@ -33,7 +33,7 @@ pub enum Region {
     AllInVram,
     /// ρ_tier2 ≤ ρ < 1。FFN の一部が RAM にある。
     Offload,
-    /// ρ < ρ_tier2。Attention の一部も RAM に置く。実行は Phase 2 で対応する。
+    /// ρ < ρ_tier2。Attention の一部も RAM に置き、使うたびに GPU へ送る。
     LowVram,
 }
 
@@ -41,8 +41,10 @@ pub enum Region {
 pub struct Request {
     /// 速度を最適にするトークン数。
     pub tokens: f64,
+    /// 生成 1 ステップあたりの、入力処理のステップの数。
+    pub prefill: f64,
     pub draft: bool,
-    /// 転送する層数。`None` ならコストモデルで選ぶ。
+    /// 転送する層数。`None` ならコストモデルで選び、実行中も調整する。
     pub streamed: Option<u32>,
     /// CUDA 用に固定してよい RAM の上限。
     pub pinned_limit: u64,
@@ -52,6 +54,7 @@ impl Default for Request {
     fn default() -> Self {
         Self {
             tokens: 1.0,
+            prefill: 1.0 / PREFILL,
             draft: false,
             streamed: None,
             // 2.6 GB まで固定しても速度が落ちないことを実測した(docs/DESIGN.md 3.1)。3.4 GB も動作を確認済み
@@ -68,8 +71,14 @@ pub struct Plan {
     /// Attention と出力ヘッド ÷ 毎ステップ読む重み。
     pub rho_tier2: f64,
     pub layers: Vec<Place>,
-    /// RAM に置く Attention の層数(LowVram のときだけ 0 より大きい)。
-    pub attn_in_ram: u32,
+    /// Attention の重みを RAM に置き、使うたびに送る層(LowVram のときだけ)。
+    pub attn_streamed: Vec<bool>,
+    /// 実行中に、転送と RAM 側のどちらにもできる層。重みを両方の並びで置く。
+    pub movable: Vec<bool>,
+    /// VRAM に常駐する層の重みを、RAM にも置くか。置いてあれば、実行中に VRAM を減らせる。
+    pub backed: bool,
+    /// 固定メモリに置く FFN。いま転送していない写しも含む。
+    pub pinned_pool: u64,
     pub draft: bool,
     pub vram: VramUse,
     pub ram: RamUse,
@@ -100,12 +109,15 @@ pub struct RamUse {
     pub embedding: u64,
     pub pinned: u64,
     pub shared: u64,
+    /// GPU へ送る Attention。
     pub attn: u64,
+    /// 担当を変えるための写し。
+    pub spare: u64,
 }
 
 impl RamUse {
     pub fn total(&self) -> u64 {
-        self.embedding + self.pinned + self.shared + self.attn
+        self.embedding + self.pinned + self.shared + self.attn + self.spare
     }
 }
 
@@ -114,19 +126,40 @@ impl Plan {
         self.layers.iter().filter(|&&x| x == p).count() as u32
     }
 
-    /// 今の計算エンジンで動かせる計画かを確かめる。
-    pub fn check_runnable(&self) -> Result<()> {
-        if self.region == Region::LowVram {
-            let need = self.vram.total() - self.vram.tier3 + self.ram.attn;
-            return Err(Error::Shortage(vec![Shortage {
-                what: "VRAM(Attention と出力ヘッドを置く最小の枠)",
-                required: need,
-                available: self.budget.vram,
-            }]));
+    pub fn attn_in_ram(&self) -> u32 {
+        self.attn_streamed.iter().filter(|&&x| x).count() as u32
+    }
+
+    /// 転送する層を `streamed` 層にしたときの担当。`movable` の層だけを、間隔をそろえて使う。
+    pub fn rebalanced(&self, streamed: u32) -> Vec<Place> {
+        let mut v = self.layers.clone();
+        let pool: Vec<usize> = (0..v.len()).filter(|&l| self.movable[l]).collect();
+        let n = (streamed as usize).min(pool.len());
+        pool.iter().for_each(|&l| v[l] = Place::Ram);
+        for i in 0..n {
+            v[pool[(2 * i + 1) * pool.len() / (2 * n)]] = Place::Streamed;
         }
-        Ok(())
+        v
+    }
+
+    /// 層ごとに、重みを置いておく場所。1 << 担当 のビットで表す。
+    pub fn copies(&self) -> Vec<u32> {
+        let bit = |p: Place| 1 << p as u32;
+        let both = bit(Place::Streamed) | bit(Place::Ram);
+        let of = |(l, &p): (usize, &Place)| match p {
+            _ if self.movable[l] => both,
+            Place::Resident if self.backed => bit(p) | bit(Place::Ram),
+            _ => bit(p),
+        };
+        self.layers.iter().enumerate().map(of).collect()
     }
 }
+
+/// 入力処理のステップのトークン数。
+const PREFILL: f64 = 64.0;
+
+/// 実行中に増やせる、転送する層の数。
+const SPARE_STREAMS: u32 = 12;
 
 /// 計画を立てる。ドラフターが入らなければ外して計算し直す。
 pub fn plan(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
@@ -147,12 +180,13 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     let kv_and_work = s.kv + s.work;
     let draft = if r.draft { s.draft } else { 0 };
     let base = kv_and_work + draft + s.head;
-    let ring = |streamed: u32| {
-        if streamed > 0 {
-            RING_SLOTS * s.ffn_layer
-        } else {
-            0
-        }
+    let ring = |streamed: u32, attn: u32| {
+        let slot = match (streamed, attn) {
+            (0, 0) => 0,
+            (0, _) => s.attn_layer,
+            _ => s.ffn_layer,
+        };
+        RING_SLOTS * slot
     };
 
     // 出力ヘッドと KV は必ず VRAM に置く
@@ -163,7 +197,20 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             available: b.vram,
         }]));
     }
-    let attn_fit = u32::try_from((b.vram - base) / s.attn_layer.max(1)).map_or(n, |f| f.min(n));
+    let fit = |free: u64| u32::try_from(free / s.attn_layer.max(1)).map_or(n, |f| f.min(n));
+    let mut attn_fit = fit(b.vram - base);
+    if attn_fit < n {
+        // 送り先の分だけ、常駐できる Attention が減る
+        let need = base + ring(0, 1);
+        if need > b.vram {
+            return Err(Error::Shortage(vec![Shortage {
+                what: "VRAM(KV キャッシュ、作業領域、出力ヘッド、転送用の最小の枠)",
+                required: need,
+                available: b.vram,
+            }]));
+        }
+        attn_fit = fit(b.vram - need);
+    }
     let attn_in_ram = n - attn_fit;
     let tier2 = s.head + u64::from(attn_fit) * s.attn_layer;
     let free = b.vram - base - u64::from(attn_fit) * s.attn_layer;
@@ -173,7 +220,8 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         if streamed > 0 && attn_in_ram > 0 {
             return None;
         }
-        let left = free.checked_sub(ring(streamed))?;
+        let ring = ring(streamed, attn_in_ram);
+        let left = free.checked_sub(ring)?;
         let fit = if attn_in_ram > 0 {
             0
         } else {
@@ -182,17 +230,19 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         let resident = u32::try_from(fit).map_or(n, |f| f.min(n - streamed));
         let in_ram = n - streamed - resident;
         let pinned = u64::from(streamed) * s.ffn_layer;
-        if pinned > r.pinned_limit {
+        let attn = u64::from(attn_in_ram) * s.attn_layer;
+        if pinned + attn > r.pinned_limit {
             return None;
         }
         let ram = RamUse {
             embedding: s.embedding,
             pinned,
             shared: u64::from(in_ram) * s.ffn_layer,
-            attn: u64::from(attn_in_ram) * s.attn_layer,
+            attn,
+            spare: 0,
         };
         let predicted = cal
-            .predict(ram.shared + ram.attn, pinned, resident + streamed, r.tokens)
+            .predict(ram.shared, pinned + attn, resident + streamed, r.tokens)
             .ok()?;
         let weights = s.weights() as f64;
         let region = match (attn_in_ram, streamed + in_ram) {
@@ -202,14 +252,17 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         };
         Some(Plan {
             region,
-            rho: (b.vram - kv_and_work - draft - ring(streamed)) as f64 / weights,
+            rho: (b.vram - kv_and_work - draft - ring) as f64 / weights,
             rho_tier2: s.tier2() as f64 / weights,
             layers: spread(n, resident, streamed),
-            attn_in_ram,
+            attn_streamed: spaced(n, attn_in_ram),
+            movable: vec![false; n as usize],
+            backed: false,
+            pinned_pool: pinned,
             draft: r.draft,
             vram: VramUse {
                 kv_and_work,
-                ring: ring(streamed),
+                ring,
                 draft,
                 tier2,
                 tier3: u64::from(resident) * s.ffn_layer,
@@ -220,20 +273,36 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             notes: Vec::new(),
         })
     };
-    let none = candidate(0).ok_or_else(|| Error::invalid("コストモデルの係数"))?;
-    let best = match r.streamed {
+    let none = candidate(0).ok_or_else(|| {
+        Error::invalid("固定メモリの上限か、コストモデルの係数(Attention を RAM に置けません)")
+    })?;
+    let mut best = match r.streamed {
         Some(k) => candidate(k.min(n)).ok_or_else(|| {
             Error::invalid(format!("{k} 層の転送(VRAM か固定メモリの上限を超えます)"))
         })?,
         // RAM に置く層がなければ、送る必要もない
         None if none.region == Region::AllInVram => none,
-        None => (1..=n).map_while(candidate).fold(none, |a, b| {
-            if b.predicted.step_s < a.predicted.step_s {
-                b
-            } else {
-                a
-            }
-        }),
+        None => {
+            // 入力処理では、転送する層を増やせる。転送用の枠があるときの、最も速い分担で見込む
+            let score = |p: &Plan| {
+                let (all, resident) = (n - p.count(Place::Resident), p.count(Place::Resident));
+                let time = |k: u32| {
+                    let ram = u64::from(all - k) * s.ffn_layer;
+                    let sent = u64::from(k) * s.ffn_layer + p.ram.attn;
+                    let t = cal.predict(ram, sent, resident + k, PREFILL);
+                    t.map_or(f64::MAX, |t| t.step_s)
+                };
+                let most = if p.vram.ring > 0 { all } else { 0 };
+                let fill = (0..=most).map(time).fold(f64::MAX, f64::min);
+                p.predicted.step_s + r.prefill * fill
+            };
+            (1..=n).map_while(candidate).fold(
+                none,
+                |a, b| {
+                    if score(&b) < score(&a) { b } else { a }
+                },
+            )
+        }
     };
     if best.ram.total() > b.ram {
         return Err(Error::Shortage(vec![Shortage {
@@ -242,7 +311,40 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
             available: b.ram,
         }]));
     }
+    if r.streamed.is_none() {
+        spare(&mut best, s, b, r);
+    }
     Ok(best)
+}
+
+/// RAM の余りに、担当を変えるための写しを置く。
+fn spare(p: &mut Plan, s: &Sizes, b: Budget, r: Request) {
+    let (streamed, resident) = (p.count(Place::Streamed), p.count(Place::Resident));
+    let left = |p: &Plan| (b.ram - p.ram.total()) / s.ffn_layer.max(1);
+    // 転送を 1 層増やすごとに、固定メモリの写しが 1 つ増える。転送の層には、RAM 側の写しも要る
+    let pinned = r.pinned_limit.saturating_sub(p.ram.pinned + p.ram.attn) / s.ffn_layer.max(1);
+    let more = left(p).saturating_sub(streamed.into()).min(pinned);
+    let more = (more as u32).min(SPARE_STREAMS).min(p.count(Place::Ram));
+    if streamed > 0 && more > 0 {
+        let pool = streamed + more;
+        p.layers = spread(s.n_layer, resident, pool);
+        p.movable = p.layers.iter().map(|&x| x == Place::Streamed).collect();
+        p.layers = p.rebalanced(streamed);
+        p.ram.spare += u64::from(pool) * s.ffn_layer;
+        // 増やしうる分も、固定メモリとして確保する
+        p.pinned_pool = u64::from(pool) * s.ffn_layer;
+    }
+    if resident > 0 && u64::from(resident) <= left(p) {
+        p.backed = true;
+        p.ram.spare += u64::from(resident) * s.ffn_layer;
+    }
+}
+
+/// n 層のうち、等間隔に選んだ k 層。
+fn spaced(n: u32, k: u32) -> Vec<bool> {
+    let mut v = vec![false; n as usize];
+    (0..k).for_each(|i| v[((2 * i + 1) * n / (2 * k)) as usize] = true);
+    v
 }
 
 /// 3 種類の担当を等間隔に混ぜる。RAM 側の計算中に、次の転送を進められる。
@@ -294,12 +396,27 @@ mod tests {
 
     #[test]
     fn three_regions() {
-        let r = Request::default();
+        let r = Request {
+            tokens: 16.0,
+            ..Request::default()
+        };
         let p = run(budget(7 * GB, 20 * GB), r).unwrap();
         assert_eq!(p.region, Region::Offload);
         assert!(p.rho > p.rho_tier2 && p.rho < 1.0, "{p:?}");
         assert!(p.count(Place::Streamed) > 0);
-        p.check_runnable().unwrap();
+        // 転送する層は実行中に増減でき、常駐する層にも写しがある
+        assert!(p.backed);
+        let most = p.movable.iter().filter(|&&m| m).count() as u32;
+        for k in 0..=most + 2 {
+            let v = p.rebalanced(k);
+            let count = |p| v.iter().filter(|&&x| x == p).count() as u32;
+            assert_eq!(count(Place::Streamed), k.min(most));
+            assert_eq!(count(Place::Resident), p.count(Place::Resident));
+            for (l, c) in p.copies().into_iter().enumerate() {
+                assert!(c >> v[l] as u32 & 1 == 1, "層 {l} の写しがない");
+            }
+        }
+        assert_eq!(p.rebalanced(p.count(Place::Streamed)), p.layers);
 
         let p = run(budget(20 * GB, 20 * GB), r).unwrap();
         assert_eq!(
@@ -310,8 +427,8 @@ mod tests {
 
         let p = run(budget(2 * GB, 20 * GB), r).unwrap();
         assert_eq!(p.region, Region::LowVram);
-        assert!(p.rho < p.rho_tier2 && p.attn_in_ram > 0);
-        assert!(matches!(p.check_runnable(), Err(Error::Shortage(s)) if s[0].missing() > 0));
+        assert!(p.rho < p.rho_tier2 && p.attn_in_ram() > 0);
+        assert_eq!(p.vram.ring, 2 * muse().attn_layer);
     }
 
     #[test]
@@ -371,7 +488,11 @@ mod tests {
                 Ok(p) => {
                     prop_assert!(p.vram.total() <= b.vram);
                     prop_assert!(p.ram.total() <= b.ram);
-                    prop_assert!(p.ram.pinned <= r.pinned_limit);
+                    prop_assert!(p.pinned_pool + p.ram.attn <= r.pinned_limit);
+                    let copies: u32 = p.copies().iter().map(|c| c.count_ones()).sum();
+                    prop_assert_eq!(p.vram.tier3 + p.ram.pinned + p.ram.shared + p.ram.spare, u64::from(copies) * s.ffn_layer);
+                    let pinned = p.copies().iter().filter(|&&c| c >> Place::Streamed as u32 & 1 == 1).count();
+                    prop_assert_eq!(p.pinned_pool, pinned as u64 * s.ffn_layer);
                     prop_assert_eq!(p.layers.len(), n as usize);
                     prop_assert_eq!(p.vram.tier3, u64::from(p.count(Place::Resident)) * s.ffn_layer);
                     let ffn = p.vram.tier3 + p.ram.pinned + p.ram.shared;
@@ -386,7 +507,8 @@ mod tests {
                     let again = plan(&s, b, r, &cal);
                     prop_assert!(!matches!(&again, Err(Error::Shortage(l)) if l[0].what == x.what), "{:?}", again);
                 }
-                Err(Error::Invalid(_)) => prop_assert!(streamed.is_some()),
+                // Attention だけで固定メモリの上限を超える場合もある
+                Err(Error::Invalid(_)) => prop_assert!(streamed.is_some() || u64::from(n) * s.attn_layer > r.pinned_limit),
                 Err(e) => prop_assert!(false, "{}", e),
             }
         }

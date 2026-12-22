@@ -4,45 +4,60 @@ pub mod ffi;
 pub mod mock;
 pub mod native;
 
-use basalt_core::Result;
-pub use ffi::{LayerTime, Output, Stats};
+use basalt_core::{Error, Result};
+pub use ffi::{LayerTime, NONE, Output, Pick, Sampling, Stats, Token};
 pub use mock::MockBackend;
 pub use native::{Native, NativeConfig};
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Sampling {
-    /// 0 なら最も確率の高いトークンを選ぶ。
-    pub temperature: f32,
-    /// 0 なら無効。
-    pub top_k: u32,
-    /// 1 なら無効。
-    pub top_p: f32,
-    /// 0 なら無効。
-    pub min_p: f32,
-    pub seed: u64,
-}
+/// KV を管理する単位(位置の数)。
+pub const KV_BLOCK: u32 = 256;
 
-impl Sampling {
-    pub const GREEDY: Self = Self {
-        temperature: 0.0,
-        top_k: 0,
-        top_p: 1.0,
-        min_p: 0.0,
-        seed: 0,
-    };
+/// 1 つの系列の、確定した KV。表の `i` 番目は、位置 `256 i` から始まるブロックの番号。
+///
+/// ローカル層の範囲から外れた位置は [`NONE`] でよい。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeqView<'a> {
+    pub global: &'a [u32],
+    pub local: &'a [u32],
+    /// 確定したトークン数。
+    pub length: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Step<'a> {
-    pub tokens: &'a [u32],
-    /// `tokens[0]` の位置。すでに計算した長さより手前なら、そこまで巻き戻す。
-    pub position: u32,
-    /// 次のトークンを選ぶ位置(`tokens` の添字、昇順)。
-    pub outputs: &'a [u32],
-    pub sampling: Sampling,
-    /// 抽選の前に [`Backend::set_mask`] を待つ。
-    pub masked: bool,
+    pub seqs: &'a [SeqView<'a>],
+    pub tokens: &'a [Token],
+    pub picks: &'a [Pick],
+    /// 1 以上なら、抽選の前に [`Backend::set_mask`] を待つ。
+    pub masks: u32,
     pub logits: bool,
+}
+
+/// 直前のステップのうち、採用したトークン。`seq.length` の位置から順に KV へ書く。
+#[derive(Debug, Clone, Copy)]
+pub struct Commit<'a> {
+    /// 書き込み先を含む表。`length` は書く前の長さ。
+    pub seq: SeqView<'a>,
+    /// トークンの添字。確定した列から続く 1 本の枝。
+    pub tokens: &'a [u32],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Draft<'a> {
+    pub seq: SeqView<'a>,
+    /// まだ本体に渡していない、確定済みの最後のトークン。
+    pub token: u32,
+}
+
+/// 1 つの系列の、続きの候補。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lattice {
+    pub top_k: usize,
+    /// [先の位置][候補]
+    pub ids: Vec<u32>,
+    /// [先の位置][前の候補][候補]。先頭の位置では、前の候補によらない。
+    pub scores: Vec<f32>,
 }
 
 /// 投入したステップの番号。
@@ -56,37 +71,61 @@ pub struct StepResult {
     pub logits: Vec<f32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftLimits {
+    /// 先読みする位置の数。
+    pub depth: u32,
+    pub top_k: u32,
+}
+
 /// 受け付けられる大きさ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub vocab: u32,
     pub context: u32,
     pub max_batch: u32,
-    pub max_outputs: u32,
-    /// ローカル層が見る範囲。0 ならローカル層がない。
+    pub max_picks: u32,
+    pub max_seqs: u32,
+    pub global_blocks: u32,
+    pub local_blocks: u32,
+    /// ローカル層(ドラフターを含む)が見る範囲。0 ならローカル層がない。
     pub window: u32,
+    pub draft: Option<DraftLimits>,
 }
 
 impl Limits {
-    /// `length` トークンを計算した状態から、`position` まで戻せるか。
-    ///
-    /// ローカル層の KV は `window + max_batch` 個の循環バッファなので、一周したあとは
-    /// `max_batch` 個より前の内容が上書きされている。先頭からのやり直しはいつでもできる。
-    pub fn can_rewind(&self, length: u32, position: u32) -> bool {
-        self.window == 0
-            || position == 0
-            || length <= self.window + self.max_batch
-            || length - position <= self.max_batch
+    /// 長さ `length` の系列の次のステップで、ローカル層がまだ使うブロックの最初の番号。
+    pub fn first_local(&self, length: u32) -> usize {
+        // ローカル層がなくても、次に書く位置のブロックは残す
+        ((length + 1).saturating_sub(self.window.max(1)) / KV_BLOCK) as usize
     }
 }
 
+/// 別のスレッドから、計算中のステップをやめさせる。
+pub trait Interrupt: Send + Sync {
+    /// 計算中のステップがなければ何もしない。
+    fn interrupt(&self);
+}
+
 /// 1 ステップずつ計算する装置。投入と完了待ちを分け、間に文法マスクを渡せる。
+///
+/// 系列の管理は呼び出し側が行い、装置はブロックの中身だけを持つ。ステップは KV を変えず、
+/// [`Backend::commit`] で採用したトークンだけを書く。
 pub trait Backend {
     fn limits(&self) -> Limits;
     fn submit(&mut self, step: &Step) -> Result<Ticket>;
-    /// 選んでよいトークンのビット列を渡す。長さは `vocab.div_ceil(32)`。
+    /// 選んでよいトークンのビット列を、マスクの番号順に続けて渡す。1 つの長さは `vocab.div_ceil(32)`。
     fn set_mask(&mut self, ticket: Ticket, bits: &[u32]) -> Result<()>;
+    /// 途中でやめた場合は [`Error::Cancelled`]。
     fn wait(&mut self, ticket: Ticket) -> Result<StepResult>;
+    /// 1 ステップに 1 度だけ、次の投入の前に呼ぶ。
+    fn commit(&mut self, ticket: Ticket, commits: &[Commit]) -> Result<()>;
+    fn draft(&mut self, drafts: &[Draft]) -> Result<Vec<Lattice>>;
+    /// (元, 先) のブロックを写す。
+    fn copy_blocks(&mut self, global: &[[u32; 2]], local: &[[u32; 2]]) -> Result<()>;
+    /// FFN の担当を変える。値は `basalt_plan::Place` と同じ。
+    fn set_places(&mut self, places: &[u32]) -> Result<()>;
+    fn interrupter(&self) -> Arc<dyn Interrupt>;
     fn stats(&self) -> Result<Stats>;
 
     fn run(&mut self, step: &Step) -> Result<StepResult> {
@@ -95,47 +134,85 @@ pub trait Backend {
     }
 }
 
+/// 長さ `length` までの表がそろっているかを確かめる。
+fn check_seq(s: &SeqView, length: u32, l: Limits) -> Result<()> {
+    let no = |m: &str| Err(Error::invalid(format!("系列の{m}")));
+    let n = length.div_ceil(KV_BLOCK) as usize;
+    if length > l.context {
+        return no(&format!("長さ {length}(上限 {})", l.context));
+    }
+    if s.global.len() < n || s.local.len() != s.global.len() {
+        return no("ブロックの表が短すぎます");
+    }
+    let first = l.first_local(s.length);
+    let global = s.global[..n].iter().all(|&b| b < l.global_blocks);
+    let local = s.local[..n]
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| b < l.local_blocks || (b == NONE && i < first));
+    if !global || !local {
+        return no("ブロックの番号");
+    }
+    Ok(())
+}
+
 /// 投入できるステップかを確かめる。どの実装でも同じ条件で断る。
-fn check(step: &Step, l: Limits, length: u32) -> Result<()> {
-    let no = |m: String| Err(basalt_core::Error::Invalid(m));
+fn check(step: &Step, l: Limits) -> Result<()> {
+    let no = |m: String| Err(Error::Invalid(m));
     let n = step.tokens.len();
     if n == 0 || n > l.max_batch as usize {
         return no(format!("1 ステップのトークン数 {n}(1〜{})", l.max_batch));
     }
-    if step.position > length {
-        return no(format!(
-            "位置 {} の前に、計算していないトークンがあります(計算済み {length})",
-            step.position
-        ));
+    if step.seqs.is_empty() || step.seqs.len() > l.max_seqs as usize {
+        return no(format!("系列の数 {}(1〜{})", step.seqs.len(), l.max_seqs));
     }
-    if !l.can_rewind(length, step.position) {
-        return no(format!(
-            "位置 {} まで戻せません(計算済み {length})。先頭から計算し直してください",
-            step.position
-        ));
+    for s in step.seqs {
+        check_seq(s, s.length, l)?;
     }
-    if step.position as usize + n > l.context as usize {
-        return no(format!("コンテキスト長 {} を超えます", l.context));
+    let mut position = Vec::with_capacity(n);
+    for (i, t) in step.tokens.iter().enumerate() {
+        if t.id >= l.vocab {
+            return no(format!("トークン {} は語彙の範囲外です", t.id));
+        }
+        let Some(s) = step.seqs.get(t.seq as usize) else {
+            return no(format!("系列の番号 {}", t.seq));
+        };
+        let p = match t.parent {
+            NONE => s.length,
+            p if (p as usize) < i && step.tokens[p as usize].seq == t.seq => {
+                position[p as usize] + 1
+            }
+            p => return no(format!("トークン {i} の親 {p}")),
+        };
+        if p >= l.context {
+            return no(format!("コンテキスト長 {} を超えます", l.context));
+        }
+        position.push(p);
     }
-    if let Some(t) = step.tokens.iter().find(|&&t| t >= l.vocab) {
-        return no(format!("トークン {t} は語彙の範囲外です"));
+    let ordered = step.picks.windows(2).all(|w| w[0].token < w[1].token);
+    let inside = step.picks.last().is_none_or(|p| (p.token as usize) < n);
+    if !ordered || !inside || step.picks.len() > l.max_picks as usize {
+        return no("次のトークンを選ぶ位置".into());
     }
-    let ordered = step.outputs.windows(2).all(|w| w[0] < w[1]);
-    let inside = step.outputs.last().is_none_or(|&o| (o as usize) < n);
-    if !ordered || !inside || step.outputs.len() > l.max_outputs as usize {
-        return no("ロジットを求める位置".into());
+    if step.masks as usize > step.picks.len() {
+        return no("マスクの数".into());
     }
-    let s = &step.sampling;
-    let ok = s.temperature >= 0.0
-        && s.temperature.is_finite()
-        && s.top_p > 0.0
-        && s.top_p <= 1.0
-        && (0.0..=1.0).contains(&s.min_p);
-    if !ok {
-        return no(format!(
-            "サンプリング設定(temperature {}、top_p {}、min_p {})",
-            s.temperature, s.top_p, s.min_p
-        ));
+    for p in step.picks {
+        let s = &p.sampling;
+        let ok = s.temperature >= 0.0
+            && s.temperature.is_finite()
+            && s.top_p > 0.0
+            && s.top_p <= 1.0
+            && (0.0..=1.0).contains(&s.min_p);
+        if !ok {
+            return no(format!(
+                "サンプリング設定(temperature {}、top_p {}、min_p {})",
+                s.temperature, s.top_p, s.min_p
+            ));
+        }
+        if p.mask != NONE && p.mask >= step.masks {
+            return no(format!("マスクの番号 {}", p.mask));
+        }
     }
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::meta::Meta;
-use crate::tensor::TensorKind;
+use crate::tensor::{DraftKind, TensorKind};
 use serde::{Deserialize, Serialize};
 
 /// 層ごとに変わる性質。
@@ -176,13 +176,31 @@ impl ModelConfig {
     }
 }
 
-/// DFlash-2 ドラフターの設定。推論は Phase 2 で実装する。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// DFlash-2 ドラフターの設定。
+///
+/// Phase 1 で変換した `.dnst` には一部の値がなく、0 になる。その場合はドラフターを使わずに動く。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DraftConfig {
     pub n_layer: u32,
     pub d_model: u32,
+    pub d_ff: u32,
+    pub n_head: u32,
+    pub n_kv_head: u32,
+    pub head_dim: u32,
+    pub vocab: u32,
+    /// 1 回に扱う位置の数。先頭は確定済みのトークン。
     pub block: u32,
+    /// 位置ごとの候補の数。
     pub top_k: u32,
+    /// 候補どうしの相性を求める表の幅。
+    pub rank: u32,
+    pub conv_kernel: u32,
+    pub conv_group: u32,
+    pub window: u32,
+    pub mask_token: u32,
+    pub rope_theta: f32,
+    pub norm_eps: f32,
     /// 中間特徴を受け取る本体の層。
     pub target_layers: Vec<u32>,
 }
@@ -193,29 +211,106 @@ impl DraftConfig {
         if arch != "dflash" {
             return Err(Error::unsupported(format!("ドラフターの構造 {arch}")));
         }
+        let n = |k: &str| m.u32(&format!("dflash.{k}"));
+        if n("attention.value_length")? != n("attention.key_length")? {
+            return Err(Error::unsupported(
+                "K と V でヘッドの次元が異なるドラフター",
+            ));
+        }
+        let vocab = match m.get("tokenizer.ggml.tokens") {
+            Some(crate::Value::Array(a)) => a.len() as u32,
+            _ => return Err(Error::format("ドラフターに語彙がありません")),
+        };
         Ok(Self {
-            n_layer: m.u32("dflash.block_count")?,
-            d_model: m.u32("dflash.embedding_length")?,
-            block: m.u32("dflash.block_size")?,
-            top_k: m.u32("dflash.selector_top_k")?,
+            n_layer: n("block_count")?,
+            d_model: n("embedding_length")?,
+            d_ff: n("feed_forward_length")?,
+            n_head: n("attention.head_count")?,
+            n_kv_head: n("attention.head_count_kv")?,
+            head_dim: n("attention.key_length")?,
+            vocab,
+            block: n("block_size")?,
+            top_k: n("selector_top_k")?,
+            rank: n("selector_rank")?,
+            conv_kernel: n("conv_kernel_size")?,
+            conv_group: n("conv_group_size")?,
+            window: n("attention.sliding_window")?,
+            mask_token: m.u32("tokenizer.ggml.mask_token_id")?,
+            rope_theta: m.f32("dflash.rope.freq_base")?,
+            norm_eps: m.f32("dflash.attention.layer_norm_rms_epsilon")?,
             target_layers: m.u32s("dflash.target_layers")?,
         })
     }
 
-    /// 本体と組み合わせられるかを確かめる。
+    /// 本体と組み合わせて計算できるかを確かめる。
     pub fn check_target(&self, c: &ModelConfig) -> Result<()> {
-        if self.d_model != c.d_model {
-            return Err(Error::unsupported(format!(
-                "ドラフターの次元 {} が本体の {} と異なる組み合わせ",
-                self.d_model, c.d_model
-            )));
+        let no = |m: String| Err(Error::Unsupported(m));
+        if self.rank == 0 || self.rope_theta <= 0.0 {
+            return no(
+                "古い形式で変換したドラフター。basalt convert で変換し直してください".into(),
+            );
+        }
+        for (what, a, b) in [
+            ("隠れ層の次元", self.d_model, c.d_model),
+            ("語彙数", self.vocab, c.vocab),
+            ("ヘッドの次元", self.head_dim, c.head_dim),
+        ] {
+            if a != b {
+                return no(format!(
+                    "ドラフターの{what} {a} が本体の {b} と異なる組み合わせ"
+                ));
+            }
         }
         if let Some(l) = self.target_layers.iter().find(|&&l| l >= c.n_layer()) {
-            return Err(Error::unsupported(format!(
+            return no(format!(
                 "ドラフターが、本体にない層 {l} を参照する組み合わせ"
-            )));
+            ));
         }
-        Ok(())
+        let ordered = self.target_layers.windows(2).all(|w| w[0] < w[1]);
+        let ok = ordered
+            && !self.target_layers.is_empty()
+            && (1..=64).contains(&self.n_layer)
+            && self.d_ff > 0
+            && self.d_ff.is_multiple_of(512)
+            && self.n_kv_head > 0
+            && self.n_head.is_multiple_of(4 * self.n_kv_head)
+            && (2..=64).contains(&self.block)
+            && (1..=64).contains(&self.top_k)
+            && self.rank.is_multiple_of(8)
+            && self.conv_kernel > 0
+            && self.conv_group > 0
+            && self.d_model.is_multiple_of(self.conv_group)
+            && self.window > 0
+            && self.mask_token < self.vocab
+            && self.norm_eps > 0.0;
+        if ok {
+            Ok(())
+        } else {
+            no(format!("ドラフターの設定 {self:?}"))
+        }
+    }
+
+    /// テンソルの (行数, 列数)。ベクトルは 1 行とする。
+    pub fn shape(&self, kind: DraftKind) -> (u32, u32) {
+        use DraftKind::*;
+        let (d, ff) = (self.d_model, self.d_ff);
+        let (q, kv) = (self.n_head * self.head_dim, self.n_kv_head * self.head_dim);
+        // 前後 2 回の畳み込みの係数
+        let taps = 2 * self.conv_kernel;
+        match kind {
+            OutputNorm | FeatureNorm | AttnNorm | FfnNorm => (1, d),
+            FeatureProj => (d, self.target_layers.len() as u32 * d),
+            SelectorHidden => (self.rank, d),
+            SelectorPrev | SelectorNext => (self.vocab, self.rank),
+            AttnQ => (q, d),
+            AttnK | AttnV => (kv, d),
+            AttnOutput => (d, q),
+            AttnQNorm | AttnKNorm => (1, self.head_dim),
+            FfnGate | FfnUp => (ff, d),
+            FfnDown => (d, ff),
+            AttnConvBase | FfnConvBase => (taps, d),
+            AttnConvProj | FfnConvProj => (taps * (d / self.conv_group), d),
+        }
     }
 }
 
@@ -328,12 +423,31 @@ pub(crate) mod tests {
         let d = |d_model, layer| DraftConfig {
             n_layer: 5,
             d_model,
+            d_ff: 19968,
+            n_head: 32,
+            n_kv_head: 8,
+            head_dim: 128,
+            vocab: 202048,
             block: 16,
             top_k: 16,
+            rank: 256,
+            conv_kernel: 2,
+            conv_group: 16,
+            window: 2048,
+            mask_token: 201818,
+            rope_theta: 5e5,
+            norm_eps: 1e-5,
             target_layers: vec![1, layer],
         };
         assert!(d(6656, 3).check_target(&c).is_ok());
         assert!(d(6656, 4).check_target(&c).is_err());
         assert!(d(4096, 3).check_target(&c).is_err());
+        assert!(d(6656, 1).check_target(&c).is_err());
+        assert_eq!(d(6656, 3).shape(DraftKind::AttnConvProj), (1664, 6656));
+        // Phase 1 の形式は、読めるがドラフターとしては使えない
+        let old = r#"{"n_layer":5,"d_model":6656,"block":16,"top_k":16,"target_layers":[2]}"#;
+        let old: DraftConfig = serde_json::from_str(old).unwrap();
+        let e = old.check_target(&c).unwrap_err().to_string();
+        assert!(e.contains("変換し直して"), "{e}");
     }
 }

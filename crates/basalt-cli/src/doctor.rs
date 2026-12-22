@@ -3,17 +3,17 @@
 use crate::open::{Open, start};
 use basalt_core::Result;
 use basalt_plan::{Place, Region, Reserve};
-use basalt_sched::{Prepared, Timing};
+use basalt_sched::{Config, Prepared, Timing};
 
 #[derive(clap::Args)]
 pub struct Doctor {
     #[command(flatten)]
     open: Open,
-    /// ドラフターも VRAM に置く計画にする
-    #[arg(long)]
-    draft: bool,
+    /// 同時に進めるリクエストの数
+    #[arg(short, long, default_value_t = 1)]
+    parallel: u32,
     /// 実際に読み込んで時間を測り、この PC の係数を保存する
-    #[arg(long, conflicts_with = "draft")]
+    #[arg(long)]
     calibrate: bool,
 }
 
@@ -39,10 +39,10 @@ pub fn doctor(a: Doctor) -> Result<()> {
     );
     let r = Reserve::default();
     println!("余裕枠    VRAM {}、RAM {}", mib(r.vram), mib(r.ram));
-    let p = Prepared::on(machine, &a.open.model, &a.open.options(a.draft))?;
+    let p = Prepared::on(machine, &a.open.model, &a.open.options(a.parallel))?;
     show(&p);
     if a.calibrate {
-        let mut r = start(p)?;
+        let mut r = start(p, Config::default())?;
         let i = r.engine.info()?;
         println!(
             "\nCPU {} スレッド({})、内蔵 GPU {}、PCIe {:.1} GB/s",
@@ -65,8 +65,6 @@ pub fn doctor(a: Doctor) -> Result<()> {
         println!("測り直した係数による予測:");
         timings(&r.calibrate()?);
         println!("次の起動から、測った係数で配置を決めます");
-    } else {
-        p.plan.check_runnable()?;
     }
     Ok(())
 }
@@ -90,7 +88,7 @@ fn show(p: &Prepared) {
         "\nモデル    {}({} 層、コンテキスト {} トークン)",
         p.file.index.name,
         m.n_layer(),
-        p.context
+        p.shape.context
     );
     let region = match plan.region {
         Region::AllInVram => "すべて VRAM に常駐",
@@ -127,7 +125,22 @@ fn show(p: &Prepared) {
         plan.count(Place::Ram),
         mib(ram.shared)
     );
-    println!("  入力の埋め込み {}", mib(ram.embedding));
+    if ram.attn > 0 {
+        println!(
+            "  転送する Attention {} 層 {}(固定メモリ)",
+            plan.attn_in_ram(),
+            mib(ram.attn)
+        );
+    }
+    println!("  入力の埋め込みと候補選択表 {}", mib(ram.embedding));
+    let s = &p.shape;
+    println!(
+        "KV        同時 {} 件、合計 {} トークンまで(グローバル {}、ローカル {} ブロック)",
+        s.sequences,
+        s.global_blocks * 256,
+        s.global_blocks,
+        s.local_blocks
+    );
     println!(
         "予測      1 トークンのステップ {:.0} ms({}係数)",
         plan.predicted.step_s * 1e3,
