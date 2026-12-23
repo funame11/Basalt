@@ -48,7 +48,7 @@ tools\package.ps1
 
 This builds for every supported GPU generation and creates `densil-windows-x64.zip` and its `.sha256` in `dist\`.
 
-To try installing from a local zip, set the environment variable `DENSIL_ZIP` to the zip's path and `DENSIL_HOME` to a test folder, then run `install.ps1`. This changes your user PATH, so restore it afterwards.
+To try installing from a local zip, set the environment variable `DENSIL_ZIP` to the zip's path and `DENSIL_HOME` to a test folder, then run `install.ps1` in PowerShell. This changes your user PATH, so restore it afterwards.
 
 If you add or remove a crate, regenerate `THIRD_PARTY.md` with `tools\licenses.py`.
 
