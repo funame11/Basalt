@@ -51,7 +51,7 @@ densil doctor <name>.dnst     # will it run on this PC, and where will the weigh
 |---|---|
 | Qwen3.5–3.8 dense models, Q4_K or higher | Supported. Only Qwen3.8 27B has been tested |
 | Muse Glimmer 1.5 INT4 | Supported |
-| Llama family and Qwen3 (Q4_K or Q6_K) | **Only if the whole model fits in VRAM. Not tested with real models.** No speculative decoding |
+| Llama family and Qwen3 (Q4_K or Q6_K) | Runs, but **not tested with real models.** No drafter is available for them |
 | MoE, image or audio input, quantization below 4-bit | Not supported |
 
 `--draft` takes a DFlash-2 drafter made for that exact model. A drafter for another model will not work.

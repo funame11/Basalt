@@ -1,4 +1,4 @@
-// ggml の Q4_K と Q6_K を使うモデル(Llama 系、Qwen3)。すべて VRAM に置く。
+// ggml の形式と、それが行列ごとに混ざるモデル(Llama 系、Qwen3)。
 #include "densil_abi.h"
 #include "blocks.hpp"
 #include "cpu.hpp"
@@ -100,32 +100,30 @@ struct Model {
     for (auto& x : h) x = mats.at({DENSIL_NO_LAYER, Output}).mul(ref::rms_norm(x, &vecs.at({DENSIL_NO_LAYER, OutputNorm}), 1e-6));
     return h;
   }
-  uint32_t features() const { return DENSIL_MODEL_BLOCK_WEIGHTS | (s.qwen ? DENSIL_MODEL_QK_NORM | DENSIL_MODEL_HALF_ROPE : 0); }
+  uint32_t features() const { return s.qwen ? DENSIL_MODEL_QK_NORM | DENSIL_MODEL_HALF_ROPE : 0; }
 };
 
-densil_status create(const Model& m, uint64_t vram, densil_engine** e, uint32_t place = DENSIL_PLACE_RESIDENT) {
-  const std::vector<densil_layer> ls(LAYERS, {place, 1u << place, DENSIL_PLACE_RESIDENT, 0, 1e6f});
+ref::Weights weights(const Model& m) {
+  ref::Weights w;
+  for (const auto& [id, b] : m.mats) w.add(id.first, id.second, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size());
+  for (const auto& [id, v] : m.vecs) w.add(id.first, id.second, DENSIL_ENC_F32, 1, v.size(), v.data(), v.size() * 4);
+  return w;
+}
+// places は層ごとの FFN の担当。G は常駐、S は転送、R は RAM。backed なら、常駐する層の重みを RAM にも置く
+densil_status create(const Model& m, const ref::Weights& w, uint64_t vram, densil_engine** e, const std::string& places = "GGG", bool igpu = false, bool backed = false) {
+  std::vector<densil_layer> ls;
+  for (char c : places) {
+    const uint32_t p = c == 'G' ? 0 : c == 'S' ? 1 : 2;
+    ls.push_back({p, 1u << p | (backed ? 4u : 0u), DENSIL_PLACE_RESIDENT, 0, 1e6f, 0});
+  }
   densil_config c{};
-  c.struct_size = sizeof c;
   c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = uint32_t(m.s.kv_heads), c.head_dim = HEAD_DIM, c.vocab = V;
-  c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 1, c.global_blocks = c.local_blocks = 3, c.threads = 4;
+  c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 1, c.global_blocks = c.local_blocks = 3, c.threads = 4, c.use_igpu = igpu;
   c.norm_eps = 1e-6f, c.post_norm_eps = 1e-6f, c.logit_scale = 1, c.features = m.features();
-  c.vram_budget = vram, c.layers = ls.data(), c.rope_factors = m.factors.empty() ? nullptr : m.factors.data();
-  return densil_engine_create(&c, e);
+  c.vram_budget = vram, c.pinned_budget = 1 << 26, c.layers = ls.data(), c.rope_factors = m.factors.empty() ? nullptr : m.factors.data();
+  return w.create(c, e);
 }
 void ok(densil_status s) { ASSERT_EQ(s, DENSIL_OK) << densil_last_error(); }
-densil_status put(densil_engine* e, Id id, uint32_t enc, size_t rows, size_t cols, const void* src, size_t n) {
-  const densil_tensor t{id.second, id.first, enc, uint32_t(rows), uint32_t(cols), 0, n};
-  void* dst;
-  if (const auto s = densil_tensor_begin(e, &t, &dst)) return s;
-  std::memcpy(dst, src, n);
-  return densil_tensor_commit(e);
-}
-void load(densil_engine* e, const Model& m) {
-  for (const auto& [id, b] : m.mats) ok(put(e, id, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size()));
-  for (const auto& [id, v] : m.vecs) ok(put(e, id, DENSIL_ENC_F32, 1, v.size(), v.data(), v.size() * 4));
-  ok(densil_engine_ready(e));
-}
 // counts の長さずつに分けて計算し、全位置のロジットを返す。
 ref::Vec run(densil_engine* e, const std::vector<uint32_t>& tokens, const std::vector<uint32_t>& counts) {
   const uint32_t blocks[] = {2, 0, 1};
@@ -190,23 +188,25 @@ TEST(Blocks, MatmulMatchesTheReference) {
   }
 }
 
-// Q4_K は、CPU と内蔵 GPU でも同じ結果になる。CPU の INT8 化は、32 要素ごとの和も GPU と同じ値にする。
+// CPU と内蔵 GPU でも同じ結果になる。CPU の INT8 化は、32 要素ごとの和も GPU と同じ値にする。
 TEST(Blocks, EveryDeviceMatchesTheReference) {
   std::mt19937 rng(9);
   const int rows = 128, cols = 4096 + 512, groups = cols / GROUP;
   Gpu g;
   Pool pool({0, 0});
-  const auto m = Blocks::random(Enc::Q4K, rows, cols, rng);
-  HostMem w(m.b.size());
-  std::memcpy(w.data(), m.b.data(), m.b.size());
   std::string why;
   const auto ig = Igpu::open(cols, why);
   if (!ig) std::printf("内蔵 GPU なし: %s\n", why.c_str());
+  for (const Enc enc : {Enc::Q4K, Enc::Q6K}) {
+  const auto m = Blocks::random(enc, rows, cols, rng);
+  HostMem w(Mat::bytes(rows, cols, ram_form(enc)));
+  const Mat open = Mat::at(w.data(), rows, cols, ram_form(enc));
+  to_ram_layout(m.raw(), 0, 50, open), to_ram_layout(m.raw(), 50, rows, open);
   const int wid = ig ? ig->share(w.data(), w.size()) : 0;
   // GPU 用の並びへは、離れた行へ分けて書いても同じになる
-  const Mat d = Mat::at(g.alloc(m.b.size()), rows, cols, Enc::Q4K);
-  g.upload_matrix(Mat::at(w.data() + 64 * groups * m.size(), 64, cols, Enc::Q4K), d, 64, pool);
-  g.upload_matrix(Mat::at(w.data(), 64, cols, Enc::Q4K), d, 0, pool);
+  const Mat d = Mat::at(g.alloc(m.b.size()), rows, cols, enc);
+  g.upload_matrix(Mat::at(m.raw().codes + 64 * groups * m.size(), 64, cols, enc), d, 64, pool);
+  g.upload_matrix(Mat::at(m.raw().codes, 64, cols, enc), d, 0, pool);
   for (int T = 1; T <= 64; T += T < 18 ? 1 : 23) {
     std::normal_distribution<float> n;
     const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8), tmp = g.share<float>(1);
@@ -236,15 +236,16 @@ TEST(Blocks, EveryDeviceMatchesTheReference) {
     for (bool vnni : {false, true}) {
       if (vnni && !cpu_has_vnni()) continue;
       const Act c{q.host, sum.host, scale.host, sub.host};
-      cpu_matmul(m.raw(), 0, 61, T, c, out.host, vnni);
-      cpu_matmul(m.raw(), 61, rows, T, c, out.host, vnni);
+      cpu_matmul(open, 0, 61, T, c, out.host, vnni);
+      cpu_matmul(open, 61, rows, T, c, out.host, vnni);
       check(vnni ? "CPU(VNNI)" : "CPU");
     }
     if (!ig) continue;
-    const Igpu::Input in{ig->share(q.host, size_t(cols) * T), ig->share(sub.host, size_t(groups) * T * 32), ig->share(scale.host, (size_t(groups) * T + 8) * 4), groups, T, Enc::Q4K};
-    ig->submit(in, {{wid, 0, rows, 0, ig->share(out.host, size_t(rows) * T * 4)}});
+    const Igpu::Input in{ig->share(q.host, size_t(cols) * T), -1, ig->share(sub.host, size_t(groups) * T * 32), ig->share(scale.host, (size_t(groups) * T + 8) * 4), groups, T};
+    ig->submit(in, {{wid, 0, rows, 0, ig->share(out.host, size_t(rows) * T * 4), open.enc}});
     ig->wait();
     check("内蔵 GPU");
+  }
   }
 }
 
@@ -270,8 +271,9 @@ TEST(Blocks, ModelsMatchTheReference) {
   for (const Shape s : {Shape{true, 1}, Shape{false, 2}, Shape{false, 4}}) {
     const Model m(s);
     densil_engine* e = nullptr;
-    ASSERT_EQ(create(m, 1 << 28, &e), DENSIL_OK) << densil_last_error();
-    load(e, m);
+    const auto w = weights(m);
+    ASSERT_EQ(create(m, w, 1 << 28, &e), DENSIL_OK) << densil_last_error();
+    ok(w.load(e));
     const auto got = run(e, t, {16, 1, 7}), other = run(e, t, {32, 3});
     EXPECT_EQ(std::memcmp(got.data(), other.data(), got.size() * 4), 0);
     densil_engine_destroy(e);
@@ -289,17 +291,64 @@ TEST(Blocks, ModelsMatchTheReference) {
   for (double e : errors) EXPECT_LT(e, 2 * floor);
 }
 
-TEST(Blocks, RefusesWhatDoesNotFit) {
+// 形式が混ざっていても、担当を変えても、実行中に層を動かしても、結果はビット単位で同じ。
+TEST(Blocks, PlacementDoesNotChangeTheResult) {
+  std::mt19937 rng(4);
+  std::vector<uint32_t> t(120);
+  for (auto& x : t) x = rng() % V;
+  const Model m({true, 1});
+  const auto w = weights(m);
+  ref::Vec want;
+  for (const char* places : {"GGG", "RRR", "SSS", "RSG"})
+    for (const bool igpu : {false, true}) {
+      densil_engine* e = nullptr;
+      ASSERT_EQ(create(m, w, 1 << 28, &e, places, igpu, true), DENSIL_OK) << densil_last_error();
+      ok(w.load(e));
+      const auto got = run(e, t, {16, 1, 7});
+      if (want.empty()) want = got;
+      EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * 4), 0) << places << " 内蔵 GPU " << igpu;
+      std::vector<uint32_t> back, out(LAYERS, DENSIL_PLACE_RAM);
+      for (const char* p = places; *p; ++p) back.push_back(*p == 'G' ? 0 : *p == 'S' ? 1 : 2);
+      densil_info before, after;
+      ok(densil_engine_info(e, &before));
+      for (const auto& p : {out, back}) {
+        ok(densil_engine_set_places(e, p.data(), LAYERS));
+        const auto moved = run(e, t, {32, 3});
+        EXPECT_EQ(std::memcmp(moved.data(), want.data(), want.size() * 4), 0) << places << " 移したあと";
+      }
+      ok(densil_engine_info(e, &after));
+      EXPECT_EQ(before.vram_used, after.vram_used);
+      EXPECT_EQ(before.shared_used, after.shared_used);
+      densil_engine_destroy(e);
+    }
+}
+
+TEST(Blocks, RefusesBadLists) {
   const Model m({true, 1});
   densil_engine* e = nullptr;
-  EXPECT_EQ(create(m, 1 << 28, &e, DENSIL_PLACE_RAM), DENSIL_UNSUPPORTED);
-  // 作業領域は入るが、重みが入らない
+  const auto refused = [&](auto change) {
+    auto w = weights(m);
+    change(w.list);
+    EXPECT_NE(create(m, w, 1 << 28, &e), DENSIL_OK);
+    EXPECT_EQ(e, nullptr);
+  };
+  refused([](auto& l) { l.pop_back(); });
+  refused([](auto& l) { l.push_back(l[0]); });
+  refused([](auto& l) { l[0].rows -= 32; });
+  refused([](auto& l) { l[0].cols *= 2; });
+  refused([](auto& l) { l[0].bytes += 1; });
+  refused([](auto& l) { l[0].encoding = 77; });
+  refused([](auto& l) { l.push_back({AttnGate, 0, DENSIL_ENC_F32, 0, 1, 1, 0, 0, 4}); });
+  const auto w = weights(m);
   uint64_t small = 1 << 20;
-  while (small < 1 << 28 && create(m, small, &e)) small += 1 << 20;
+  while (small < 1 << 28 && create(m, w, small, &e)) small += 1 << 20;
   ASSERT_TRUE(e) << densil_last_error();
-  densil_status s = DENSIL_OK;
-  for (const auto& [id, b] : m.mats)
-    if (!s) s = put(e, id, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size());
-  EXPECT_EQ(s, DENSIL_NO_MEMORY) << densil_last_error();
+  densil_info i;
+  ok(densil_engine_info(e, &i));
+  EXPECT_LE(i.vram_used, small);
+  void* dst;
+  densil_tensor other = w.list[0];
+  other.encoding = other.encoding == DENSIL_ENC_Q4_K ? DENSIL_ENC_Q6_K : DENSIL_ENC_Q4_K;
+  EXPECT_EQ(densil_tensor_begin(e, &other, &dst), DENSIL_INVALID) << "一覧と違う形式";
   densil_engine_destroy(e);
 }

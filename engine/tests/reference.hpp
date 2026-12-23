@@ -9,6 +9,32 @@
 #include <vector>
 
 namespace ref {
+// エンジンに渡すテンソルの一覧と中身。
+struct Weights {
+  std::vector<densil_tensor> list;
+  std::vector<std::vector<uint8_t>> data;
+  void add(uint32_t layer, uint32_t kind, uint32_t enc, size_t rows, size_t cols, const void* p, size_t n, uint32_t draft = 0, uint32_t first_row = 0) {
+    list.push_back({kind, layer, enc, first_row, uint32_t(rows), uint32_t(cols), draft, 0, n});
+    data.emplace_back(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+  }
+  densil_status create(densil_config c, densil_engine** e) const {
+    c.struct_size = sizeof c, c.tensors = list.data(), c.n_tensors = uint32_t(list.size());
+    c.embed_scale = c.residual_scale = c.rope_scale = 1;
+    return densil_engine_create(&c, e);
+  }
+  densil_status put(densil_engine* e, size_t i) const {
+    void* dst;
+    if (const auto s = densil_tensor_begin(e, &list[i], &dst)) return s;
+    std::memcpy(dst, data[i].data(), data[i].size());
+    return densil_tensor_commit(e);
+  }
+  densil_status load(densil_engine* e) const {
+    for (size_t i = 0; i < list.size(); ++i)
+      if (const auto s = put(e, i)) return s;
+    return densil_engine_ready(e);
+  }
+};
+
 using densil::GROUP;
 using densil::Mat;
 using Vec = std::vector<float>;

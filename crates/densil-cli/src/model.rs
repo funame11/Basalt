@@ -177,7 +177,7 @@ pub fn inspect(a: Inspect) -> Result<()> {
     if a.verify {
         let draft = i.draft.iter().flat_map(|d| &d.tensors);
         for t in i.tensors.iter().chain(draft) {
-            d.read(&t.name, &t.blob)?;
+            d.read(t)?;
         }
         d.tokenizer()?;
         say!("All checksums match", "すべてのチェックサムが一致しました");

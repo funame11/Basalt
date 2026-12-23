@@ -130,8 +130,44 @@ __m256 q4k_kernel(const uint8_t* w, int G, int T, const int8_t* x, const int* su
   return acc;
 }
 
+// W8 の 1 行と N 本の活性値の積。重みの符号を活性値の側へ移し、符号なし × 符号付きの積にする。
+template <bool VNNI, int N>
+__m256 w8_kernel(const uint8_t* w, int G, int T, const int8_t* x, const float* xs) {
+  constexpr size_t STEP = Mat::parts(Enc::W8).all();
+  __m256 acc = _mm256_setzero_ps();
+  for (int g = 0; g < G; ++g, w += STEP, x += size_t(T) * GROUP, xs += T) {
+    for (size_t p = 0; p < STEP; p += 64) _mm_prefetch(reinterpret_cast<const char*>(w + 4 * STEP + p), _MM_HINT_T0);
+    alignas(32) int16_t scale[16];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(scale), _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 4))));
+    __m256i s[8];
+    for (int j = 0; j < 8; ++j) s[j] = _mm256_setzero_si256();
+    for (int k = 0; k < 8; ++k) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 20 + k * 32)), a = _mm256_abs_epi8(v);
+      const __m256i c = _mm256_set_m128i(_mm_set1_epi16(scale[2 * k + 1]), _mm_set1_epi16(scale[2 * k]));
+      const auto one = [&](int j) {
+        const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + j * GROUP + k * 32));
+        const __m256i p = _mm256_maddubs_epi16(a, _mm256_sign_epi8(y, v));
+        if constexpr (VNNI) s[j] = _mm256_dpwssd_avx_epi32(s[j], c, p);
+        else s[j] = _mm256_add_epi32(s[j], _mm256_madd_epi16(c, p));
+      };
+      one(0);
+      if constexpr (N > 1) one(1);
+      if constexpr (N > 2) one(2);
+      if constexpr (N > 3) one(3);
+      if constexpr (N > 4) one(4);
+      if constexpr (N > 5) one(5);
+      if constexpr (N > 6) one(6);
+      if constexpr (N > 7) one(7);
+    }
+    const __m256 d = _mm256_broadcast_ss(reinterpret_cast<const float*>(w));
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each(s)), _mm256_loadu_ps(xs)), d, acc);
+  }
+  return acc;
+}
+
 using Kernel = decltype(&row_kernel<true, 1>);
 using KernelQ4 = decltype(&q4k_kernel<true, 1>);
+using KernelW8 = decltype(&w8_kernel<true, 1>);
 template <bool VNNI, int... I>
 constexpr std::array<Kernel, 8> kernels(std::integer_sequence<int, I...>) {
   return {row_kernel<VNNI, I + 1>...};
@@ -140,9 +176,14 @@ template <bool VNNI, int... I>
 constexpr std::array<KernelQ4, 8> kernels_q4(std::integer_sequence<int, I...>) {
   return {q4k_kernel<VNNI, I + 1>...};
 }
+template <bool VNNI, int... I>
+constexpr std::array<KernelW8, 8> kernels_w8(std::integer_sequence<int, I...>) {
+  return {w8_kernel<VNNI, I + 1>...};
+}
 constexpr auto SEQ = std::make_integer_sequence<int, 8>{};
 constexpr std::array<Kernel, 8> KERNELS[2] = {kernels<false>(SEQ), kernels<true>(SEQ)};
 constexpr std::array<KernelQ4, 8> KERNELS_Q4[2] = {kernels_q4<false>(SEQ), kernels_q4<true>(SEQ)};
+constexpr std::array<KernelW8, 8> KERNELS_W8[2] = {kernels_w8<false>(SEQ), kernels_w8<true>(SEQ)};
 
 // 1 行分の係数を単精度にする。
 void row_aux(const Mat& m, int row, float* scale, float* min) {
@@ -182,14 +223,15 @@ void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, b
   aux.resize(size_t(G) * 2);
   float *scale = aux.data(), *min = scale + G;
   for (int r = r0; r < r1; ++r) {
-    const bool q4 = m.enc == Enc::Q4K;
-    if (!q4) row_aux(m, r, scale, min);
-    const uint8_t* w = m.codes + size_t(r) * G * (q4 ? 144 : 128);
+    if (m.enc == Enc::Int4) row_aux(m, r, scale, min);
+    const uint8_t* w = m.codes + size_t(r) * G * (m.enc == Enc::Int4 ? 128 : Mat::parts(m.enc).all());
     float* o = out + size_t(r) * T;
     for (int t = 0; t < T; t += 8) {
       const int n = std::min(8, T - t);
       const int8_t* q = x.q + size_t(t) * GROUP;
-      const __m256 v = q4 ? KERNELS_Q4[vnni][n - 1](w, G, T, q, x.sub + size_t(t) * 8, x.scale + t) : KERNELS[vnni][n - 1](w, scale, min, G, T, q, x.sum + t, x.scale + t);
+      const __m256 v = m.enc == Enc::Int4  ? KERNELS[vnni][n - 1](w, scale, min, G, T, q, x.sum + t, x.scale + t)
+                       : m.enc == Enc::Q4K ? KERNELS_Q4[vnni][n - 1](w, G, T, q, x.sub + size_t(t) * 8, x.scale + t)
+                                           : KERNELS_W8[vnni][n - 1](w, G, T, q, x.scale + t);
       if (n == 8) {
         _mm256_storeu_ps(o + t, v);
       } else {
@@ -245,29 +287,39 @@ void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x) {
     }
 }
 
-static float half(const uint8_t* p) {
+namespace {
+float half(const uint8_t* p) {
   uint16_t h;
   std::memcpy(&h, p, 2);
   return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
 }
-// ggml の 1 ブロックを単精度へ戻す。
-static void decode_block(Enc enc, const uint8_t* b, float* v) {
+// 1 群を、整数の値、整数の係数、単精度の係数に戻す。値 = d * scale * value - dmin * min
+struct Group {
+  int8_t value[GROUP];
+  int8_t scale[16], min[16];  // 16 要素ごと
+  float d, dmin;
+};
+void decode(Enc enc, const uint8_t* b, Group& o) {
+  o.dmin = 0;
+  std::fill_n(o.min, 16, int8_t(0));
   if (enc == Enc::Q4K) {
-    const float d = half(b), dmin = half(b + 2);
+    o.d = half(b), o.dmin = half(b + 2);
     for (int k = 0; k < 8; ++k) {
       const uint8_t a = b[4 + k % 4], c = b[8 + k % 4], low = b[12 + k % 4];
-      const int s = k < 4 ? a & 63 : (low & 15) | (a >> 6) << 4, m = k < 4 ? c & 63 : low >> 4 | (c >> 6) << 4;
-      for (int i = 0; i < 32; ++i) v[k * 32 + i] = d * float(s) * float(b[16 + k / 2 * 32 + i] >> k % 2 * 4 & 15) - dmin * float(m);
+      o.scale[2 * k] = o.scale[2 * k + 1] = int8_t(k < 4 ? a & 63 : (low & 15) | (a >> 6) << 4);
+      o.min[2 * k] = o.min[2 * k + 1] = int8_t(k < 4 ? c & 63 : low >> 4 | (c >> 6) << 4);
+      for (int i = 0; i < 32; ++i) o.value[k * 32 + i] = int8_t(b[16 + k / 2 * 32 + i] >> k % 2 * 4 & 15);
     }
     return;
   }
-  const float d = half(b + 208);
+  o.d = half(b + 208);
+  std::memcpy(o.scale, b + 192, 16);
   for (int i = 0; i < GROUP; ++i) {
     const int h = i / 128, r = i % 128;
-    const int c = (b[h * 64 + r % 64] >> r / 64 * 4 & 15) | (b[128 + h * 32 + r % 32] >> r / 32 * 2 & 3) << 4;
-    v[i] = d * float(int8_t(b[192 + i / 16])) * float(c - 32);
+    o.value[i] = int8_t(((b[h * 64 + r % 64] >> r / 64 * 4 & 15) | (b[128 + h * 32 + r % 32] >> r / 32 * 2 & 3) << 4) - 32);
   }
 }
+}  // namespace
 
 void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride) {
   const int G = m.groups();
@@ -281,7 +333,11 @@ void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride) 
     }
   } else {
     const size_t n = Mat::parts(m.enc).all();
-    for (int g = 0; g < G; ++g) decode_block(m.enc, m.codes + (size_t(row) * G + g) * n, &v[size_t(g) * GROUP]);
+    Group o;
+    for (int g = 0; g < G; ++g) {
+      decode(m.enc, m.codes + (size_t(row) * G + g) * n, o);
+      for (int i = 0; i < GROUP; ++i) v[size_t(g) * GROUP + i] = o.d * float(o.scale[i / 16]) * float(o.value[i]) - o.dmin * float(o.min[i / 16]);
+    }
   }
   double s = 0;
   for (float x : v) s += double(x) * x;
@@ -300,24 +356,43 @@ void cpu_pair_scores(const uint16_t* before, const uint16_t* const* after, int n
   }
 }
 
+void to_ram_layout(const Mat& src, int r0, int r1, const Mat& dst) {
+  const size_t G = src.groups(), from = Mat::parts(src.enc).all(), to = Mat::parts(dst.enc).all();
+  if (src.enc == dst.enc) {
+    const auto copy = [&](const uint8_t* a, uint8_t* b, size_t n) { std::memcpy(b + r0 * G * n, a + r0 * G * n, size_t(r1 - r0) * G * n); };
+    if (src.enc != Enc::Int4) return copy(src.codes, dst.codes, from);
+    const Mat::Parts z = Mat::parts(src.enc);
+    return copy(src.codes, dst.codes, z.codes), copy(src.aux, dst.aux, z.aux), copy(src.mul, dst.mul, z.mul);
+  }
+  Group o;
+  for (size_t i = r0 * G; i < r1 * G; ++i) {
+    decode(src.enc, src.codes + i * from, o);
+    uint8_t* p = dst.codes + i * to;
+    std::memcpy(p, &o.d, 4), std::memcpy(p + 4, o.scale, 16), std::memcpy(p + 20, o.value, GROUP);
+  }
+}
+
 void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
-  const int G = src.groups(), units = src.enc == Enc::Q6K ? 12 : 8;
   const Mat::Parts z = Mat::parts(src.enc);
-  for (int b = r0 / 32; b < r1 / 32; ++b)
+  const int G = src.groups(), units = int(z.codes / 16);
+  for (int b = r0 / 32; b * 32 < r1; ++b)
     for (int g = 0; g < G; ++g) {
       const size_t d = size_t(b + at / 32) * G + g;
       for (int r = 0; r < 32; ++r) {
-        const size_t s = size_t(b * 32 + r) * G + g;
-        const uint8_t *codes = src.codes + s * 128, *aux = src.aux + s * 4, *mul = src.mul + s;
-        if (src.enc != Enc::Int4) {
-          const uint8_t* block = src.codes + s * z.all();
-          codes = src.enc == Enc::Q4K ? block + 16 : block;
-          aux = src.enc == Enc::Q4K ? block : block + 192;
-          mul = block + 208;
+        uint8_t* const aux = dst.aux + (d * 32 + r) * z.aux;
+        uint8_t* const mul = dst.mul + (d * 32 + r) * z.mul;
+        const auto unit = [&](int u) { return dst.codes + ((d * units + u) * 32 + r) * 16; };
+        if (b * 32 + r >= r1) {
+          for (int u = 0; u < units; ++u) std::memset(unit(u), 0, 16);
+          std::memset(aux, 0, z.aux), std::memset(mul, 0, z.mul);
+          continue;
         }
-        for (int u = 0; u < units; ++u) std::memcpy(dst.codes + ((d * units + u) * 32 + r) * 16, codes + u * 16, 16);
-        std::memcpy(dst.aux + (d * 32 + r) * z.aux, aux, z.aux);
-        std::memcpy(dst.mul + (d * 32 + r) * z.mul, mul, z.mul);
+        const size_t s = size_t(b * 32 + r) * G + g;
+        const uint8_t *from = src.codes + s * z.all(), *codes = from, *a = from + z.codes, *m = a + z.aux;
+        if (src.enc == Enc::Int4) codes = src.codes + s * z.codes, a = src.aux + s * z.aux, m = src.mul + s * z.mul;
+        if (src.enc == Enc::Q4K) codes = from + 16, a = from;
+        for (int u = 0; u < units; ++u) std::memcpy(unit(u), codes + u * 16, 16);
+        std::memcpy(aux, a, z.aux), std::memcpy(mul, m, z.mul);
       }
     }
 }

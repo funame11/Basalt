@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -22,7 +23,33 @@ enum Kind : uint32_t {
   // ドラフターだけにあるもの
   FeatureProj = KindCount, FeatureNorm, SelectorHidden, SelectorPrev, SelectorNext, AttnConvBase, AttnConvProj, FfnConvBase, FfnConvProj, DraftKindCount,
   // 線形 Attention の層だけにあるもの
-  LinearIn = DENSIL_KIND_LINEAR_IN, LinearCtl, LinearConv, LinearDecay, LinearBias, LinearNorm, LinearOut, AllKinds
+  LinearIn = DENSIL_KIND_LINEAR_IN, LinearCtl, LinearConv, LinearDecay, LinearBias, LinearNorm, LinearOut,
+  // あるモデルだけが持つもの
+  AttnQBias = DENSIL_KIND_ATTN_Q_BIAS, AttnKBias, AttnVBias, AllKinds
+};
+
+// 同じ入力を使う行列を、縦につないだもの。GPU 用の並びで置く。形式が同じ隣どうしは、1 つの行列にまとめて計算する。
+struct Stack {
+  struct Part {
+    Enc enc;
+    int row, rows;
+    size_t at;  // 先頭からの位置
+  };
+  std::vector<Part> parts;
+  int rows = 0, cols = 0;
+  size_t bytes = 0;    // 置くのに要る大きさ
+  size_t weights = 0;  // そのうち重み
+
+  void add(Enc e, int n);
+  // p に置いたときの、part の行 [from, from + n)。from は 32 の倍数
+  Mat mat(uint8_t* p, const Part& s, int from, int n) const;
+  bool uses(bool (*f)(Enc)) const;
+};
+// 入力側と、その結果を入力とする出力側。続けて置く。FFN では gate と up、down。Attention では Q、K、V とゲート、出力
+struct Block {
+  Stack in, out;
+  size_t bytes() const { return in.bytes + out.bytes; }
+  size_t weights() const { return in.weights + out.weights; }
 };
 
 class Engine {
@@ -57,32 +84,26 @@ class Engine {
     bool linear = false;
     int kv = 0;     // 同じ種類の層の中での番号。線形なら states_、window があれば local_、なければ global_
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *attn_post = nullptr, *ffn_norm = nullptr, *ffn_post = nullptr;
+    Block attn, ffn;
     // GPU 用の並び。常駐なら VRAM、転送なら固定メモリ
-    uint8_t *attn = nullptr;
+    uint8_t *attn_at = nullptr;
     uint8_t *vram = nullptr, *pinned = nullptr;  // FFN
-    HostMem ram;                                 // FFN。CPU 用の並び
+    HostMem ram;                                 // FFN。RAM 用の並び
     int ram_id = -1;
-    Mat weights[KindCount]{};  // DENSIL_MODEL_BLOCK_WEIGHTS のときの行列
+    Mat gate{}, up{}, down{};  // ram の中の行列
+    bool same = true;          // RAM 用の並びから、GPU 用の並びを作れる
+    HostMem away;              // VRAM から外している間の写し。ほかから戻せないときだけ使う
     // 線形 Attention
-    uint8_t* ctl = nullptr;
+    Stack ctl;
+    uint8_t* ctl_at = nullptr;
     float *conv = nullptr, *decay = nullptr, *bias = nullptr, *norm = nullptr;
   };
   struct DraftLayer {
-    uint8_t *attn = nullptr, *ffn = nullptr, *attn_conv = nullptr, *ffn_conv = nullptr;
+    Block attn, ffn;
+    uint8_t *attn_at = nullptr, *ffn_at = nullptr, *attn_conv = nullptr, *ffn_conv = nullptr;
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *ffn_norm = nullptr, *attn_base = nullptr, *ffn_base = nullptr;
   };
-  // 同じ入力を使う gate と up は、GPU では 1 つの行列にまとめる。Attention の Q、K、V、ゲートも同じ
-  struct GpuFfn {
-    Mat gate_up, down;
-  };
-  struct GpuAttn {
-    Mat in, out;
-  };
-  static GpuFfn gpu_ffn(uint8_t* p, int d, int ff, Enc e);
-  GpuFfn gpu_ffn(uint8_t* p) const { return gpu_ffn(p, D_, FF_, enc_); }
-  GpuAttn gpu_attn(uint8_t* p, bool linear) const;
-  GpuAttn draft_attn(uint8_t* p) const;
-  Mat ram_ffn_part(const Layer& l, Kind k) const;
+  using Id = std::array<uint32_t, 3>;  // {draft, layer, kind}
   struct Job {
     std::vector<uint32_t> tokens, seqs, parents, positions, picks;
     uint32_t flags = 0, masks = 0;
@@ -96,7 +117,9 @@ class Engine {
 
   void loop();
   void step(const Job& j);
-  void gpu_ffn_step(const GpuFfn& f, int ff, int T);
+  void matmul(const Stack& m, uint8_t* p, int T, float* out) { matmul(m, p, T, out, 0, m.rows); }
+  void matmul(const Stack& m, uint8_t* p, int T, float* out, int from, int rows);  // 行 [from, from + rows) だけ
+  void gpu_ffn_step(const Block& f, uint8_t* p, int ff, int T);
   void ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point start);
   void finish(const Job& j, const Gpu::Vec& last);
   void check_alive() const;
@@ -110,17 +133,17 @@ class Engine {
   void move_state(uint32_t from, uint32_t to);
   bool has(uint32_t feature) const { return c_.features & feature; }
   bool has_kind(uint32_t kind, bool linear) const;
-  std::pair<int, int> shape(const densil_tensor& t) const;
+  std::pair<int, int> shape(const Id& id) const;
+  void plan_tensors(const densil_config& c);
+  Mat* ram_matrix(const densil_tensor& t);
+  Stack stack(uint32_t draft, uint32_t layer, std::initializer_list<uint32_t> kinds) const;
   void commit_draft(const Refs& r, const uint32_t* src, int n);
   void draft_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
   void start_stream();
-  size_t ffn_bytes() const;
-  size_t attn_bytes(bool linear) const;
 
   densil_config c_;
   int D_, FF_, HD_, QD_, KD_, V_, rope_dims_;
   int LC_, LV_;  // 線形 Attention の、畳み込みのチャンネルと、V の幅
-  Enc enc_, denc_ = Enc::Int4;  // 層の行列の形式。denc_ はドラフターのもの
   bool vnni_;
   Pool pool_;
   Gpu gpu_;
@@ -131,7 +154,9 @@ class Engine {
   std::vector<DraftLayer> draft_;
 
   // --- 読み込み ---
-  std::set<std::array<uint32_t, 3>> loaded_;
+  std::map<Id, std::vector<densil_tensor>> tensors_;  // これから渡されるもの。行の順
+  std::set<std::array<uint32_t, 4>> loaded_;          // {draft, layer, kind, first_row}
+  size_t n_tensors_ = 0;
   std::optional<densil_tensor> open_;
   HostMem staging_;
   void* dst_ = nullptr;
@@ -141,17 +166,17 @@ class Engine {
   size_t vram_used_ = 0, ram_used_ = 0;
   Act x_{};
   float *ctl_ = nullptr, *h_, *tmp_, *qkvg_, *q_, *att_, *f_, *gu_, *p_, *raw_, *logits_, *out_norm_;
-  uint8_t *head_mem_, *sampler_, *ring_[2]{};
+  uint8_t *head_at_, *sampler_, *ring_[2]{};
   size_t ring_bytes_ = 0;
   Mat embed_mat_{};
   std::vector<float> rope_factors_;
-  Mat head_{};
+  Stack head_, feat_in_;  // feat_in_ は、中間特徴をまとめる行列
   KvPool global_, local_, draft_kv_;
   StatePool states_;
   std::vector<HostMem> saved_;  // RAM に置く状態。使い始めるまで空
   // 中間特徴 [層 * D][T]、畳み込みの係数、特徴をまとめる行列、候補を絞る行列
   float *feat_ = nullptr, *dyn_ = nullptr, *feat_norm_ = nullptr, *draft_norm_ = nullptr;
-  uint8_t *feat_mem_ = nullptr, *selector_ = nullptr;
+  uint8_t *feat_at_ = nullptr, *selector_ = nullptr;
 
   // --- CPU とやり取りする領域 ---
   HostMem embed_;
@@ -175,7 +200,7 @@ class Engine {
   std::unique_ptr<Igpu> igpu_;
   std::string igpu_note_;
   struct Ids {
-    int q1, sum1, scale1, g, u, q2, sum2, scale2, y;
+    int q1, sum1, sub1, scale1, g, u, q2, sum2, sub2, scale2, y;
   } ids_{};
   // 内蔵 GPU が受け持つ行の割合。トークン数の桁ごとに、gate と up、down
   float share_[7][2];

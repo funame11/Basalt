@@ -99,12 +99,6 @@ impl Prepared {
                 false
             }
         });
-        let draft = draft.filter(|_| file.index.encodings().is_some());
-        if draft.is_none() && file.index.draft.is_some() && o.draft && notes.is_empty() {
-            notes.push(
-                pick("The matrices of this model have different formats, so it runs without the drafter", "行列の形式がそろっていないモデルなので、ドラフターを使わずに動かします").into(),
-            );
-        }
         if o.draft && file.index.draft.is_none() {
             notes.push(
                 pick(
@@ -512,7 +506,7 @@ impl Runtime {
     fn predicted(&self) -> Result<Vec<f64>> {
         let (p, s) = (&self.prepared.plan, &self.prepared.sizes);
         let count = |x| u64::from(p.count(x));
-        let ram = count(Place::Ram) * s.ffn_layer;
+        let ram = count(Place::Ram) * s.ffn_ram;
         let sent = count(Place::Streamed) * s.ffn_layer + p.ram.attn;
         let gpu = p.layers.len() as u32 - p.count(Place::Ram);
         let c = &self.prepared.calibration;

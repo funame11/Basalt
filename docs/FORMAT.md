@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/FORMAT.md">日本語</a></sub>
 
-# `.dnst` v1
+# `.dnst` v2
 
 A file format that holds the main model, the drafter and the tokenizer in one file. Only `crates/densil-format/src/dnst.rs` reads and writes it; the compute engine just receives memory addresses.
 
@@ -19,7 +19,7 @@ All numbers are little-endian. Every section starts on a 4,096-byte boundary, an
 | Offset | Type | Contents |
 |---|---|---|
 | 0 | 8 bytes | `DNSLDNST` |
-| 8 | u32 | Version: 1 |
+| 8 | u32 | Version: 2 |
 | 12 | u32 | Header size: 4096 |
 | 16 | u64 | Size of the whole file |
 | 24 | u64 | Offset of the index |
@@ -27,20 +27,25 @@ All numbers are little-endian. Every section starts on a 4,096-byte boundary, an
 | 40 | 32 bytes | BLAKE3 of the index |
 | 72 | 32 bytes | BLAKE3 of bytes 0–71 |
 
-Files with a different version are not read. An incompatible change increments the version, and users are asked to convert again.
+Versions 1 and 2 are read. An incompatible change increments the version. Version 2 added `first_row`, `from` and `source` to the index.
 
 ### Index
 
 | Field | Contents |
 |---|---|
 | `name`, `model`, `sampling` | Model name, structure (`densil_core::ModelConfig`), and recommended sampling settings |
-| `tensors` | Tensors of the main model: name, format, rows, columns, offset, size, BLAKE3 |
+| `tensors` | Tensors of the main model: name, format, `first_row`, rows, columns, offset, size, BLAKE3, `from` |
 | `tokenizer` | Offset, size and BLAKE3 of the tokenizer definition (JSON) |
 | `draft` | The drafter: its configuration and list of tensors. `null` if there is none |
+| `source` | Path and size of the original GGUF, if some tensors are read from it |
 
 `model.structure` describes how a model family computes. Older files without it are read as Muse Glimmer. `model.layers[].linear` marks linear attention layers, whose dimensions are in `model.linear`. `model.rope_factors` comes from `rope_freqs.weight` in the GGUF. If the GGUF has no output head, `token_embd` is also stored as `output`.
 
 Tensor names are the same as in GGUF. A vector is treated as a matrix with one row.
+
+If the format changes partway through a matrix, several entries share its name, ordered by `first_row`, and cover all rows without gaps.
+
+If `from` is not empty, the data is not in this file. It is the listed ranges of `source`, joined in order. The BLAKE3 is still checked on every read, so a changed file is noticed.
 
 ## Tensor formats
 
@@ -69,12 +74,11 @@ The minimum is stored as the product `min_base × min_mul` because it needs up t
 | Model | Layer matrices | Output head | Normalization and others |
 |---|---|---|---|
 | Muse Glimmer (INT4 GGUF) | Losslessly to `int4_group` | Same | As is |
-| Qwen3.5–3.8 | **All to `q4_k`**, except the small one for linear attention's `α` and `β` (`q6_k`) | `q4_k` and `q6_k` as is, others to `q6_k` | `f32` |
+| Qwen3.5–3.8 | `q4_k` and `q6_k` as is, others to `q4_k`, except the small one for linear attention's `α` and `β` (`q6_k`) | `q4_k` and `q6_k` as is, others to `q6_k` | `f32` |
 | Llama family, Qwen3 | `q4_k` and `q6_k` as is, others to `q4_k` | Same as above | `f32` |
 | Drafter (Q8_0, BF16 and others) | `q4_k` | — | `bf16` |
 
-- In the Qwen3.5–3.8 GGUF files, some matrices are more precise than `q4_k`: attention is `Q8_0` in the published Qwen3.8 27B, for example. They are requantized to `q4_k` so that any layer can move between the CPU, the integrated GPU and the NVIDIA GPU. **This part is not lossless.** [QUALITY.md](QUALITY.md) shows the effect.
-- Models whose layers use different formats (Llama family, Qwen3) run only if all weights fit in VRAM.
+- In the Qwen3.5–3.8 GGUF files, some matrices are more precise than `q4_k`: attention is `Q8_0` in the published Qwen3.8 27B, for example. They are requantized to `q4_k`, because the engine cannot compute `Q8_0` yet. **This part is not lossless.** [QUALITY.md](QUALITY.md) shows the effect.
 - `attn_q` in Qwen3.5–3.8 holds Q and the gate side by side for each head, so it is split into `attn_q` and `attn_gate`. `post_attention_norm` in the GGUF is the normalization before the FFN, so it is stored as `ffn_norm`.
 - Image input and the extra lookahead layers (MTP) are not stored.
 

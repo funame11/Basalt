@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 pub const ENC_F32: u32 = 0;
@@ -16,7 +16,6 @@ pub const MODEL_ATTN_GATE: u32 = 2;
 pub const MODEL_QK_NORM: u32 = 4;
 pub const MODEL_POST_NORM: u32 = 8;
 pub const MODEL_HALF_ROPE: u32 = 16;
-pub const MODEL_BLOCK_WEIGHTS: u32 = 32;
 
 pub const STEP_LOGITS: u32 = 1;
 
@@ -58,8 +57,6 @@ pub struct DraftConfig {
     pub n_targets: u32,
     pub rope_theta: f32,
     pub norm_eps: f32,
-    pub matrix_encoding: u32,
-    pub reserved: u32,
     pub targets: *const u32,
 }
 
@@ -88,16 +85,15 @@ pub struct Config {
     pub logit_softcap: f32,
     /// `MODEL_*` の組み合わせ。
     pub features: u32,
-    /// 層の行列の形式。`MODEL_BLOCK_WEIGHTS` では使わない。
-    pub matrix_encoding: u32,
+    pub n_tensors: u32,
     pub vram_budget: u64,
     pub pinned_budget: u64,
     pub layers: *const Layer,
     pub draft: *const DraftConfig,
+    /// これから渡すすべてのテンソル。
+    pub tensors: *const Tensor,
     /// RoPE の周波数を割る値。NULL ならそのまま。
     pub rope_factors: *const f32,
-    /// 出力ヘッドの形式。`MODEL_BLOCK_WEIGHTS` では使わない。
-    pub head_encoding: u32,
     /// ヘッドの先頭から、RoPE で回す要素の数。0 は全部。
     pub rope_dims: u32,
     pub linear_heads: u32,
@@ -106,7 +102,14 @@ pub struct Config {
     /// 線形 Attention の状態を、VRAM と RAM に置く数。
     pub states: u32,
     pub saved_states: u32,
-    pub reserved: u32,
+    /// 入力埋め込みと、残差に足す値に掛ける値。
+    pub embed_scale: f32,
+    pub residual_scale: f32,
+    /// Q と K の内積に掛ける値。0 なら 1 / √head_dim。
+    pub attn_scale: f32,
+    pub rope_scale: f32,
+    pub temp_beta: f32,
+    pub temp_origin: f32,
 }
 
 #[repr(C)]
@@ -115,9 +118,12 @@ pub struct Tensor {
     pub kind: u32,
     pub layer: u32,
     pub encoding: u32,
+    /// 行列のうち、この行から `rows` 行。
+    pub first_row: u32,
     pub rows: u32,
     pub cols: u32,
     pub draft: u32,
+    pub reserved: u32,
     pub bytes: u64,
 }
 
@@ -396,7 +402,7 @@ mod tests {
     #[test]
     fn padding_is_where_we_expect() {
         assert_eq!(offset_of!(Config, vram_budget), 88);
-        assert_eq!(offset_of!(DraftConfig, targets), 64);
+        assert_eq!(offset_of!(DraftConfig, targets), 56);
         assert_eq!(offset_of!(Pick, sampling), 8);
         assert_eq!(offset_of!(Info, vram_used), 320);
     }

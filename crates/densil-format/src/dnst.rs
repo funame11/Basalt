@@ -1,4 +1,4 @@
-//! `.dnst` v1 の読み書き。形式の定義は docs/FORMAT.md にある。
+//! `.dnst` の読み書き。形式の定義は docs/FORMAT.md にある。
 
 use crate::tokenizer::TokenizerSpec;
 use densil_core::{
@@ -11,7 +11,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const MAGIC: [u8; 8] = *b"DNSLDNST";
-pub const VERSION: u32 = 1;
+/// 書く版。1 も読める。
+pub const VERSION: u32 = 2;
 /// 先頭のヘッダーの大きさで、データを置く境界でもある。
 pub const ALIGN: u64 = 4096;
 const FIXED: usize = 72;
@@ -31,10 +32,34 @@ pub struct Blob {
 pub struct Entry {
     pub name: String,
     pub encoding: Encoding,
+    /// 行列のうち、この行から `rows` 行を持つ。行の途中で形式が変わる行列だけ、同じ名前でいくつかに分かれる。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub first_row: u32,
     pub rows: u32,
     pub cols: u32,
     #[serde(flatten)]
     pub blob: Blob,
+    /// 空でなければ、データは `Index::source` のこの範囲を順につないだもの。`blob.offset` は使わない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<Span>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// 別のファイルの中の範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// 重みを写さずに読む、元の GGUF。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub path: PathBuf,
+    pub size: u64,
 }
 
 /// モデルが推奨するサンプリング設定。
@@ -43,13 +68,6 @@ pub struct SamplingHint {
     pub temperature: Option<f32>,
     pub top_k: Option<u32>,
     pub top_p: Option<f32>,
-}
-
-/// どの担当でも計算できる形式にそろっていれば、その形式。
-fn same<'a>(mut t: impl Iterator<Item = &'a Entry>) -> Option<Encoding> {
-    let first = t.next()?.encoding;
-    let movable = matches!(first, Encoding::Int4Group | Encoding::Q4K);
-    (movable && t.all(|t| t.encoding == first)).then_some(first)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,19 +104,7 @@ impl Draft {
                 "ドラフターのテンソルが足りません",
             )));
         }
-        if self.encoding().is_none() {
-            return Err(Error::unsupported(pick(
-                "a drafter whose matrices have different formats (make them all INT4_G256 or Q4_K)",
-                "行列の形式がそろっていないドラフター(INT4_G256 か Q4_K にそろえてください)",
-            )));
-        }
         Ok(())
-    }
-
-    /// 行列の形式。すべての行列でそろっていなければ `None`。
-    pub fn encoding(&self) -> Option<Encoding> {
-        let matrix = |t: &&Entry| DraftKind::parse(&t.name).is_some_and(|k| k.0.is_matrix());
-        same(self.tensors.iter().filter(matrix))
     }
 }
 
@@ -111,27 +117,35 @@ pub struct Index {
     pub tensors: Vec<Entry>,
     pub tokenizer: Blob,
     pub draft: Option<Draft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
 }
 
 impl Index {
-    pub fn tensor(&self, kind: TensorKind, layer: Option<u32>) -> Option<&Entry> {
+    /// 行の順。ほとんどは 1 つだけ。
+    pub fn pieces(&self, kind: TensorKind, layer: Option<u32>) -> impl Iterator<Item = &Entry> {
         let name = TensorRole { kind, layer }.name();
-        self.tensors.iter().find(|t| t.name == name)
+        self.tensors.iter().filter(move |t| t.name == name)
     }
 
-    /// (層の行列, 出力ヘッド)の形式。層の行列がそろっていなければ `None` で、NVIDIA GPU だけが
-    /// 計算できるため、すべて VRAM に置く。
-    pub fn encodings(&self) -> Option<(Encoding, Encoding)> {
-        let matrix = |t: &&Entry| TensorRole::parse(&t.name).is_some_and(|r| r.kind.is_matrix());
-        let layers = same(self.tensors.iter().filter(matrix))?;
-        Some((layers, self.tensor(TensorKind::Output, None)?.encoding))
+    pub fn tensor(&self, kind: TensorKind, layer: Option<u32>) -> Option<&Entry> {
+        self.pieces(kind, layer).next()
     }
 
-    fn blobs(&self) -> impl Iterator<Item = (&str, &Blob)> {
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
         let draft = self.draft.iter().flat_map(|d| &d.tensors);
-        self.tensors
-            .iter()
-            .chain(draft)
+        self.tensors.iter().chain(draft)
+    }
+
+    /// 元の GGUF から読むもの。
+    fn sourced(&self) -> impl Iterator<Item = &Entry> {
+        self.entries().filter(|t| !t.from.is_empty())
+    }
+
+    /// このファイルの中の区画。
+    fn blobs(&self) -> impl Iterator<Item = (&str, &Blob)> {
+        self.entries()
+            .filter(|t| t.from.is_empty())
             .map(|t| (t.name.as_str(), &t.blob))
             .chain([("tokenizer", &self.tokenizer)])
     }
@@ -145,25 +159,26 @@ impl Index {
             let layers = layers.map(|l| kind.per_layer().then_some(l));
             for layer in layers.filter(|&l| self.model.has(kind, l)) {
                 let name = TensorRole { kind, layer }.name();
-                let t = self.tensor(kind, layer).ok_or_else(|| {
-                    Error::format(tr!(
+                let (rows, cols) = self.model.shape(kind);
+                let mut next = 0u32;
+                let fits = self.pieces(kind, layer).all(|t| {
+                    let ok = t.first_row == next && t.cols == cols && t.rows <= rows - next;
+                    next += if ok { t.rows } else { 0 };
+                    ok
+                });
+                if self.tensor(kind, layer).is_none() {
+                    return Err(Error::format(tr!(
                         "tensor {name} is missing",
                         "テンソル {name} がありません"
-                    ))
-                })?;
-                if (t.rows, t.cols) != self.model.shape(kind) {
+                    )));
+                }
+                if !fits || next != rows {
                     return Err(Error::format(tr!(
                         "tensor {name} has the wrong size",
                         "テンソル {name} の寸法が不正です"
                     )));
                 }
             }
-        }
-        if self.model.linear.is_some() && self.encodings().is_none() {
-            return Err(Error::unsupported(pick(
-                "a model with linear attention whose matrices have different formats (make them all INT4_G256 or Q4_K)",
-                "線形 Attention のあるモデルで、行列の形式がそろっていないもの(INT4_G256 か Q4_K にそろえてください)",
-            )));
         }
         for t in self
             .tensors
@@ -175,6 +190,22 @@ impl Index {
                 return Err(Error::format(tr!(
                     "the data of tensor {} has the wrong length",
                     "テンソル {} の大きさが不正です",
+                    t.name
+                )));
+            }
+        }
+        for t in self.sourced() {
+            let mut len = 0u64;
+            let inside = self.source.as_ref().is_some_and(|s| {
+                t.from.iter().all(|p| {
+                    len = len.saturating_add(p.len);
+                    p.offset.checked_add(p.len).is_some_and(|e| e <= s.size)
+                })
+            });
+            if !inside || len != t.blob.len {
+                return Err(Error::format(tr!(
+                    "{} is at an invalid position",
+                    "{} の位置が不正です",
                     t.name
                 )));
             }
@@ -308,6 +339,7 @@ impl Drop for Writer {
 
 pub struct Dnst {
     file: File,
+    source: Option<File>,
     pub index: Index,
     pub path: PathBuf,
 }
@@ -325,6 +357,45 @@ fn read_at(f: &File, mut b: &mut [u8], mut at: u64) -> std::io::Result<()> {
         at += n as u64;
     }
     Ok(())
+}
+
+fn read_all(f: &File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+    const STEP: usize = 8 << 20;
+    out.par_chunks_mut(STEP)
+        .enumerate()
+        .try_for_each(|(i, c)| read_at(f, c, at + (i * STEP) as u64))
+}
+
+fn check_len(name: &str, b: &Blob, out: &[u8]) -> Result<()> {
+    if out.len() as u64 == b.len {
+        return Ok(());
+    }
+    Err(Error::invalid(tr!(
+        "size of the buffer for {name}",
+        "{name} の読み込み先の大きさ"
+    )))
+}
+
+fn matches(b: &Blob, data: &[u8]) -> bool {
+    let got = blake3::Hasher::new().update_rayon(data).finalize();
+    got.to_hex().as_str() == b.blake3
+}
+
+fn changed(s: &Source) -> Error {
+    Error::format(tr!(
+        "{} has changed since the model was set up. Set it up again",
+        "{} が、モデルを準備したあとに変わっています。準備し直してください",
+        s.path.display()
+    ))
+}
+
+fn open_source(s: &Source) -> Result<File> {
+    let io = |e| Error::io(s.path.display(), e);
+    let f = File::open(&s.path).map_err(io)?;
+    match f.metadata().map_err(io)?.len() == s.size {
+        true => Ok(f),
+        false => Err(changed(s)),
+    }
 }
 
 impl Dnst {
@@ -347,10 +418,10 @@ impl Dnst {
         let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
         let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().expect("8 bytes"));
         let version = u32_at(8);
-        if version != VERSION {
+        if !(1..=VERSION).contains(&version) {
             return Err(Error::unsupported(tr!(
-                ".dnst version {version} (this Densil reads {VERSION}). Create it again with densil convert",
-                ".dnst のバージョン {version}(対応しているのは {VERSION})。densil convert で作り直してください"
+                ".dnst version {version} (this Densil reads up to {VERSION}). Update Densil, or create the file again with densil convert",
+                ".dnst のバージョン {version}(対応しているのは {VERSION} まで)。Densil を更新するか、densil convert で作り直してください"
             )));
         }
         if blake3::hash(&h[..FIXED]).as_bytes() != &h[FIXED..] {
@@ -383,28 +454,46 @@ impl Dnst {
         let index: Index =
             serde_json::from_slice(&b).map_err(|e| bad(&tr!("index: {e}", "目次: {e}")))?;
         index.check(off)?;
+        let source = index.source.as_ref().map(open_source).transpose()?;
         Ok(Self {
             file,
+            source,
             index,
             path: path.to_owned(),
         })
     }
 
-    /// 1 区画を並列に読み、チェックサムを確かめる。
-    pub fn read_into(&self, name: &str, b: &Blob, out: &mut [u8]) -> Result<()> {
-        if out.len() as u64 != b.len {
-            return Err(Error::invalid(tr!(
-                "size of the buffer for {name}",
-                "{name} の読み込み先の大きさ"
-            )));
+    /// テンソルを並列に読み、チェックサムを確かめる。
+    pub fn read_into(&self, t: &Entry, out: &mut [u8]) -> Result<()> {
+        let Some((file, s)) = self.source.as_ref().zip(self.index.source.as_ref()) else {
+            return self.read_blob(&t.name, &t.blob, out);
+        };
+        if t.from.is_empty() {
+            return self.read_blob(&t.name, &t.blob, out);
         }
-        const STEP: usize = 8 << 20;
-        out.par_chunks_mut(STEP)
-            .enumerate()
-            .try_for_each(|(i, c)| read_at(&self.file, c, b.offset + (i * STEP) as u64))
-            .map_err(|e| Error::io(self.path.display(), e))?;
-        let got = blake3::Hasher::new().update_rayon(out).finalize();
-        if got.to_hex().as_str() != b.blake3 {
+        check_len(&t.name, &t.blob, out)?;
+        let mut rest = &mut *out;
+        for p in &t.from {
+            let (a, b) = rest.split_at_mut(p.len as usize);
+            read_all(file, a, p.offset).map_err(|e| Error::io(s.path.display(), e))?;
+            rest = b;
+        }
+        if !matches(&t.blob, out) {
+            return Err(changed(s));
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, t: &Entry) -> Result<Vec<u8>> {
+        let mut v = vec![0; t.blob.len as usize];
+        self.read_into(t, &mut v)?;
+        Ok(v)
+    }
+
+    fn read_blob(&self, name: &str, b: &Blob, out: &mut [u8]) -> Result<()> {
+        check_len(name, b, out)?;
+        read_all(&self.file, out, b.offset).map_err(|e| Error::io(self.path.display(), e))?;
+        if !matches(b, out) {
             return Err(Error::format(tr!(
                 "{name} does not match its checksum. The file is damaged",
                 "{name} のチェックサムが一致しません。ファイルが壊れています"
@@ -413,15 +502,10 @@ impl Dnst {
         Ok(())
     }
 
-    pub fn read(&self, name: &str, b: &Blob) -> Result<Vec<u8>> {
-        let mut v = vec![0; b.len as usize];
-        self.read_into(name, b, &mut v)?;
-        Ok(v)
-    }
-
     fn json<T: DeserializeOwned>(&self, name: &str, b: &Blob) -> Result<T> {
-        serde_json::from_slice(&self.read(name, b)?)
-            .map_err(|e| Error::format(format!("{name}: {e}")))
+        let mut v = vec![0; b.len as usize];
+        self.read_blob(name, b, &mut v)?;
+        serde_json::from_slice(&v).map_err(|e| Error::format(format!("{name}: {e}")))
     }
 
     pub fn tokenizer(&self) -> Result<TokenizerSpec> {
@@ -443,7 +527,7 @@ mod tests {
         assert_eq!(d.index.model.n_layer(), 2);
         for t in &d.index.tensors {
             assert_eq!(t.blob.offset % ALIGN, 0);
-            let got = d.read(&t.name, &t.blob).unwrap();
+            let got = d.read(t).unwrap();
             assert_eq!(got.len(), want[&t.name], "{}", t.name);
         }
         assert_eq!(d.tokenizer().unwrap().tokens.len(), 32);
@@ -472,7 +556,7 @@ mod tests {
             let Ok(d) = Dnst::open(&broken) else {
                 return false;
             };
-            d.index.blobs().all(|(n, b)| d.read(n, b).is_ok())
+            d.tokenizer().is_ok() && d.index.tensors.iter().all(|t| d.read(t).is_ok())
         };
         assert!(all_ok(&good));
         for (off, len) in used {
@@ -485,6 +569,59 @@ mod tests {
         for n in [0, 100, 4096, good.len() - 1] {
             assert!(!all_ok(&good[..n]), "{n}");
         }
+    }
+
+    /// 元のファイルを指すだけの `.dnst`。元が変わったり、なくなったりすれば気付く。版 1 も読める。
+    #[test]
+    fn reads_from_the_source_and_from_version_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = tiny(dir.path());
+        let d = Dnst::open(&path).unwrap();
+        let data = dir.path().join("data.bin");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&data, &good).unwrap();
+        let mut index = d.index.clone();
+        index.source = Some(Source {
+            path: data.clone(),
+            size: good.len() as u64,
+        });
+        for t in &mut index.tensors {
+            // 2 つに分けた範囲もつなぐ
+            let (offset, half) = (t.blob.offset, t.blob.len / 2);
+            let rest = t.blob.len - half;
+            t.from = vec![
+                Span { offset, len: half },
+                Span {
+                    offset: offset + half,
+                    len: rest,
+                },
+            ];
+            t.blob.offset = 0;
+        }
+        let small = dir.path().join("small.dnst");
+        let mut w = Writer::create(&small).unwrap();
+        index.tokenizer = w.json(&d.tokenizer().unwrap()).unwrap();
+        w.finish(&index).unwrap();
+        let s = Dnst::open(&small).unwrap();
+        for (a, b) in s.index.tensors.iter().zip(&d.index.tensors) {
+            assert_eq!(s.read(a).unwrap(), d.read(b).unwrap(), "{}", a.name);
+        }
+        let t = &s.index.tensors[3];
+        let mut bad = good.clone();
+        bad[t.from[1].offset as usize] ^= 1;
+        std::fs::write(&data, &bad).unwrap();
+        assert!(matches!(s.read(t), Err(Error::Format(m)) if m.contains("changed")));
+        std::fs::write(&data, &good[1..]).unwrap();
+        assert!(Dnst::open(&small).is_err());
+        std::fs::remove_file(&data).unwrap();
+        assert!(matches!(Dnst::open(&small), Err(Error::Io { .. })));
+
+        let mut v1 = good;
+        v1[8] = 1;
+        let sum = *blake3::hash(&v1[..FIXED]).as_bytes();
+        v1[FIXED..FIXED + 32].copy_from_slice(&sum);
+        std::fs::write(&path, &v1).unwrap();
+        assert_eq!(Dnst::open(&path).unwrap().index, d.index);
     }
 
     proptest! {

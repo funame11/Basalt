@@ -132,29 +132,57 @@ fn find() -> Result<PathBuf> {
         })
 }
 
-fn features(s: &Structure, blocks: bool) -> u32 {
+fn features(s: &Structure) -> u32 {
     [
         (s.embed_norm, ffi::MODEL_EMBED_NORM),
         (s.attn_gate, ffi::MODEL_ATTN_GATE),
         (s.qk_norm, ffi::MODEL_QK_NORM),
         (s.post_norm, ffi::MODEL_POST_NORM),
         (s.half_rope, ffi::MODEL_HALF_ROPE),
-        (blocks, ffi::MODEL_BLOCK_WEIGHTS),
     ]
     .iter()
     .map(|&(on, bit)| if on { bit } else { 0 })
     .sum()
 }
 
-fn abi_encoding(e: Encoding) -> Option<u32> {
-    match e {
-        Encoding::F32 => Some(ffi::ENC_F32),
-        Encoding::Int4Group => Some(ffi::ENC_INT4_GROUP),
-        Encoding::Bf16 => Some(ffi::ENC_BF16),
-        Encoding::Q4K => Some(ffi::ENC_Q4_K),
-        Encoding::Q6K => Some(ffi::ENC_Q6_K),
-        Encoding::F16 | Encoding::Q80 => None,
-    }
+fn abi_encoding(t: &Entry) -> Result<u32> {
+    Ok(match t.encoding {
+        Encoding::F32 => ffi::ENC_F32,
+        Encoding::Int4Group => ffi::ENC_INT4_GROUP,
+        Encoding::Bf16 => ffi::ENC_BF16,
+        Encoding::Q4K => ffi::ENC_Q4_K,
+        Encoding::Q6K => ffi::ENC_Q6_K,
+        Encoding::F16 | Encoding::Q80 => {
+            return Err(Error::unsupported(tr!(
+                "{} in format {}",
+                "{} の形式 {}",
+                t.name,
+                t.encoding.name()
+            )));
+        }
+    })
+}
+
+/// エンジンに渡す、テンソルの説明。
+fn describe(t: &Entry, draft: bool) -> Result<ffi::Tensor> {
+    let id = if draft {
+        DraftKind::parse(&t.name).map(|(k, l)| (k as u32, l))
+    } else {
+        TensorRole::parse(&t.name).map(|r| (r.kind as u32, r.layer))
+    };
+    let (kind, layer) =
+        id.ok_or_else(|| Error::unsupported(tr!("tensor {}", "テンソル {}", t.name)))?;
+    Ok(ffi::Tensor {
+        kind,
+        layer: layer.unwrap_or(ffi::NO_LAYER),
+        encoding: abi_encoding(t)?,
+        first_row: t.first_row,
+        rows: t.rows,
+        cols: t.cols,
+        draft: draft.into(),
+        reserved: 0,
+        bytes: t.blob.len,
+    })
 }
 
 fn text(s: &[c_char]) -> String {
@@ -197,30 +225,16 @@ impl Native {
     pub fn load(d: &Dnst, c: &NativeConfig, progress: &mut dyn FnMut(u64)) -> Result<Self> {
         let m = &d.index.model;
         let draft = d.index.draft.as_ref().filter(|_| c.draft);
-        let draft_encoding = match draft {
-            Some(d) => Some(d.encoding().ok_or_else(|| {
-                Error::unsupported(pick(
-                    "a drafter whose matrices have different formats",
-                    "行列の形式がそろっていないドラフター",
-                ))
-            })?),
-            None => None,
-        };
-        let drafter = draft.map(|d| &d.config).zip(draft_encoding);
-        let mut n = Self::create(m, drafter, c, d.index.encodings())?;
-        for t in &d.index.tensors {
-            let role = TensorRole::parse(&t.name)
-                .ok_or_else(|| Error::unsupported(tr!("tensor {}", "テンソル {}", t.name)))?;
-            let id = (role.kind as u32, role.layer, false);
-            n.tensor(id, t, |b| d.read_into(&t.name, &t.blob, b))?;
-            progress(t.blob.len);
-        }
-        for t in draft.iter().flat_map(|d| &d.tensors) {
-            let (kind, layer) = DraftKind::parse(&t.name).ok_or_else(|| {
-                Error::unsupported(tr!("drafter tensor {}", "ドラフターのテンソル {}", t.name))
-            })?;
-            let id = (kind as u32, layer, true);
-            n.tensor(id, t, |b| d.read_into(&t.name, &t.blob, b))?;
+        let all = d.index.tensors.iter().map(|t| (t, false));
+        let all = all.chain(draft.iter().flat_map(|d| &d.tensors).map(|t| (t, true)));
+        let entries: Vec<_> = all.collect();
+        let list = entries
+            .iter()
+            .map(|&(t, draft)| describe(t, draft))
+            .collect::<Result<Vec<_>>>()?;
+        let mut n = Self::create(m, draft.map(|d| &d.config), c, &list)?;
+        for ((t, _), desc) in entries.iter().zip(&list) {
+            n.tensor(desc, |b| d.read_into(t, b))?;
             progress(t.blob.len);
         }
         // SAFETY: e は有効。
@@ -230,9 +244,9 @@ impl Native {
 
     fn create(
         m: &ModelConfig,
-        d: Option<(&DraftConfig, Encoding)>,
+        d: Option<&DraftConfig>,
         c: &NativeConfig,
-        encodings: Option<(Encoding, Encoding)>,
+        tensors: &[ffi::Tensor],
     ) -> Result<Self> {
         let n = m.layers.len();
         if [c.places.len(), c.copies.len(), c.attn_streamed.len()] != [n; 3] {
@@ -256,7 +270,7 @@ impl Native {
                 linear: m.layers[i].linear.into(),
             })
             .collect();
-        let draft = d.map(|(d, encoding)| ffi::DraftConfig {
+        let draft = d.map(|d| ffi::DraftConfig {
             n_layer: d.n_layer,
             d_ff: d.d_ff,
             n_head: d.n_head,
@@ -271,13 +285,8 @@ impl Native {
             n_targets: d.target_layers.len() as u32,
             rope_theta: d.rope_theta,
             norm_eps: d.norm_eps,
-            matrix_encoding: abi_encoding(encoding).unwrap_or(ffi::NONE),
-            reserved: 0,
             targets: d.target_layers.as_ptr(),
         });
-        let d = d.map(|d| d.0);
-        // 形式がそろっていなければ、エンジンは行列ごとの形式を見る
-        let same = |e: Option<Encoding>| e.map_or(Some(0), abi_encoding).unwrap_or(ffi::NONE);
         let config = ffi::Config {
             struct_size: size_of::<ffi::Config>() as u32,
             n_layer: m.n_layer(),
@@ -299,24 +308,29 @@ impl Native {
             post_norm_eps: m.post_norm_eps,
             logit_scale: m.logit_scale,
             logit_softcap: m.logit_softcap.unwrap_or(0.0),
-            features: features(&m.structure, encodings.is_none()),
-            matrix_encoding: same(encodings.map(|e| e.0)),
+            features: features(&m.structure),
+            n_tensors: tensors.len() as u32,
             vram_budget: c.vram_budget,
             pinned_budget: c.pinned_budget,
             layers: layers.as_ptr(),
             draft: draft.as_ref().map_or(std::ptr::null(), |d| d),
+            tensors: tensors.as_ptr(),
             rope_factors: match m.rope_factors.is_empty() {
                 true => std::ptr::null(),
                 false => m.rope_factors.as_ptr(),
             },
-            head_encoding: same(encodings.map(|e| e.1)),
             rope_dims: m.rope_dims.unwrap_or(0),
             linear_heads: m.linear.map_or(0, |l| l.heads),
             linear_key_heads: m.linear.map_or(0, |l| l.key_heads),
             linear_kernel: m.linear.map_or(0, |l| l.kernel),
             states,
             saved_states,
-            reserved: 0,
+            embed_scale: 1.0,
+            residual_scale: 1.0,
+            attn_scale: 0.0,
+            rope_scale: 1.0,
+            temp_beta: 0.0,
+            temp_origin: 0.0,
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
         let limits = Limits {
@@ -372,33 +386,14 @@ impl Native {
 
     fn tensor(
         &mut self,
-        (kind, layer, draft): (u32, Option<u32>, bool),
-        t: &Entry,
+        desc: &ffi::Tensor,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
-        let encoding = abi_encoding(t.encoding).ok_or_else(|| {
-            Error::unsupported(tr!(
-                "{} in format {} (only {}, Q4_K and Q6_K can be computed)",
-                "{} の形式 {}(計算できるのは {}、Q4_K、Q6_K だけです)",
-                t.name,
-                t.encoding.name(),
-                Encoding::Int4Group.name()
-            ))
-        })?;
-        let desc = ffi::Tensor {
-            kind,
-            layer: layer.unwrap_or(ffi::NO_LAYER),
-            encoding,
-            rows: t.rows,
-            cols: t.cols,
-            draft: draft.into(),
-            bytes: t.blob.len,
-        };
         let mut dst: *mut c_void = std::ptr::null_mut();
         // SAFETY: 引数はすべて有効。成功すれば dst は bytes バイト以上の書き込める領域を指す。
-        self.ok(unsafe { (self.h.api.tensor_begin)(self.h.e, &desc, &mut dst) })?;
+        self.ok(unsafe { (self.h.api.tensor_begin)(self.h.e, desc, &mut dst) })?;
         // SAFETY: 領域は commit まで、このスレッドだけが使う。
-        fill(unsafe { std::slice::from_raw_parts_mut(dst.cast(), t.blob.len as usize) })?;
+        fill(unsafe { std::slice::from_raw_parts_mut(dst.cast(), desc.bytes as usize) })?;
         // SAFETY: e は有効。
         self.ok(unsafe { (self.h.api.tensor_commit)(self.h.e) })
     }

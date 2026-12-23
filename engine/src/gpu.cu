@@ -1113,14 +1113,14 @@ void Gpu::download(void* dst, const void* src, size_t n) { CK(cudaMemcpy(dst, sr
 
 void Gpu::upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool) {
   const Mat::Parts z = Mat::parts(src.enc);
-  const int G = src.groups(), chunk = int(STAGE / Mat::bytes(32, src.cols, src.enc)) * 32;
+  const int G = src.groups(), rows = (src.rows + 31) / 32 * 32, chunk = int(STAGE / Mat::bytes(32, src.cols, src.enc)) * 32;
   cudaEvent_t done[2];
   for (auto& e : done) CK(cudaEventCreate(&e));
-  for (int r = 0, i = 0; r < src.rows; r += chunk, i ^= 1) {
+  for (int r = 0, i = 0; r < rows; r += chunk, i ^= 1) {
     CK(cudaEventSynchronize(done[i]));
-    const int n = std::min(chunk, src.rows - r);
+    const int n = std::min(chunk, rows - r);
     const Mat m = Mat::at(d->stage[i], n, src.cols, src.enc);
-    pool.each(n, 32, [&](int a, int b) { to_gpu_layout(src, r + a, r + b, m, -r); });
+    pool.each(n, 32, [&](int a, int b) { to_gpu_layout(src, r + a, std::min(r + b, src.rows), m, -r); });
     const size_t o = size_t(at + r) * G, k = size_t(n) * G;
     CK(cudaMemcpyAsync(dst.codes + o * z.codes, m.codes, k * z.codes, cudaMemcpyHostToDevice, d->c));
     CK(cudaMemcpyAsync(dst.aux + o * z.aux, m.aux, k * z.aux, cudaMemcpyHostToDevice, d->c));

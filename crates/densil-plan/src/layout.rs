@@ -72,8 +72,14 @@ impl Shape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sizes {
     pub n_layer: u32,
-    /// FFN 1 層分の重み。
+    /// VRAM と固定メモリに置く、FFN 1 層分の重み。大きさの違う層があれば、最大のもの。
     pub ffn_layer: u64,
+    /// 同じく、CPU と内蔵 GPU が計算するときの並び。
+    pub ffn_ram: u64,
+    /// 常駐する層を、実行中に RAM へ移して戻すために、RAM に要る大きさ。
+    pub ffn_backed: u64,
+    /// VRAM に置く FFN の、全層の合計。
+    pub ffn_total: u64,
     /// Attention と正規化の重み 1 層分。種類の違う層があれば、最大のもの。
     pub attn_layer: u64,
     /// 全層の Attention と正規化。
@@ -88,32 +94,49 @@ pub struct Sizes {
     pub work: u64,
     /// 線形 Attention の、系列 1 つの全層の状態。
     pub state: u64,
-    /// すべて VRAM に置く必要があるモデルの、FFN の全層の合計。
-    pub fixed: Option<u64>,
 }
 
 impl Sizes {
     /// `draft` には、使えることを確かめたドラフターだけを渡す。
     pub fn new(i: &Index, draft: Option<&Draft>, shape: Shape) -> Self {
         let c = &i.model;
-        let get = |k, l| i.tensor(k, l).map_or(0, |t| t.blob.len);
+        // GPU の行列は、32 行の倍数に切り上げて置く
+        let native = |t: &Entry| -> u64 {
+            let rows = match t.rows {
+                1 => 1,
+                n => (n as usize).next_multiple_of(32),
+            };
+            let n = t.encoding.bytes(rows, t.cols as usize);
+            n.map_or(t.blob.len, |n| n as u64).next_multiple_of(PAGE)
+        };
+        let get = |k, l| -> u64 { i.pieces(k, l).map(native).sum() };
+        let ram = |l| -> (u64, bool) {
+            let kinds = TensorKind::ALL.into_iter().filter(|k| k.is_ffn_weight());
+            let all = kinds.flat_map(move |k| i.pieces(k, Some(l)));
+            all.fold((0, true), |(sum, same), t| {
+                let n = t.encoding.ram_bytes(t.rows as usize, t.cols as usize);
+                let n = n.map_or(t.blob.len, |n| n as u64);
+                let fits = same && n == t.blob.len;
+                (sum + n.next_multiple_of(PAGE), fits)
+            })
+        };
         // 層によって大きさが違うモデルでも足りるよう、最大の層に合わせる
         let each = |ffn: bool| {
             (0..c.n_layer()).map(move |l| -> u64 {
                 TensorKind::ALL
                     .into_iter()
                     .filter(|k| k.per_layer() && k.is_ffn_weight() == ffn)
-                    .map(|k| get(k, Some(l)).next_multiple_of(PAGE))
+                    .map(|k| get(k, Some(l)))
                     .sum()
             })
         };
         let layer = |ffn| each(ffn).max().unwrap_or(0);
-        let encodings = i.encodings();
         // Q4_K の計算に使う、32 要素ごとの和
-        let q4k = match encodings {
-            Some((matrix, head)) => matrix == Encoding::Q4K || head == Encoding::Q4K,
-            None => true,
-        } || draft.is_some_and(|d| d.encoding() == Some(Encoding::Q4K));
+        let mut all = i
+            .tensors
+            .iter()
+            .chain(draft.iter().flat_map(|d| &d.tensors));
+        let q4k = all.any(|t| t.encoding == Encoding::Q4K);
         let sums = u64::from(widest(c)) / 32 * u64::from(MAX_BATCH) * 4;
         let table = |t: &&Entry| DraftKind::parse(&t.name).is_some_and(|k| k.0.in_ram());
         let bytes = |ram: bool| -> u64 {
@@ -125,6 +148,17 @@ impl Sizes {
         Self {
             n_layer: c.n_layer(),
             ffn_layer: layer(true),
+            ffn_ram: (0..c.n_layer()).map(|l| ram(l).0).max().unwrap_or(0),
+            ffn_backed: (0..c.n_layer())
+                .zip(each(true))
+                .map(|(l, native)| match ram(l) {
+                    (n, true) => n,
+                    // RAM の並びからは戻せないので、外している間は元の重みも置く
+                    (n, false) => n + native,
+                })
+                .max()
+                .unwrap_or(0),
+            ffn_total: each(true).sum(),
             attn_layer: layer(false),
             attn_total: each(false).sum(),
             head: get(TensorKind::Output, None) + get(TensorKind::OutputNorm, None),
@@ -133,16 +167,12 @@ impl Sizes {
             kv: kv_bytes(c, shape),
             work: work_bytes(c, shape) + if q4k { sums } else { 0 },
             state: state_bytes(c),
-            fixed: encodings.is_none().then(|| each(true).sum()),
         }
     }
 
     /// 行参照する入力埋め込みを除いた、毎ステップ読む重みの合計。
     pub fn weights(&self) -> u64 {
-        let ffn = self
-            .fixed
-            .unwrap_or(u64::from(self.n_layer) * self.ffn_layer);
-        self.tier2() + ffn
+        self.tier2() + self.ffn_total
     }
 
     /// Attention と出力ヘッド。

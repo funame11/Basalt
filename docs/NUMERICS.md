@@ -12,7 +12,7 @@ These rules keep the output bit-for-bit identical no matter which device compute
 
 ## Identical on every device
 
-This covers the three matrix products of the FFN and the steps between them. Every device returns the same bits. The matrices are in `INT4_GROUP` or `Q4_K`; the `Q4_K` formula is under "Q4_K and Q6_K matrix products" below.
+This covers the three matrix products of the FFN and the steps between them. Every device returns the same bits. Each matrix may have its own format; the formulas for ggml formats are under "Q4_K and Q6_K matrix products" below.
 
 ### Converting activations to INT8
 
@@ -78,6 +78,14 @@ Q4_K:  s = Σk ls[k] * (Σ code[i] * q[i])      integer
 Q6_K:  s = Σk scale[k] * (Σ (code[i] - 32) * q[i])
        acc = fma(float(s) * xs, d, acc)
 ```
+
+### Expanded forms in RAM
+
+The CPU and the integrated GPU read formats that are slow to unpack in an expanded form. Expanding only rearranges integers, so the result is the same bit for bit.
+
+| Form | One group (256 elements) | Used for |
+|---|---|---|
+| W8 | 276 bytes: `d` (f32), 16 scales (int8), 256 values (int8) | Q6_K (`value = code − 32`) |
 
 ### Linear attention (Gated DeltaNet)
 

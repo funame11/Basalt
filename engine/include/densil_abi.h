@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 5u
+#define DENSIL_ABI_VERSION 6u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -50,7 +50,7 @@ typedef struct densil_layer {
   uint32_t linear;      // 1 なら、KV の代わりに系列ごとの状態を持つ線形 Attention(Gated DeltaNet)
 } densil_layer;
 
-// DFlash-2 ドラフター
+// DFlash-2 ドラフター。行列の形式は densil_config.tensors で渡す
 typedef struct densil_draft_config {
   uint32_t n_layer, d_ff, n_head, n_kv_head;
   uint32_t block, top_k;  // 1 回に扱う位置の数(先頭は確定済みのトークン)と、位置ごとの候補数
@@ -58,7 +58,6 @@ typedef struct densil_draft_config {
   uint32_t conv_kernel, conv_group;
   uint32_t window, mask_token, n_targets;
   float rope_theta, norm_eps;
-  uint32_t matrix_encoding, reserved;  // 層の行列と、中間特徴をまとめる行列の形式。INT4_GROUP か Q4_K
   const uint32_t* targets;  // 入力を受け取る本体の層。n_targets 個
 } densil_draft_config;
 
@@ -68,7 +67,37 @@ typedef struct densil_draft_config {
 #define DENSIL_MODEL_QK_NORM 4u      // Q と K をヘッドごとに正規化する
 #define DENSIL_MODEL_POST_NORM 8u    // 残差に足す前にも正規化する
 #define DENSIL_MODEL_HALF_ROPE 16u   // RoPE で、前半と後半の要素を組にする
-#define DENSIL_MODEL_BLOCK_WEIGHTS 32u  // 行列ごとに形式が違ってよい。すべて常駐で、ドラフターと線形 Attention は使えない
+#define DENSIL_MODEL_NO_PRE_NORM 32u  // Attention と FFN の前で正規化しない(POST_NORM と組み合わせる)
+
+// 行列の形式。並びは docs/FORMAT.md にある。INT4_GROUP のほかは ggml と同じ
+#define DENSIL_ENC_F32 0u
+#define DENSIL_ENC_INT4_GROUP 1u
+#define DENSIL_ENC_BF16 2u
+#define DENSIL_ENC_Q4_K 3u
+#define DENSIL_ENC_Q6_K 4u
+#define DENSIL_NO_LAYER 0xFFFFFFFFu
+// 線形 Attention のテンソルの kind。L = linear_heads、K = linear_key_heads、C = (2K + L) * 128
+#define DENSIL_KIND_LINEAR_IN 26u     // [C + L * 128][d_model] Q、K、V とゲート
+#define DENSIL_KIND_LINEAR_CTL 27u    // [2L][d_model] β と α
+#define DENSIL_KIND_LINEAR_CONV 28u   // [C][linear_kernel] 古い位置から順の係数。F32
+#define DENSIL_KIND_LINEAR_DECAY 29u  // [1][L] 減衰の係数(負の値)。F32
+#define DENSIL_KIND_LINEAR_BIAS 30u   // [1][L] α に足す値。F32
+#define DENSIL_KIND_LINEAR_NORM 31u   // [1][128] F32
+#define DENSIL_KIND_LINEAR_OUT 32u    // [d_model][L * 128]
+// Q、K、V に足す値。[1][幅] F32。あるモデルだけが渡す
+#define DENSIL_KIND_ATTN_Q_BIAS 33u
+#define DENSIL_KIND_ATTN_K_BIAS 34u
+#define DENSIL_KIND_ATTN_V_BIAS 35u
+
+// 1 つのテンソル。kind は densil_core::TensorKind。
+// 行の途中で形式が変わる行列は、行の範囲ごとに分けて渡す。
+typedef struct densil_tensor {
+  uint32_t kind, layer, encoding;
+  uint32_t first_row, rows, cols;  // 行 [first_row, first_row + rows)
+  uint32_t draft;  // 1 ならドラフターのテンソル
+  uint32_t reserved;
+  uint64_t bytes;
+} densil_tensor;
 
 typedef struct densil_config {
   uint32_t struct_size;  // sizeof(densil_config)
@@ -83,42 +112,24 @@ typedef struct densil_config {
   float norm_eps, post_norm_eps, logit_scale;
   float logit_softcap;    // 0 は上限なし
   uint32_t features;      // DENSIL_MODEL_* の組み合わせ
-  uint32_t matrix_encoding;  // 層の行列の形式。INT4_GROUP か Q4_K。BLOCK_WEIGHTS では使わない
+  uint32_t n_tensors;
   uint64_t vram_budget;   // このエンジンが確保してよい VRAM(バイト)
   uint64_t pinned_budget; // 転送用に固定してよい RAM(バイト)
   const densil_layer* layers;        // n_layer 個。呼び出しの間だけ有効ならよい
   const densil_draft_config* draft;  // NULL ならドラフターなし
+  const densil_tensor* tensors;      // これから渡すすべてのテンソル。n_tensors 個。呼び出しの間だけ有効ならよい
   const float* rope_factors;  // RoPE の周波数を割る値(head_dim / 2 個)。NULL ならそのまま。呼び出しの間だけ有効ならよい
-  uint32_t head_encoding; // 出力ヘッドの形式。INT4_GROUP、Q4_K、Q6_K。BLOCK_WEIGHTS では使わない
   uint32_t rope_dims;     // ヘッドの先頭から、RoPE で回す要素の数。0 は全部
   // 線形 Attention。ヘッドの次元は 128。Q と K のヘッドは、V のヘッドが番号の余りで分け合う。なければ 0
   uint32_t linear_heads, linear_key_heads, linear_kernel;
   uint32_t states;        // 線形 Attention の状態を、VRAM に置く数
   uint32_t saved_states;  // RAM に置く数。使い始めるまで確保しない
-  uint32_t reserved;
+  // 構造の違い。標準の値以外は、まだ対応していない
+  float embed_scale, residual_scale;  // 入力埋め込みと、残差に足す値に掛ける。標準は 1
+  float attn_scale;       // Q と K の内積に掛ける。0 なら 1 / √head_dim
+  float rope_scale;       // 余弦と正弦に掛ける(YaRN)。標準は 1
+  float temp_beta, temp_origin;  // Q に 1 + temp_beta * ln(1 + ⌊位置 / temp_origin⌋) を掛ける。0 なら掛けない
 } densil_config;
-
-// kind は densil_core::TensorKind。encoding は 0 = F32、1 = INT4_GROUP(docs/FORMAT.md)、2 = BF16、3 = Q4_K、4 = Q6_K(ggml と同じ並び)
-#define DENSIL_ENC_F32 0u
-#define DENSIL_ENC_INT4_GROUP 1u
-#define DENSIL_ENC_BF16 2u
-#define DENSIL_ENC_Q4_K 3u
-#define DENSIL_ENC_Q6_K 4u
-#define DENSIL_NO_LAYER 0xFFFFFFFFu
-// 線形 Attention のテンソルの kind。L = linear_heads、K = linear_key_heads、C = (2K + L) * 128
-#define DENSIL_KIND_LINEAR_IN 26u     // [C + L * 128][d_model] Q、K、V とゲート
-#define DENSIL_KIND_LINEAR_CTL 27u    // [2L][d_model] β と α。形式は Q6_K
-#define DENSIL_KIND_LINEAR_CONV 28u   // [C][linear_kernel] 古い位置から順の係数。F32
-#define DENSIL_KIND_LINEAR_DECAY 29u  // [1][L] 減衰の係数(負の値)。F32
-#define DENSIL_KIND_LINEAR_BIAS 30u   // [1][L] α に足す値。F32
-#define DENSIL_KIND_LINEAR_NORM 31u   // [1][128] F32
-#define DENSIL_KIND_LINEAR_OUT 32u    // [d_model][L * 128]
-
-typedef struct densil_tensor {
-  uint32_t kind, layer, encoding, rows, cols;
-  uint32_t draft;  // 1 ならドラフターのテンソル
-  uint64_t bytes;
-} densil_tensor;
 
 // 1 つの系列の、確定した KV。表の i 番目は、位置 256i〜256i+255 を持つブロックの番号。
 // ローカル層の範囲から外れた位置は DENSIL_NONE でよい。
@@ -215,9 +226,9 @@ typedef struct densil_layer_time {
 } densil_layer_time;
 
 static_assert(sizeof(densil_layer) == 24, "densil_layer");
-static_assert(sizeof(densil_draft_config) == 72, "densil_draft_config");
-static_assert(sizeof(densil_config) == 160, "densil_config");
-static_assert(sizeof(densil_tensor) == 32, "densil_tensor");
+static_assert(sizeof(densil_draft_config) == 64, "densil_draft_config");
+static_assert(sizeof(densil_config) == 184, "densil_config");
+static_assert(sizeof(densil_tensor) == 40, "densil_tensor");
 static_assert(sizeof(densil_seq) == 32, "densil_seq");
 static_assert(sizeof(densil_token) == 12, "densil_token");
 static_assert(sizeof(densil_sampling) == 24, "densil_sampling");
@@ -241,7 +252,7 @@ DENSIL_API const char* densil_last_error(void);
 DENSIL_API densil_status densil_engine_create(const densil_config* config, densil_engine** out);
 DENSIL_API void densil_engine_destroy(densil_engine* e);
 
-// 重みを 1 つずつ渡す。begin が返す領域に書き、commit で確定する。
+// tensors に挙げた重みを、1 つずつ渡す。順序は問わない。begin が返す領域に書き、commit で確定する。
 DENSIL_API densil_status densil_tensor_begin(densil_engine* e, const densil_tensor* t, void** dst);
 DENSIL_API densil_status densil_tensor_commit(densil_engine* e);
 // すべての重みがそろったことを確かめ、計算を始められる状態にする。

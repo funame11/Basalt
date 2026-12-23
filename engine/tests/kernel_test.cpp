@@ -110,7 +110,7 @@ TEST(Matmul, EveryDeviceMatchesTheReference) {
     if (!ig) continue;
     std::fill_n(o.host, expect.size(), 0.f);
     const auto id = [&](void* p, size_t n) { return ig->share(p, n); };
-    const Igpu::Input in{id(x.q.host, size_t(cols) * T), id(x.sum.host, x.groups * T * 4 + 32), id(x.scale.host, x.groups * T * 4 + 32), int(x.groups), T};
+    const Igpu::Input in{id(x.q.host, size_t(cols) * T), id(x.sum.host, x.groups * T * 4 + 32), -1, id(x.scale.host, x.groups * T * 4 + 32), int(x.groups), T};
     ig->submit(in, {{wid, 0, rows, 64, id(o.host, size_t(rows) * T * 4)}});
     ig->wait();
     EXPECT_TRUE(same(o.host + 64 * T, expect.data() + 64 * T, expect.size() - 64 * T)) << "内蔵 GPU T=" << T;
@@ -614,7 +614,7 @@ TEST(Igpu, SharedMemoryStaysCoherent) try {
   const size_t n = size_t(rows) * T;
   HostMem q(cols * T), sum(PAGE), scale(PAGE), out(n * 4);
   const auto id = [&](const HostMem& h) { return ig->share(h.data(), h.size()); };
-  const Igpu::Input in{id(q), id(sum), id(scale), cols / GROUP, T};
+  const Igpu::Input in{id(q), id(sum), -1, id(scale), cols / GROUP, T};
   const int wid = id(w), oid = id(out);
   const Act x{reinterpret_cast<int8_t*>(q.data()), reinterpret_cast<float*>(sum.data()), reinterpret_cast<float*>(scale.data())};
   auto* const o = reinterpret_cast<float*>(out.data());
@@ -698,7 +698,7 @@ TEST(Matmul, DISABLED_Throughput) {
     pool.awake(false);
     double igpu = 0;
     if (ig) {
-      const Igpu::Input in{ig->share(x.q.host, size_t(cols) * T), ig->share(x.sum.host, size_t(G) * T * 4), ig->share(x.scale.host, size_t(G) * T * 4), G, T};
+      const Igpu::Input in{ig->share(x.q.host, size_t(cols) * T), ig->share(x.sum.host, size_t(G) * T * 4), -1, ig->share(x.scale.host, size_t(G) * T * 4), G, T};
       const int oid = ig->share(out.data(), out.size());
       igpu = rate([&](int c) { ig->submit(in, {{wid, pages(bytes) * c, rows, 0, oid}}), ig->wait(); });
     }
@@ -725,7 +725,7 @@ TEST(Matmul, DISABLED_Throughput) {
     const bool both = T == 8 && ig;
     Igpu::Input in{};
     int oid = 0;
-    if (both) in = {ig->share(x.q.host, size_t(cols) * T), ig->share(x.sum.host, size_t(G) * T * 4), ig->share(x.scale.host, size_t(G) * T * 4), G, T}, oid = ig->share(out.data(), out.size());
+    if (both) in = {ig->share(x.q.host, size_t(cols) * T), ig->share(x.sum.host, size_t(G) * T * 4), -1, ig->share(x.scale.host, size_t(G) * T * 4), G, T}, oid = ig->share(out.data(), out.size());
     pool.awake(true);
     double f = both ? .4 : 0;
     const auto start = Clock::now();

@@ -24,15 +24,19 @@ constexpr int GROUP = 256, HEAD_DIM = 128, KV_BLOCK = DENSIL_KV_BLOCK, MAX_BATCH
 constexpr size_t PAGE = 4096;
 constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 
-// INT4 行列。1 群 = 256 要素。値 = scale * code - min_base * min_mul(docs/FORMAT.md)。
-// 領域は 符号[rows * groups * 128]、{scale, min_base}[rows * groups * 4]、min_mul[rows * groups] の順に続く。
-// CPU 用は行、群の順。NVIDIA GPU 用は 32 行を 1 組にし、組、群、(16 バイトごとの)行の順に並べる。
+// 行列の形式。1 群 = 256 要素で、どの形式も 1 群のバイト数が決まっている。並びは docs/FORMAT.md。
 //
-// ggml の Q4_K と Q6_K も使う。CPU 用は ggml と同じ並びで、codes だけがその先頭を指す。計算できるのは Q4_K だけ。
-// GPU 用の並びは INT4 と同じ組の順で、1 群につき次を持つ。
-//   Q4_K: 符号 128、{d, dmin, 6 ビットの係数 16 個} 16
-//   Q6_K: 下位 4 ビット 128 と上位 2 ビット 64、係数 16、d 2
-enum class Enc : uint32_t { Int4 = DENSIL_ENC_INT4_GROUP, Q4K = DENSIL_ENC_Q4_K, Q6K = DENSIL_ENC_Q6_K };
+// 置き場所によって、並びが 3 通りある。
+//   ファイル: INT4_GROUP は符号、{scale, min_base}、min_mul の順に全行分が続く。ほかは ggml のブロックの列で、codes だけがその先頭を指す。
+//   GPU(VRAM と固定メモリ): 1 群を codes、aux、mul に分ける。どれも 32 行を 1 組にし、組、群、(codes は 16 バイトごとの)行の順に並べる。
+//   RAM: ram_form() の形式に開く。CPU と内蔵 GPU が計算する。開く必要がなければファイルと同じ並び。
+enum class Enc : uint32_t {
+  Int4 = DENSIL_ENC_INT4_GROUP,
+  Q4K = DENSIL_ENC_Q4_K,
+  Q6K = DENSIL_ENC_Q6_K,
+  // RAM だけで使う共通形式。値 = d * scale[i / 16] * value[i]。1 群は {d 単精度, scale 符号付き 8 ビット[16], value 符号付き 8 ビット[256]}
+  W8 = 256,
+};
 struct Mat {
   uint8_t *codes, *aux, *mul;
   int rows, cols;
@@ -41,7 +45,15 @@ struct Mat {
     size_t codes, aux, mul;  // 1 群あたりのバイト数
     constexpr size_t all() const { return codes + aux + mul; }
   };
-  static constexpr Parts parts(Enc e) { return e == Enc::Int4 ? Parts{128, 4, 1} : e == Enc::Q4K ? Parts{128, 16, 0} : Parts{192, 16, 2}; }
+  static constexpr Parts parts(Enc e) {
+    switch (e) {
+      case Enc::Int4: return {128, 4, 1};
+      case Enc::Q4K: return {128, 16, 0};  // aux は {d, dmin, 6 ビットの係数 16 個}
+      case Enc::Q6K: return {192, 16, 2};  // codes は下位 4 ビット 128 と上位 2 ビット 64
+      case Enc::W8: return {276, 0, 0};
+    }
+    return {};
+  }
   int groups() const { return cols / GROUP; }
   static constexpr size_t bytes(int rows, int cols, Enc e = Enc::Int4) { return size_t(rows) * (cols / GROUP) * parts(e).all(); }
   static Mat at(void* p, int rows, int cols, Enc e = Enc::Int4) {
@@ -51,20 +63,21 @@ struct Mat {
     return {b, b + n * s.codes, b + n * (s.codes + s.aux), rows, cols, e};
   }
   size_t bytes() const { return bytes(rows, cols, enc); }
-  // 行 [r, r + n)。GPU 用の並びでは、どちらも 32 の倍数にする。
-  Mat slice(int r, int n) const {
-    const size_t o = size_t(r) * groups();
-    const Parts s = parts(enc);
-    return {codes + o * s.codes, aux + o * s.aux, mul + o * s.mul, n, cols, enc};
-  }
 };
+// 計算できる形式か。
+constexpr bool known(uint32_t e) { return e == DENSIL_ENC_INT4_GROUP || e == DENSIL_ENC_Q4_K || e == DENSIL_ENC_Q6_K; }
+// CPU と内蔵 GPU が計算するときの形式。復元が重い形式だけを開く。
+constexpr Enc ram_form(Enc e) { return e == Enc::Q6K ? Enc::W8 : e; }
+// 下限の項のために使う、活性値の和。Int4 は Act::sum、Q4K は Act::sub。
+constexpr bool uses_sum(Enc e) { return e == Enc::Int4; }
+constexpr bool uses_sub(Enc e) { return e == Enc::Q4K; }
 
 // INT8 化した活性値。q は [群][トークン][256]、sum と scale は [群][トークン]。
 // 256 要素の群ごとに係数を持ち、sum には係数を掛けてある。
 struct Act {
   int8_t* q;
   float *sum, *scale;
-  int* sub = nullptr;  // 32 要素ごとの和 [群][トークン][8]。Q4_K だけが使う
+  int* sub = nullptr;  // 32 要素ごとの和 [群][トークン][8]
 };
 
 using Clock = std::chrono::steady_clock;
