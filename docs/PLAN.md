@@ -505,6 +505,10 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-09 done.** Added the splitting rules `tekken` (Mistral) and `dbrx` (Phi-4). Using the real vocabularies, documents, code, many languages and randomly mixed characters were compared with llama.cpp: all 40,076 tokens match for `tekken` and all 40,978 for `dbrx`. The comparison is `tools/quality/tokens.py`. Given a URL, it downloads only the header.
+
+  - The published Phi-4 file replaces one vocabulary entry with a special token (U+FFFD) but keeps the 7 merge rules that would produce it, so loading failed. Special tokens are taken out first, so those rules can never apply. Only rules that provably never apply are dropped. Any other missing entry is still refused.
+  - For Qwen3.8, text with characters that can be composed (such as "e" plus an accent mark) gives different tokens from llama.cpp. The original model asks for NFC normalization, which Densil follows and llama.cpp does not. Text already in NFC matches.
 - 2026-12-24 **P4-07 done.** The real Qwen3.8 27B GSQ-RCO IQ3_XXS matches llama.cpp with the same GGUF, within the tolerances in `QUALITY.md` (two sets, long texts and chats, 1,915 positions). DFlash-2, 8 simultaneous requests, prefix sharing, cancellation, JSON Schema, tools and a three-turn conversation were checked too. One request runs at **23.4 tok/s**, 3.8 times llama.cpp and 1.4 times the current Qwen3.8 (16.5). Densil beat llama.cpp in all four conditions (`BASELINE.md`).
 
   - **Fixed a regression from P4-06.** The new plans use almost the whole VRAM budget. After CUDA's own share only 30 MiB stayed free, so the engine decided right after starting that VRAM was short and ran fewer requests at once. The headroom went from 128 to 192 MiB, and the total for 4 requests without speculation went from 8.7 to 21.5 tok/s.

@@ -1,7 +1,7 @@
 //! BPE トークナイザ。分割規則は llama.cpp a902b6a89 の `llama-vocab.cpp` に合わせる。
 
 use densil_core::{Error, Result, tr};
-use densil_format::tokenizer::{LLAMA3, TokenizerSpec};
+use densil_format::tokenizer::{LLAMA3, TEKKEN, TokenizerSpec};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use tokenizers::{DecodeOptions, EncodeOptions};
@@ -12,8 +12,13 @@ const USER_DEFINED: u32 = 4;
 
 /// GGUF の分割規則の名前から、正規表現と「語彙に丸ごとある語は結合規則を使わない」設定を得る。
 fn pre_tokenizer(name: &str) -> Result<(String, bool)> {
-    const CASED: &str = r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*(?i:'s|'t|'re|'ve|'m|'ll|'d)?";
-    const TAIL: &str = r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    // 大文字と小文字の境目で分ける。区別するのは ASCII だけ。`end` は語の後ろに付ける短縮形
+    let cased = |end: &str, digits: &str| {
+        format!(
+            r"[^\r\n\p{{L}}\p{{N}}]?(?:(?=[\p{{L}}\p{{M}}])[^a-z])*(?:(?=[\p{{L}}\p{{M}}])[^A-Z])+{end}|[^\r\n\p{{L}}\p{{N}}]?(?:(?=[\p{{L}}\p{{M}}])[^a-z])+(?:(?=[\p{{L}}\p{{M}}])[^A-Z])*{end}|{digits}| ?[^\s\p{{L}}\p{{N}}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        )
+    };
+    const SHORT: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)?";
     // Llama 3 と Qwen2。違いは、まとめる数字の桁数だけ
     let words = |digits: &str| {
         format!(
@@ -22,14 +27,17 @@ fn pre_tokenizer(name: &str) -> Result<(String, bool)> {
     };
     match name {
         n if LLAMA3.contains(&n) => Ok((words(r"\p{N}{1,3}"), true)),
+        // 語彙に丸ごとある語でも、結合規則だけで作る
+        "dbrx" => Ok((words(r"\p{N}{1,3}"), false)),
         "qwen2" => Ok((words(r"\p{N}"), false)),
         // qwen2 との違いは、結合文字を文字に含めることと、記号の扱い
         "qwen35" => Ok((
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".into(),
             false,
         )),
-        "inkling2" => Ok((format!("{CASED}{TAIL}"), true)),
-        "gpt-4o" | "llama4" => Ok((format!("{CASED}{TAIL}"), false)),
+        "inkling2" => Ok((cased(SHORT, r"\p{N}{1,3}"), true)),
+        "gpt-4o" | "llama4" => Ok((cased(SHORT, r"\p{N}{1,3}"), false)),
+        n if TEKKEN.contains(&n) => Ok((cased("", r"\p{N}"), true)),
         n => Err(Error::unsupported(tr!("tokenizer splitting rules {n}", "トークナイザの分割規則 {n}"))),
     }
 }
@@ -191,17 +199,28 @@ fn to_json(spec: &TokenizerSpec) -> Result<String> {
             )));
         }
     }
-    let merges = spec
-        .merges
-        .iter()
-        .map(|m| {
-            m.split_once(' ')
-                .map(|(a, b)| json!([a, b]))
-                .ok_or_else(|| {
-                    Error::format(tr!("invalid merge rule {m:?}", "結合規則 {m:?} が不正です"))
-                })
+    // 特別なトークンは先に取り出されるので、それを含む文字列を作る規則は使われない。
+    // 語彙の一部を特別なトークンに置き換えた配布物では、そのような規則だけが残っている
+    let bytes = byte_values();
+    let unreachable = |text: &str| {
+        let text: Option<Vec<u8>> = text.chars().map(|c| bytes.get(&c).copied()).collect();
+        let special = spec.tokens.iter().zip(&spec.types);
+        let mut special = special.filter(|(_, ty)| matches!(**ty, CONTROL | USER_DEFINED));
+        text.is_some_and(|b| {
+            special.any(|(t, _)| !t.is_empty() && b.windows(t.len()).any(|w| w == t.as_bytes()))
         })
-        .collect::<Result<Vec<_>>>()?;
+    };
+    let mut merges = Vec::with_capacity(spec.merges.len());
+    for m in &spec.merges {
+        let (a, b) = m.split_once(' ').ok_or_else(|| {
+            Error::format(tr!("invalid merge rule {m:?}", "結合規則 {m:?} が不正です"))
+        })?;
+        let whole = format!("{a}{b}");
+        // 語彙にない文字列を作る規則が使われうるなら、読み込むときにエラーになる
+        if [a, b, &whole].iter().all(|t| vocab.contains_key(*t)) || !unreachable(&whole) {
+            merges.push(json!([a, b]));
+        }
+    }
     let normalizer = spec.nfc.then(|| json!({"type": "NFC"}));
     let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false});
     Ok(json!({
@@ -305,6 +324,45 @@ pub(crate) mod tests {
         };
         assert_eq!(split("qwen2"), ["it", "'S", " x", "1", "2"]);
         assert_eq!(split("llama-bpe"), ["it", "'S", " x", "12"]);
+        assert_eq!(split("dbrx"), ["it", "'S", " x", "12"]);
+        // 短縮形をまとめる規則はないが、「'S」は記号の付いた 1 語になる
+        assert_eq!(split("tekken"), ["it", "'S", " x", "1", "2"]);
+    }
+
+    /// 結合規則で作れない語を語彙から丸ごと取るかは、規則の名前で決まる。
+    #[test]
+    fn only_some_rules_take_whole_words() {
+        let ids = |pre: &str| {
+            let mut s = tiny();
+            s.pre = pre.into();
+            Tokenizer::new(&s).unwrap().encode("abc").unwrap()
+        };
+        assert_eq!(ids("tekken"), [257]);
+        assert_eq!(ids("llama-bpe"), [257]);
+        assert_eq!(ids("dbrx"), [256, u32::from(b'c')]);
+    }
+
+    /// phi-4 の配布物は、U+FFFD の番号を特別なトークンに置き換え、結合規則を残している。
+    #[test]
+    fn drops_only_merges_that_can_never_apply() {
+        let mut s = tiny();
+        s.tokens
+            .extend(["\u{EF}\u{BF}", "\u{FFFD}"].map(String::from));
+        s.types.extend([1, CONTROL]);
+        let rules = [
+            "\u{EF} \u{BF}",
+            "\u{EF}\u{BF} \u{BD}",
+            "\u{EF}\u{BF}\u{BD} a",
+        ];
+        s.merges.extend(rules.map(String::from));
+        let t = Tokenizer::new(&s).unwrap();
+        assert_eq!(
+            t.encode("a\u{FFFD}ab").unwrap(),
+            [u32::from(b'a'), 260, 256]
+        );
+        // 使われうる規則が語彙にない文字列を作るなら、黙って外さずに断る
+        s.merges.push("a c".into());
+        assert!(Tokenizer::new(&s).is_err());
     }
 
     #[test]
