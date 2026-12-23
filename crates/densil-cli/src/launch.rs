@@ -2,9 +2,14 @@
 
 use crate::model;
 use densil_core::{Error, Result, pick, say, tr};
-use densil_format::convert::Quant;
-use densil_format::dnst::Dnst;
+use densil_format::convert::{Quant, outline};
+use densil_format::dnst::{Dnst, Index};
+use densil_format::gguf::Gguf;
+use densil_format::tokenizer::TokenizerSpec;
+use densil_plan::Place;
 use densil_plan::machine::{Machine, free_space};
+use densil_sched::{Forecast, Options};
+use densil_text::{ChatTemplate, Tokenizer};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -14,8 +19,11 @@ use std::process::Command;
 
 #[derive(clap::Args)]
 pub struct Launch {
-    /// Model name (muse or qwen3.8) or a .dnst file. If left out, choose from a list
+    /// Model name (muse or qwen3.8), or a .gguf or .dnst file. If left out, choose from a list
     model: Option<String>,
+    /// GGUF file of a DFlash-2 drafter to use with a .gguf model
+    #[arg(long, value_name = "GGUF")]
+    draft: Option<PathBuf>,
     /// Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder
     #[arg(short, long)]
     dir: Option<PathBuf>,
@@ -46,6 +54,18 @@ struct Source {
     file: &'static str,
     size: u64,
     sha256: &'static str,
+}
+
+impl Source {
+    fn url(&self) -> String {
+        let Self {
+            repo,
+            revision,
+            file,
+            ..
+        } = self;
+        format!("https://huggingface.co/{repo}/resolve/{revision}/{file}")
+    }
 }
 
 struct Item {
@@ -110,10 +130,6 @@ static CATALOG: [Item; 2] = [
         size: 16_250_000_000,
     },
 ];
-
-/// 動作を確かめた構成。表示される容量は、公称より少し小さい。
-const VRAM: u64 = 7_500 << 20;
-const RAM: u64 = 30_000 << 20;
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / 1e9)
@@ -274,14 +290,215 @@ fn fetch(url: &str, s: &Source, to: &Path) -> Result<()> {
     fs::rename(&part, to).map_err(|e| Error::io(to.display(), e))
 }
 
+/// 目次を含む、ファイルの先頭。`size` はファイル全体の大きさ。
+///
+/// 目次の長さは読むまで分からない。ほとんどは 30 MB に収まる。
+fn head(size: u64, read: impl Fn(u64) -> Result<Vec<u8>>) -> Result<Gguf<Vec<u8>>> {
+    let small = Gguf::head(read(32 << 20)?, size as usize);
+    match small {
+        Err(Error::Format(_)) if size > 32 << 20 => Gguf::head(read(160 << 20)?, size as usize),
+        r => r,
+    }
+}
+
+fn head_of_file(p: &Path, size: u64) -> Result<Gguf<Vec<u8>>> {
+    head(size, |n| {
+        let io = |e| Error::io(p.display(), e);
+        let mut b = Vec::new();
+        let f = File::open(p).map_err(io)?;
+        f.take(n).read_to_end(&mut b).map_err(io)?;
+        Ok(b)
+    })
+}
+
+fn head_of_url(url: &str, size: u64) -> Result<Gguf<Vec<u8>>> {
+    head(size, |n| {
+        let range = format!("0-{}", n.min(size) - 1);
+        let args = ["-fsSL", "--retry", "3", "--connect-timeout", "30", "-r"];
+        let out = Command::new("curl").args(args).args([&range, url]).output();
+        let out = out.map_err(|e| Error::io("curl", e))?;
+        match out.status.success() {
+            true => Ok(out.stdout),
+            false => {
+                let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(Error::io(url, std::io::Error::other(why)))
+            }
+        }
+    })
+}
+
+/// 文字と会話の扱いに対応しているか。重みを読む前に確かめる。
+fn check_text<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<()> {
+    let spec = TokenizerSpec::from_meta(&g.meta)?;
+    let t = Tokenizer::new(&spec)?;
+    if let Some(c) = &spec.chat_template {
+        ChatTemplate::new(c, t.bos_text())?;
+    }
+    Ok(())
+}
+
+/// 起動の前に、動くか、重みをどこに置くか、どのくらいの速さかを示す。
+fn outlook(m: &Machine, i: &Index) -> Result<()> {
+    let f = Forecast::new(m.clone(), i, &Options::default())?;
+    let p = &f.plan;
+    let main: u64 = i.tensors.iter().map(|t| t.blob.len).sum();
+    say!(
+        "\n{} ({} layers, {})",
+        "\n{}({} 層、{})",
+        i.name,
+        i.model.n_layer(),
+        gb(main)
+    );
+    say!(
+        "  FFN layers: {} in VRAM, {} sent to the GPU every step, {} on the CPU side",
+        "  FFN の層: VRAM に {}、毎回 GPU へ送る {}、CPU 側で計算 {}",
+        p.count(Place::Resident),
+        p.count(Place::Streamed),
+        p.count(Place::Ram)
+    );
+    say!(
+        "  Memory: VRAM {} of {}, RAM {} of {}",
+        "  メモリ: VRAM {} / {}、RAM {} / {}",
+        gb(p.vram.total()),
+        gb(p.budget.vram),
+        gb(p.ram.total()),
+        gb(p.budget.ram)
+    );
+    say!(
+        "  Speed: about {:.0} tok/s for one request ({})",
+        "  速さ: 1 件なら約 {:.0} tok/s({})",
+        f.speed(),
+        match (f.calibrated, p.draft) {
+            (true, true) => pick("measured on this PC", "この PC で測った値から"),
+            (true, false) => pick(
+                "measured on this PC, without a drafter",
+                "この PC で測った値から。ドラフターなし"
+            ),
+            (false, true) => pick("a rough estimate", "おおよその見込み"),
+            (false, false) => pick(
+                "a rough estimate, without a drafter",
+                "おおよその見込み。ドラフターなし"
+            ),
+        }
+    );
+    Ok(())
+}
+
+/// いまの空きでは動かないとき、用意だけなら知らせて続ける。
+fn judge(m: &Machine, i: &Index, a: &Launch) -> Result<()> {
+    match outlook(m, i) {
+        Err(Error::Shortage(s)) if a.prepare => {
+            say!(
+                "Note: this PC cannot run it right now ({})",
+                "注意: いまの空きでは動きません({})",
+                Error::Shortage(s)
+            );
+            Ok(())
+        }
+        Err(e @ Error::Shortage(_)) => {
+            say!(
+                "This PC does not have enough free memory for it. Closing other programs may help. To set it up anyway, add --prepare",
+                "いまの空きメモリでは動きません。ほかのアプリを閉じると動くことがあります。用意だけするなら --prepare を付けてください"
+            );
+            Err(e)
+        }
+        r => r,
+    }
+}
+
+/// 手元の GGUF から、それを指すだけの `.dnst` を作る。重みは写さない。
+fn link(m: &Machine, model: &Path, dir: &Path, a: &Launch) -> Result<PathBuf> {
+    let full = |p: &Path| std::path::absolute(p).map_err(|e| Error::io(p.display(), e));
+    let when = |p: &Path| {
+        let t = fs::metadata(p).and_then(|m| m.modified());
+        t.map_err(|e| Error::io(p.display(), e))
+    };
+    let model = full(model)?;
+    let draft = a.draft.as_deref().map(full).transpose()?;
+    let mut newest = when(&model)?;
+    let mut key = Sha256::new();
+    key.update(model.as_os_str().as_encoded_bytes());
+    if let Some(d) = &draft {
+        newest = newest.max(when(d)?);
+        key.update([0]);
+        key.update(d.as_os_str().as_encoded_bytes());
+    }
+    let id: String = key.finalize()[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let stem = model.file_stem().unwrap_or_default().to_string_lossy();
+    let dir = dir.join("links");
+    let out = dir.join(format!("{stem}-{id}.dnst"));
+    if out.exists() {
+        // 元のファイルより後に作ったものだけを使い回す。中身は読み込むときにも確かめる
+        match Dnst::open(&out) {
+            Ok(d) if when(&out)? > newest => {
+                judge(m, &d.index, a)?;
+                return Ok(out);
+            }
+            _ => say!(
+                "The GGUF has changed, so it will be set up again",
+                "GGUF が変わったので、準備し直します"
+            ),
+        }
+    }
+    let g = head_of_file(&model, size(&model))?;
+    check_text(&g)?;
+    let d = draft.as_deref().map(|p| head_of_file(p, size(p)));
+    let index = outline(&g, d.transpose()?.as_ref())?;
+    judge(m, &index, a)?;
+    fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
+    let all = index
+        .tensors
+        .iter()
+        .chain(index.draft.iter().flat_map(|d| &d.tensors));
+    // ドラフターはいつも写す
+    let main = index.tensors.len();
+    let written = all
+        .enumerate()
+        .filter(|(i, t)| *i >= main || t.from.is_empty());
+    let need = written.map(|(_, t)| t.blob.len).sum::<u64>() + (64 << 20);
+    let free = free_space(&dir)?;
+    if free < need {
+        return Err(no_space(need, free));
+    }
+    say!(
+        "\nReading {} once to record its checksums. The weights stay in that file, so keep it where it is",
+        "\n{} を 1 度読み、チェックサムを記録します。重みは写さないので、このファイルは動かさないでください",
+        model.display()
+    );
+    if out.exists() {
+        fs::remove_file(&out).map_err(|e| Error::io(out.display(), e))?;
+    }
+    model::link(&model, draft.as_deref(), &out)?;
+    Ok(out)
+}
+
+fn no_space(required: u64, available: u64) -> Error {
+    Error::Shortage(vec![densil_core::Shortage {
+        what: pick(
+            "disk space (use --dir to choose another drive)",
+            "ディスクの空き(--dir で、別のドライブも選べます)",
+        ),
+        required,
+        available,
+    }])
+}
+
 /// `.dnst` を用意する。
-fn prepare(i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
+fn prepare(m: &Machine, i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
     let out = dir.join(format!("{}.dnst", i.id));
     if out.exists() {
-        Dnst::open(&out)?;
+        judge(m, &Dnst::open(&out)?.index, a)?;
         return Ok(out);
     }
     let sources = [&i.main, &i.draft];
+    let peek = |s: &Source| match dir.join(s.file) {
+        p if size(&p) == s.size => head_of_file(&p, s.size),
+        _ => head_of_url(&s.url(), s.size),
+    };
+    judge(m, &outline(&peek(&i.main)?, Some(&peek(&i.draft)?))?, a)?;
     let have = |s: &Source| size(&dir.join(s.file)).max(size(&partial(&dir.join(s.file))));
     let left: u64 = sources.iter().map(|s| s.size.saturating_sub(have(s))).sum();
     let need = left + i.size + (1 << 30);
@@ -308,14 +525,7 @@ fn prepare(i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
         );
     }
     if free < need {
-        return Err(Error::Shortage(vec![densil_core::Shortage {
-            what: pick(
-                "disk space (use --dir to choose another drive)",
-                "ディスクの空き(--dir で、別のドライブも選べます)",
-            ),
-            required: need,
-            available: free,
-        }]));
+        return Err(no_space(need, free));
     }
     if !a.yes
         && !matches!(
@@ -326,11 +536,7 @@ fn prepare(i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
         return Err(Error::Cancelled);
     }
     for s in sources {
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            s.repo, s.revision, s.file
-        );
-        fetch(&url, s, &dir.join(s.file))?;
+        fetch(&s.url(), s, &dir.join(s.file))?;
     }
     say!("\nConverting", "\n変換しています");
     let [main, draft] = sources.map(|s| dir.join(s.file));
@@ -359,15 +565,24 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
         gb(g.vram_total),
         gb(m.ram_total)
     );
-    if g.vram_total < VRAM || m.ram_total < RAM {
-        say!(
-            "Note: Densil has been tested with 8 GB of VRAM and 32 GB of RAM. It may not start with less",
-            "注意: 動作を確かめたのは、VRAM 8 GB と RAM 32 GB の PC です。足りずに起動できないことがあります"
-        );
-    }
     let dir = folder(&a)?;
+    let is = |s: &str, ext| {
+        let e = Path::new(s).extension();
+        e.is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    };
+    if a.draft.is_some() && !a.model.as_ref().is_some_and(|s| is(s, "gguf")) {
+        return Err(Error::invalid(pick(
+            "--draft only works with a .gguf model",
+            "--draft は .gguf のモデルでだけ使えます",
+        )));
+    }
     let path = match &a.model {
-        Some(s) if s.ends_with(".dnst") => PathBuf::from(s),
+        Some(s) if is(s, "dnst") => {
+            let path = PathBuf::from(s);
+            judge(&m, &Dnst::open(&path)?.index, &a)?;
+            path
+        }
+        Some(s) if is(s, "gguf") => link(&m, Path::new(s), &dir, &a)?,
         given => {
             let i = match given {
                 Some(s) => CATALOG.iter().position(|i| i.id == s).ok_or_else(|| {
@@ -392,7 +607,7 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
                     )?
                 }
             };
-            prepare(&CATALOG[i], &dir, &a)?
+            prepare(&m, &CATALOG[i], &dir, &a)?
         }
     };
     say!("\nModel {}", "\nモデル {}", path.display());
@@ -450,6 +665,33 @@ mod tests {
         assert_eq!(picked("", 2), Some(0));
         assert_eq!(picked("2", 2), Some(1));
         assert!(["0", "3", "x", "-1"].iter().all(|s| picked(s, 2).is_none()));
+    }
+
+    /// 目次が最初に読む分に収まらなければ、もっと読む。
+    #[test]
+    fn heads_are_read_from_files_and_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.gguf");
+        for long in [10, 40 << 20] {
+            let mut b = b"GGUF\x03\0\0\0".to_vec();
+            b.extend(0u64.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(b"k\x08\0\0\0");
+            b.extend((long as u64).to_le_bytes());
+            b.resize(b.len() + long, b'x');
+            b.resize(b.len().next_multiple_of(32), 0);
+            fs::write(&file, &b).unwrap();
+            let slash = file.to_str().unwrap().replace('\\', "/");
+            let url = format!("file:///{}", slash.trim_start_matches('/'));
+            let n = b.len() as u64;
+            for g in [head_of_file(&file, n), head_of_url(&url, n)] {
+                assert_eq!(g.unwrap().meta.str("k").unwrap().len(), long);
+            }
+            fs::write(&file, &b[..b.len() / 2]).unwrap();
+            assert!(head_of_file(&file, n / 2).is_err());
+        }
+        assert!(head_of_url("file:///no/such/file", 100).is_err());
     }
 
     /// 途中で切れた取得は続きから行い、壊れたファイルは残さない。

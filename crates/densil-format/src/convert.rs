@@ -1,6 +1,6 @@
 //! モデルを `.dnst` に変換する。テンソルを 1 つずつ処理し、全体を RAM に載せない。
 
-use crate::dnst::{Draft, Entry, Index, SamplingHint, Writer};
+use crate::dnst::{Blob, Draft, Entry, Index, SamplingHint, Source, Span, Writer};
 use crate::gguf::{Gguf, TensorInfo};
 use crate::hf::HfModel;
 use crate::tokenizer::TokenizerSpec;
@@ -33,13 +33,7 @@ impl Default for Quant {
 /// 進み具合の通知。引数は (処理済みのバイト数, テンソル名)。
 pub type Progress<'a> = &'a mut dyn FnMut(u64, &str);
 
-pub fn convert(
-    model: &Path,
-    draft: Option<&Path>,
-    out: &Path,
-    q: Quant,
-    progress: Progress,
-) -> Result<()> {
+fn vacant(out: &Path) -> Result<()> {
     if out.exists() {
         return Err(Error::invalid(tr!(
             "{} already exists and will not be overwritten. Choose another name, or delete it first",
@@ -47,46 +41,135 @@ pub fn convert(
             out.display()
         )));
     }
+    Ok(())
+}
+
+pub fn convert(
+    model: &Path,
+    draft: Option<&Path>,
+    out: &Path,
+    q: Quant,
+    progress: Progress,
+) -> Result<()> {
+    if !model.is_dir() {
+        return from_file(model, draft, out, q, None, progress);
+    }
+    vacant(out)?;
     // 組み合わせの誤りには、書き始める前に気付く
     let draft = draft.map(open_draft).transpose()?;
-    if model.is_dir() {
-        let m = HfModel::open(model)?;
-        check_draft(&draft, &m.model)?;
-        let mut w = Writer::create(out)?;
-        let tensors = from_hf(&m, q, &mut w, progress)?;
-        let tokenizer = w.json(&m.tokenizer)?;
-        finish(
-            w,
-            m.name.clone(),
-            m.model.clone(),
-            SamplingHint::default(),
-            tensors,
-            tokenizer,
-            draft,
-            progress,
-        )
-    } else {
-        let g = Gguf::open(model)?;
-        let mut config = ModelConfig::from_meta(&g.meta)?;
-        config.rope_factors = rope_factors(&g)?;
-        config.validate()?;
-        check_draft(&draft, &config)?;
-        let spec = TokenizerSpec::from_meta(&g.meta)?;
-        let mut w = Writer::create(out)?;
-        let tensors = from_gguf(&g, &config, q, &mut w, progress)?;
-        let tokenizer = w.json(&spec)?;
-        let sampling = SamplingHint {
-            temperature: g.meta.f32_opt("general.sampling.temp")?,
-            top_k: g.meta.u32_opt("general.sampling.top_k")?,
-            top_p: g.meta.f32_opt("general.sampling.top_p")?,
+    let m = HfModel::open(model)?;
+    check_draft(&draft, &m.model)?;
+    let mut w = Writer::create(out)?;
+    let tensors = from_hf(&m, q, &mut w, progress)?;
+    let tokenizer = w.json(&m.tokenizer)?;
+    let index = Index {
+        name: m.name.clone(),
+        model: m.model.clone(),
+        sampling: SamplingHint::default(),
+        tensors,
+        tokenizer,
+        draft: None,
+        source: None,
+    };
+    finish(w, index, draft, progress)
+}
+
+/// 重みを写さず、元の GGUF のどこを読むかだけを書く。形式を変えるテンソルとドラフターは、中身も書く。
+///
+/// できたファイルは `model` がないと読めない。
+pub fn link(model: &Path, draft: Option<&Path>, out: &Path, progress: Progress) -> Result<()> {
+    let path = std::path::absolute(model).map_err(|e| Error::io(model.display(), e))?;
+    let size = std::fs::metadata(&path).map_err(|e| Error::io(path.display(), e))?;
+    let size = size.len();
+    let source = Some(Source { path, size });
+    from_file(model, draft, out, Quant::default(), source, progress)
+}
+
+fn from_file(
+    model: &Path,
+    draft: Option<&Path>,
+    out: &Path,
+    q: Quant,
+    source: Option<Source>,
+    progress: Progress,
+) -> Result<()> {
+    vacant(out)?;
+    let g = Gguf::open(model)?;
+    let mut index = describe(&g)?;
+    let draft = draft.map(open_draft).transpose()?;
+    check_draft(&draft, &index.model)?;
+    let spec = TokenizerSpec::from_meta(&g.meta)?;
+    let pieces = pieces(&g, &index.model, q)?;
+    let mut w = Writer::create(out)?;
+    for p in &pieces {
+        let e = match source.is_some() && p.kept() {
+            true => p.linked(&g)?,
+            false => p.copy(&g, &mut w)?,
         };
-        let name = match g.meta.get("general.name") {
-            Some(Value::Str(s)) => s.clone(),
-            _ => "model".into(),
-        };
-        finish(
-            w, name, config, sampling, tensors, tokenizer, draft, progress,
-        )
+        progress(e.blob.len, &e.name);
+        index.tensors.push(e);
+    }
+    index.tokenizer = w.json(&spec)?;
+    index.source = source;
+    finish(w, index, draft, progress)
+}
+
+/// 重みを読まずに、変換した後の目次を作る。配置の計画には足りるが、位置とチェックサムは入らない。
+///
+/// 元のファイルから直接読めるテンソルには、`from` が入る。
+pub fn outline<B: AsRef<[u8]>>(g: &Gguf<B>, draft: Option<&Gguf<B>>) -> Result<Index> {
+    let mut index = describe(g)?;
+    TokenizerSpec::from_meta(&g.meta)?;
+    let list = |v: Vec<Piece>| v.iter().map(Piece::outline).collect::<Result<Vec<_>>>();
+    index.tensors = list(pieces(g, &index.model, Quant::default())?)?;
+    if let Some(g) = draft {
+        let config = DraftConfig::from_meta(&g.meta)?;
+        config.check_target(&index.model)?;
+        let tensors = list(draft_pieces(g)?)?;
+        let d = Draft { config, tensors };
+        d.check(&index.model)?;
+        index.draft = Some(d);
+    }
+    Ok(index)
+}
+
+/// 名前、構造、推奨の設定。テンソルとトークナイザはまだ入っていない。
+fn describe<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Index> {
+    if let Some(n) = g.meta.u32_opt("split.count")?.filter(|&n| n > 1) {
+        return Err(Error::unsupported(tr!(
+            "a GGUF split into {n} files. Join them first with llama-gguf-split --merge",
+            "{n} 個に分かれた GGUF。先に llama-gguf-split --merge で 1 つにまとめてください"
+        )));
+    }
+    let mut model = ModelConfig::from_meta(&g.meta)?;
+    model.rope_factors = rope_factors(g)?;
+    model.validate()?;
+    let sampling = SamplingHint {
+        temperature: g.meta.f32_opt("general.sampling.temp")?,
+        top_k: g.meta.u32_opt("general.sampling.top_k")?,
+        top_p: g.meta.f32_opt("general.sampling.top_p")?,
+    };
+    let name = match g.meta.get("general.name") {
+        Some(Value::Str(s)) => s.clone(),
+        _ => "model".into(),
+    };
+    Ok(Index {
+        name,
+        model,
+        sampling,
+        tensors: Vec::new(),
+        tokenizer: nowhere(0),
+        draft: None,
+        source: None,
+    })
+}
+
+/// このファイルの中にはない区画。
+fn nowhere(len: u64) -> Blob {
+    Blob {
+        offset: 0,
+        len,
+        blake3: String::new(),
     }
 }
 
@@ -100,51 +183,47 @@ fn check_draft(d: &Option<(Gguf, DraftConfig)>, c: &ModelConfig) -> Result<()> {
     d.as_ref().map_or(Ok(()), |d| d.1.check_target(c))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn finish(
     mut w: Writer,
-    name: String,
-    model: ModelConfig,
-    sampling: SamplingHint,
-    tensors: Vec<Entry>,
-    tokenizer: crate::dnst::Blob,
+    mut index: Index,
     draft: Option<(Gguf, DraftConfig)>,
     progress: Progress,
 ) -> Result<()> {
-    let draft = match draft {
-        None => None,
-        Some((g, config)) => {
-            let mut tensors = Vec::new();
-            for t in &g.tensors {
-                let (kind, _) = DraftKind::parse(&t.name).ok_or_else(|| {
-                    Error::unsupported(tr!("drafter tensor {}", "ドラフターのテンソル {}", t.name))
-                })?;
-                let to = match t.encoding {
-                    Encoding::Q80 | Encoding::F16 | Encoding::Bf16 if kind.is_matrix() => {
-                        Encoding::Q4K
-                    }
-                    // 行列積に使わない重みは、BF16 か F32 で置く
-                    e if !kind.is_matrix() && e != Encoding::F32 => Encoding::Bf16,
-                    e => e,
-                };
-                let all = Rows { t, rows: 0..t.rows };
-                tensors.push(copy(&g, &t.name, 0, &[all], to, &mut w)?);
-                progress(tensors.last().map_or(0, |t: &Entry| t.blob.len), &t.name);
-            }
-            let d = Draft { config, tensors };
-            d.check(&model)?;
-            Some(d)
+    if let Some((g, config)) = draft {
+        let mut tensors = Vec::new();
+        for p in draft_pieces(&g)? {
+            let e = p.copy(&g, &mut w)?;
+            progress(e.blob.len, &e.name);
+            tensors.push(e);
         }
-    };
-    w.finish(&Index {
-        name,
-        model,
-        sampling,
-        tensors,
-        tokenizer,
-        draft,
-        source: None,
-    })
+        let d = Draft { config, tensors };
+        d.check(&index.model)?;
+        index.draft = Some(d);
+    }
+    w.finish(&index)
+}
+
+fn draft_pieces<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<Piece<'_>>> {
+    let mut out = Vec::new();
+    for t in &g.tensors {
+        let name = &t.name;
+        let (kind, _) = DraftKind::parse(name).ok_or_else(|| {
+            Error::unsupported(tr!("drafter tensor {name}", "ドラフターのテンソル {name}"))
+        })?;
+        let to = match t.encoding {
+            Encoding::Q80 | Encoding::F16 | Encoding::Bf16 if kind.is_matrix() => Encoding::Q4K,
+            // 行列積に使わない重みは、BF16 か F32 で置く
+            e if !kind.is_matrix() && e != Encoding::F32 => Encoding::Bf16,
+            e => e,
+        };
+        out.push(Piece {
+            name: name.clone(),
+            first_row: 0,
+            parts: vec![Rows { t, rows: 0..t.rows }],
+            to,
+        });
+    }
+    Ok(out)
 }
 
 /// テンソルの一部の行。書くときは、いくつかを縦につなぐ。
@@ -153,68 +232,132 @@ struct Rows<'a> {
     rows: Range<usize>,
 }
 
-/// 指定した形式で書く。形式が同じなら元のまま、可逆に詰め直せる Q4_K は INT4 にする。
-fn copy<B: AsRef<[u8]>>(
-    g: &Gguf<B>,
-    name: &str,
+impl Rows<'_> {
+    /// 自分の行のうち `r` の、テンソルの先頭からの位置。
+    fn within(&self, r: &Range<usize>) -> Range<usize> {
+        let each = self.t.encoding.bytes(1, self.t.cols);
+        let each = each.expect("size already checked");
+        r.start * each..r.end * each
+    }
+}
+
+/// 変換後の 1 項目。
+struct Piece<'a> {
+    name: String,
     first_row: usize,
-    parts: &[Rows],
+    parts: Vec<Rows<'a>>,
     to: Encoding,
-    w: &mut Writer,
-) -> Result<Entry> {
-    let cols = parts[0].t.cols;
-    let rows: usize = parts.iter().map(|p| p.rows.len()).sum();
-    let dim = |n: usize| {
-        u32::try_from(n).map_err(|_| {
-            Error::format(tr!(
-                "tensor {name} is too large",
-                "テンソル {name} が大きすぎます"
-            ))
+}
+
+impl Piece<'_> {
+    /// 元の形式のまま使うか。
+    fn kept(&self) -> bool {
+        self.parts.iter().all(|p| p.t.encoding == self.to)
+    }
+
+    fn rows(&self) -> usize {
+        self.parts.iter().map(|p| p.rows.len()).sum()
+    }
+
+    fn too_large(&self) -> Error {
+        Error::format(tr!(
+            "tensor {} is too large",
+            "テンソル {} が大きすぎます",
+            self.name
+        ))
+    }
+
+    fn entry(&self, encoding: Encoding, blob: Blob) -> Result<Entry> {
+        let dim = |n: usize| u32::try_from(n).map_err(|_| self.too_large());
+        Ok(Entry {
+            name: self.name.clone(),
+            encoding,
+            first_row: dim(self.first_row)?,
+            rows: dim(self.rows())?,
+            cols: dim(self.parts[0].t.cols)?,
+            blob,
+            from: Vec::new(),
         })
-    };
-    let bytes = |p: &Rows, r: &Range<usize>| {
-        let each = p.t.encoding.bytes(1, cols).expect("size already checked");
-        &g.bytes(p.t)[r.start * each..r.end * each]
-    };
-    let mut encoding = to;
-    let blob = if parts.iter().all(|p| p.t.encoding == to) {
-        let whole = parts.len() == 1 && to == Encoding::Q4K;
-        let packed = whole.then(|| int4::from_q4k(bytes(&parts[0], &parts[0].rows)));
-        if let Some(b) = packed.flatten() {
-            encoding = Encoding::Int4Group;
-            w.blob(|put| put(&b))?
-        } else {
-            w.blob(|put| parts.iter().try_for_each(|p| put(bytes(p, &p.rows))))?
+    }
+
+    fn outline(&self) -> Result<Entry> {
+        let len = self.to.bytes(self.rows(), self.parts[0].t.cols);
+        let len = len.ok_or_else(|| self.too_large())?;
+        let mut e = self.entry(self.to, nowhere(len as u64))?;
+        if self.kept() {
+            e.from = self.spans();
         }
-    } else {
-        const STEP: usize = 1024;
-        w.blob(|put| {
-            // 行を集めてから変換する。ブロックは行をまたがないので、区切り方で結果は変わらない
-            let mut x: Vec<f32> = Vec::with_capacity((STEP + 1) * cols);
-            for p in parts {
-                for at in p.rows.clone().step_by(STEP) {
-                    let r = at..(at + STEP).min(p.rows.end);
-                    let from = x.len();
-                    x.resize(from + r.len() * cols, 0.0);
-                    quant::decode(bytes(p, &r), p.t.encoding, cols, &mut x[from..])?;
-                    if x.len() >= STEP * cols {
-                        put(&quant::encode(&x, to)?)?;
-                        x.clear();
+        Ok(e)
+    }
+
+    /// 元のファイルの中の範囲。隣り合うものは 1 つにまとめる。
+    fn spans(&self) -> Vec<Span> {
+        let mut v: Vec<Span> = Vec::new();
+        for p in &self.parts {
+            let r = p.within(&p.rows);
+            let (offset, len) = ((p.t.range.start + r.start) as u64, r.len() as u64);
+            match v.last_mut() {
+                Some(s) if s.offset + s.len == offset => s.len += len,
+                _ => v.push(Span { offset, len }),
+            }
+        }
+        v
+    }
+
+    /// 元のファイルを指す。中身が変わったことに気付けるよう、チェックサムは取る。
+    fn linked<B: AsRef<[u8]>>(&self, g: &Gguf<B>) -> Result<Entry> {
+        let mut hash = blake3::Hasher::new();
+        let mut len = 0;
+        for p in &self.parts {
+            let b = &g.bytes(p.t)[p.within(&p.rows)];
+            hash.update_rayon(b);
+            len += b.len() as u64;
+        }
+        let blob = Blob {
+            blake3: hash.finalize().to_hex().to_string(),
+            ..nowhere(len)
+        };
+        let mut e = self.entry(self.to, blob)?;
+        e.from = self.spans();
+        Ok(e)
+    }
+
+    /// 指定した形式で書く。形式が同じなら元のまま、可逆に詰め直せる Q4_K は INT4 にする。
+    fn copy<B: AsRef<[u8]>>(&self, g: &Gguf<B>, w: &mut Writer) -> Result<Entry> {
+        let (parts, to, cols) = (&self.parts, self.to, self.parts[0].t.cols);
+        let bytes = |p: &Rows, r: &Range<usize>| &g.bytes(p.t)[p.within(r)];
+        let mut encoding = to;
+        let blob = if self.kept() {
+            let whole = parts.len() == 1 && to == Encoding::Q4K;
+            let packed = whole.then(|| int4::from_q4k(bytes(&parts[0], &parts[0].rows)));
+            if let Some(b) = packed.flatten() {
+                encoding = Encoding::Int4Group;
+                w.blob(|put| put(&b))?
+            } else {
+                w.blob(|put| parts.iter().try_for_each(|p| put(bytes(p, &p.rows))))?
+            }
+        } else {
+            const STEP: usize = 1024;
+            w.blob(|put| {
+                // 行を集めてから変換する。ブロックは行をまたがないので、区切り方で結果は変わらない
+                let mut x: Vec<f32> = Vec::with_capacity((STEP + 1) * cols);
+                for p in parts {
+                    for at in p.rows.clone().step_by(STEP) {
+                        let r = at..(at + STEP).min(p.rows.end);
+                        let from = x.len();
+                        x.resize(from + r.len() * cols, 0.0);
+                        quant::decode(bytes(p, &r), p.t.encoding, cols, &mut x[from..])?;
+                        if x.len() >= STEP * cols {
+                            put(&quant::encode(&x, to)?)?;
+                            x.clear();
+                        }
                     }
                 }
-            }
-            put(&quant::encode(&x, to)?)
-        })?
-    };
-    Ok(Entry {
-        name: name.to_owned(),
-        encoding,
-        first_row: dim(first_row)?,
-        rows: dim(rows)?,
-        cols: dim(cols)?,
-        blob,
-        from: Vec::new(),
-    })
+                put(&quant::encode(&x, to)?)
+            })?
+        };
+        self.entry(encoding, blob)
+    }
 }
 
 const ROPE_FACTORS: &str = "rope_freqs.weight";
@@ -231,7 +374,11 @@ fn rope_factors<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<f32>> {
             t.encoding.name()
         )));
     }
-    let v = g.bytes(t).as_chunks::<4>().0;
+    // 目次だけを読んだときは中身がない。配置の計画には使わないので、割らないことにする
+    let Some(b) = g.loaded(t) else {
+        return Ok(vec![1.0; t.rows * t.cols]);
+    };
+    let v = b.as_chunks::<4>().0;
     Ok(v.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
@@ -315,27 +462,23 @@ fn sources<'a, B: AsRef<[u8]>>(
     Ok(v)
 }
 
-/// 書く形式。量子化された行列は、元のまま。量子化されていない行列だけを、`q` の形式にする。
-fn target(c: &ModelConfig, kind: TensorKind, from: Encoding, q: Quant) -> Encoding {
+/// 書く形式。`keep` なら、16 bit の行列も元のままにする。
+fn target(c: &ModelConfig, kind: TensorKind, from: Encoding, q: Quant, keep: bool) -> Encoding {
     use TensorKind::*;
+    let half = matches!(from, Encoding::F16 | Encoding::Bf16);
     match kind {
         _ if c.shape(kind).0 == 1 || kind == LinearConv => Encoding::F32,
-        _ if from.is_quantized() => from,
+        _ if from.is_quantized() || (keep && half) => from,
         // 係数だけを決める小さな行列は、精度を優先する
-        LinearCtl if from != Encoding::F32 => from,
+        LinearCtl if half => from,
         LinearCtl => Encoding::Q6K,
         Output => q.output,
         _ => q.matrix,
     }
 }
 
-fn from_gguf<B: AsRef<[u8]>>(
-    g: &Gguf<B>,
-    c: &ModelConfig,
-    q: Quant,
-    w: &mut Writer,
-    progress: Progress,
-) -> Result<Vec<Entry>> {
+/// GGUF から作る項目を、書く順に並べる。
+fn pieces<'a, B: AsRef<[u8]>>(g: &'a Gguf<B>, c: &ModelConfig, q: Quant) -> Result<Vec<Piece<'a>>> {
     let plan = roles(c)
         .map(|r| Ok((r, sources(g, c, r)?)))
         .collect::<Result<Vec<_>>>()?;
@@ -355,15 +498,24 @@ fn from_gguf<B: AsRef<[u8]>>(
     {
         return Err(Error::unsupported(tr!("tensor {}", "テンソル {}", t.name)));
     }
+    // 量子化済みのファイルに残る 16 bit の行列は、配布元が精度を選んだもの
+    let keep = g.tensors.iter().any(|t| t.encoding.is_quantized());
     let mut out = Vec::new();
     for (role, parts) in plan {
-        let to = |p: &Rows| target(c, role.kind, p.t.encoding, q);
-        let mut first = 0;
-        for piece in parts.chunk_by(|a, b| to(a) == to(b)) {
-            let e = copy(g, &role.name(), first, piece, to(&piece[0]), w)?;
-            first += e.rows as usize;
-            progress(e.blob.len, &e.name);
-            out.push(e);
+        let mut first_row = 0;
+        for p in parts {
+            let (rows, to) = (p.rows.len(), target(c, role.kind, p.t.encoding, q, keep));
+            match out.last_mut() {
+                // 同じ形式で続く行は、1 つの項目にまとめる
+                Some(o @ Piece { .. }) if first_row > 0 && o.to == to => o.parts.push(p),
+                _ => out.push(Piece {
+                    name: role.name(),
+                    first_row,
+                    parts: vec![p],
+                    to,
+                }),
+            }
+            first_row += rows;
         }
     }
     Ok(out)
@@ -460,7 +612,8 @@ pub(crate) mod tests {
         v
     }
 
-    fn gguf(extra: Option<&str>) -> Vec<u8> {
+    /// `half` に当てはまる行列は BF16、残りは Q4_K にする。
+    fn gguf(extra: Option<&str>, half: fn(TensorKind) -> bool) -> Vec<u8> {
         let m = meta();
         let head = Gguf::parse(build(&m, &[])).unwrap();
         let c = ModelConfig::from_meta(&head.meta).unwrap();
@@ -469,6 +622,10 @@ pub(crate) mod tests {
             let (rows, cols) = c.shape(r.kind);
             let (dims, ty, data) = if rows == 1 {
                 (vec![cols.into()], 0, vec![0u8; cols as usize * 4])
+            } else if half(r.kind) {
+                let data = half::bf16::from_f32(0.3).to_le_bytes();
+                let n = (rows * cols) as usize;
+                (vec![cols.into(), rows.into()], 30, data.repeat(n))
             } else {
                 let n = (rows * cols) as usize;
                 (
@@ -492,7 +649,7 @@ pub(crate) mod tests {
     /// 小さなモデルを変換し、(パス, テンソル名 → 期待するバイト数) を返す。
     pub(crate) fn tiny(dir: &Path) -> (PathBuf, HashMap<String, usize>) {
         let (src, out) = (dir.join("m.gguf"), dir.join("m.dnst"));
-        std::fs::write(&src, gguf(None)).unwrap();
+        std::fs::write(&src, gguf(None, |_| false)).unwrap();
         convert(&src, None, &out, Quant::default(), &mut |_, _| {}).unwrap();
         let g = Gguf::open(&src).unwrap();
         let sizes = g.tensors.iter().map(|t| {
@@ -522,10 +679,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn keeps_16_bit_matrices_of_quantized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |name: &str, half| {
+            let src = dir.path().join(format!("{name}.gguf"));
+            let out = dir.path().join(format!("{name}.dnst"));
+            std::fs::write(&src, gguf(None, half)).unwrap();
+            convert(&src, None, &out, Quant::default(), &mut |_, _| {}).unwrap();
+            let d = Dnst::open(&out).unwrap();
+            [TensorKind::TokenEmbd, TensorKind::Output]
+                .map(|k| d.index.tensor(k, None).unwrap().encoding)
+        };
+        let mixed = run("mixed", |k| k == TensorKind::TokenEmbd);
+        assert_eq!(mixed, [Encoding::Bf16, Encoding::Int4Group]);
+        // すべてが 16 bit なら、指定の精度にする
+        assert_eq!(run("half", |_| true), [Encoding::Q4K, Encoding::Q6K]);
+    }
+
+    /// 元の GGUF を指すファイルは、写したものと同じ値を読み、元の変更に気付く。
+    #[test]
+    fn links_to_the_original_without_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        let mut all = gguf(None, |k| k == TensorKind::TokenEmbd);
+        std::fs::write(at("m.gguf"), &all).unwrap();
+        link(&at("m.gguf"), None, &at("link.dnst"), &mut |_, _| {}).unwrap();
+        let g = Gguf::parse(&all[..]).unwrap();
+        let d = Dnst::open(&at("link.dnst")).unwrap();
+        let plan = outline(&g, None).unwrap();
+        assert_eq!(d.index.model, plan.model);
+        for (t, p) in d.index.tensors.iter().zip(&plan.tensors) {
+            let src = g.tensor(&t.name).unwrap();
+            assert_eq!(d.read(t).unwrap(), g.bytes(src), "{}", t.name);
+            assert_eq!(
+                (&t.name, t.encoding, &t.from),
+                (&p.name, p.encoding, &p.from)
+            );
+            assert_eq!((t.rows, t.cols, t.blob.len), (p.rows, p.cols, p.blob.len));
+        }
+        let t = d.index.tensor(TensorKind::FfnDown, Some(1)).unwrap();
+        let at_byte = g.tensor(&t.name).unwrap().range.start;
+        all[at_byte] ^= 1;
+        std::fs::write(at("m.gguf"), &all).unwrap();
+        let e = d.read(t).unwrap_err().to_string();
+        assert!(e.contains("m.gguf") && e.contains("link.dnst"), "{e}");
+        std::fs::remove_file(at("m.gguf")).unwrap();
+        assert!(matches!(
+            Dnst::open(&at("link.dnst")),
+            Err(Error::Io { .. })
+        ));
+    }
+
+    /// 分かれた行を持つ行列と、形式を変えるテンソルが混ざっていても、写したものと同じになる。
+    #[test]
+    fn linked_and_copied_files_hold_the_same_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("m.gguf"), qwen35()).unwrap();
+        link(&at("m.gguf"), None, &at("link.dnst"), &mut |_, _| {}).unwrap();
+        let run = Quant::default();
+        convert(&at("m.gguf"), None, &at("copy.dnst"), run, &mut |_, _| {}).unwrap();
+        let [a, b] = ["link.dnst", "copy.dnst"].map(|n| Dnst::open(&at(n)).unwrap());
+        assert!(a.index.tensors.iter().any(|t| !t.from.is_empty()));
+        assert!(a.index.tensors.iter().any(|t| t.from.is_empty()));
+        for (x, y) in a.index.tensors.iter().zip(&b.index.tensors) {
+            assert_eq!((&x.name, x.encoding), (&y.name, y.encoding));
+            assert_eq!(a.read(x).unwrap(), b.read(y).unwrap(), "{}", x.name);
+        }
+    }
+
+    #[test]
+    fn refuses_split_files() {
+        let mut m = meta();
+        m.push(("split.count", Value::U64(3)));
+        let g = Gguf::parse(build(&m, &[])).unwrap();
+        assert!(matches!(outline(&g, None), Err(Error::Unsupported(m)) if m.contains("--merge")));
+    }
+
+    #[test]
     fn refuses_unknown_tensors_and_existing_files() {
         let dir = tempfile::tempdir().unwrap();
         let (src, out) = (dir.path().join("m.gguf"), dir.path().join("m.dnst"));
-        std::fs::write(&src, gguf(Some("blk.0.ffn_gate_exps.weight"))).unwrap();
+        std::fs::write(&src, gguf(Some("blk.0.ffn_gate_exps.weight"), |_| false)).unwrap();
         let run = || convert(&src, None, &out, Quant::default(), &mut |_, _| {});
         assert!(matches!(run(), Err(Error::Unsupported(m)) if m.contains("exps")));
         assert_eq!(
@@ -561,9 +796,8 @@ pub(crate) mod tests {
         assert!(want.iter().zip(&y).all(|(a, b)| (a - b).abs() < 0.3));
     }
 
-    /// 層の種類が混ざったモデルで、並びや名前の違うテンソルを読み替える。
-    #[test]
-    fn rearranges_the_tensors_of_qwen35() {
+    /// 層の種類が混ざり、テンソルの並びや名前が違うモデル。どの行も、行番号と同じ値にする。
+    fn qwen35() -> Vec<u8> {
         let mut m = meta();
         for (k, v) in &mut m {
             if let Some(rest) = k.strip_prefix("muse-glimmer.") {
@@ -648,8 +882,6 @@ pub(crate) mod tests {
             add("ssm_norm.weight", 1, 128);
             add("ssm_out.weight", 512, 2048);
         }
-        let dir = tempfile::tempdir().unwrap();
-        let (src, out) = (dir.path().join("q.gguf"), dir.path().join("q.dnst"));
         // 途中から形式の変わる行列は、分けたまま、元の形式で写す
         for (name, to, ty) in [
             ("blk.2.attn_gate.weight", Encoding::Q6K, 14),
@@ -668,7 +900,14 @@ pub(crate) mod tests {
             .iter()
             .map(|(n, d, t, b)| (n.as_str(), &d[..], *t, &b[..]))
             .collect();
-        std::fs::write(&src, build(&m, &refs)).unwrap();
+        build(&m, &refs)
+    }
+
+    #[test]
+    fn rearranges_the_tensors_of_qwen35() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("q.gguf"), dir.path().join("q.dnst"));
+        std::fs::write(&src, qwen35()).unwrap();
         convert(&src, None, &out, Quant::default(), &mut |_, _| {}).unwrap();
         let d = Dnst::open(&out).unwrap();
         assert_eq!(d.index.model.n_layer(), 4);

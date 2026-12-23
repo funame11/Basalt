@@ -505,6 +505,12 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-10 done.** `densil launch <model.gguf>` now runs a local GGUF without copying its weights. For Qwen3.8 GSQ-RCO (10.4 GB), setup takes 23 seconds and writes only 1.4 GB, all of it the drafter. The 160 tokens it produced for the same question match those from a copied `.dnst`.
+
+  - Before starting, it shows where the FFN layers go, the memory needed and the expected speed. Planning needs only the header, so this comes before any weights are read. For models in the list, it reads only the header of the published GGUF before downloading and applies the same check. The fixed warning (7,500 MiB of VRAM, 30,000 MiB of RAM) is gone. For six calibrated configurations, the forecast was within 25% of the measured speed. P4-21 covers accuracy without calibration.
+  - It detects an original file that was moved, changed size or changed content. `launch` sets the model up again if the file is newer. Split GGUFs, truncated files, unsupported architectures and mismatched drafters are refused with a reason before any weights are read.
+  - 16-bit matrices left in an otherwise quantized GGUF are now used as they are instead of being reduced to Q4_K. This applies to the input embeddings (BF16) of Muse GSQ-RCO.
+  - **A fresh install of `qwen3.8` from the list runs at 3.5 tok/s.** Since P4-02, conversion keeps attention in Q8_0, and the part that belongs on the GPU no longer fits in VRAM. The earlier measurements (16.5 tok/s) used an older conversion that reduced it to 4-bit. Gate G3 (P4-08) decides what to do.
 - 2026-12-24 **P4-09 done.** Added the splitting rules `tekken` (Mistral) and `dbrx` (Phi-4). Using the real vocabularies, documents, code, many languages and randomly mixed characters were compared with llama.cpp: all 40,076 tokens match for `tekken` and all 40,978 for `dbrx`. The comparison is `tools/quality/tokens.py`. Given a URL, it downloads only the header.
 
   - The published Phi-4 file replaces one vocabulary entry with a special token (U+FFFD) but keeps the 7 merge rules that would produce it, so loading failed. Special tokens are taken out first, so those rules can never apply. Only rules that provably never apply are dropped. Any other missing entry is still refused.

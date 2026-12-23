@@ -43,15 +43,18 @@ With both models, Densil reuses what it has already read when a new request star
 ## Other GGUF files
 
 ```powershell
-densil convert <model.gguf> --draft <drafter.gguf> -o <name>.dnst
-densil doctor <name>.dnst     # will it run on this PC, and where will the weights go?
+densil launch <model.gguf> --draft <drafter.gguf>
 ```
+
+The weights are neither copied nor quantized again.
 
 | Kind | Status |
 |---|---|
-| Qwen3.5–3.8 dense models, Q4_K or higher | Supported. Only Qwen3.8 27B has been tested |
+| Qwen3.5–3.8 dense models | Supported. Only Qwen3.8 27B has been tested |
 | Muse Glimmer 1.5 INT4 | Supported |
-| Llama family and Qwen3 (Q4_K or Q6_K) | Runs, but **not tested with real models.** No drafter is available for them |
-| MoE, image or audio input, quantization below 4-bit | Not supported |
+| Llama family and Qwen3 | Runs, but **not tested with real models.** No drafter is available for them |
+| MoE, image or audio input | Not supported |
+
+The supported quantizations are IQ1_S to IQ4_XS, Q2_K to Q6_K, Q2_0 and Q8_0. Files that use a different format for each matrix, such as `imatrix` and GSQ-RCO files, work as they are.
 
 `--draft` takes a DFlash-2 drafter made for that exact model. A drafter for another model will not work.

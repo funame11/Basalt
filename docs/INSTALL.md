@@ -92,11 +92,17 @@ There is no authentication. If you expose the server to a network, put authentic
 ## Use your own GGUF
 
 ```powershell
-densil convert Qwen3.8-27B-Q4_K_M.gguf --draft dflash-Qwen3.8-27B-Q8_0.gguf -o qwen3.8.dnst
-densil launch qwen3.8.dnst
+densil launch C:\models\my-model.gguf
+densil launch C:\models\my-model.gguf --draft C:\models\dflash-my-model.gguf
 ```
 
+Densil first shows whether the model runs on this PC, where the weights will go and how fast to expect it to be. If the model cannot run, it stops and tells you why.
+
+The weights are not copied; they are read from your GGUF. The first time, Densil reads the whole file once to record its checksums. If you change the file, the next `densil launch` sets it up again. If you move it, give the new location.
+
 `--draft` is the small model used for speculative decoding (the drafter). You can leave it out. See [MODELS.md](MODELS.md) for the GGUF files that work.
+
+To make a single file that works without the original GGUF, use `densil convert <model.gguf> --draft <drafter.gguf> -o <name>.dnst`.
 
 ## Update
 
@@ -107,7 +113,7 @@ Close Densil, then run the install command again. Your models keep working.
 | What | Where |
 |---|---|
 | Densil | `%LOCALAPPDATA%\Programs\Densil` |
-| Models | `%LOCALAPPDATA%\densil\models` |
+| Models | `%LOCALAPPDATA%\densil\models` (files that point to your own GGUFs are in `links` inside it) |
 | Speed measurements and the language setting | `%LOCALAPPDATA%\densil` |
 
 ## Uninstall
