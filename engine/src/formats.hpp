@@ -14,6 +14,9 @@ struct Group {
 
 // b はファイルの並びの 1 群。Int4 と F16、BF16、RAM だけの形式は扱わない。
 void decode(Enc e, const uint8_t* b, Group& o);
+// 1 群のブロックを、GPU 用の並びの順(Mat::parts の codes、aux、mul)に並べ直す。大きさは変わらない。
+// IQ4 の番号は、IQ4_OPENED の番号に付け替える。
+void gpu_block(Enc e, const uint8_t* b, uint8_t* out);
 // 続いた n 群を、RAM 用の並び(ram_form)に開く。値を codes、係数を aux に書く。
 void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* codes, uint8_t* aux);
 // 1 群を単精度に戻す。

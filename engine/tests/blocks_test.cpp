@@ -31,8 +31,10 @@ struct Model {
   explicit Model(Shape shape) : s(shape) {
     std::mt19937 rng(17);
     std::normal_distribution<float> n(1, .2f);
+    // すべての形式を順に使う。行列は 18 + 7 個以上あるので、どの形式も 1 度は現れる
+    constexpr Enc all[] = {Enc::Q4K, Enc::Iq3Xxs, Enc::Q6K, Enc::Iq2S, Enc::Q80, Enc::Iq4Xs, Enc::Q3K, Enc::Bf16, Enc::Iq2Xs, Enc::Q5K, Enc::Iq3S, Enc::F16, Enc::Iq2Xxs, Enc::Iq4Nl, Enc::Q2K, Enc::Iq1M, Enc::Q20, Enc::Iq1S};
     int i = 0;
-    const auto mat = [&](uint32_t l, Kind k, int r, int c) { mats.emplace(Id{l, k}, Blocks::random(++i % 3 ? Enc::Q4K : Enc::Q6K, r, c, rng)); };
+    const auto mat = [&](uint32_t l, Kind k, int r, int c) { mats.emplace(Id{l, k}, Blocks::random(all[i++ % 18], r, c, rng)); };
     const auto vec = [&](uint32_t l, Kind k, int c) {
       auto& v = vecs[{l, k}];
       for (int j = 0; j < c; ++j) v.push_back(n(rng));

@@ -90,9 +90,14 @@ impl Encoding {
         }
     }
 
-    /// 計算エンジンが、そのままの精度で行列積を計算できるか。
-    pub fn computable(self) -> bool {
-        matches!(self, Self::Int4Group | Self::Q4K | Self::Q6K)
+    /// 量子化された形式か。計算エンジンは、どれもそのままの精度で行列積を計算できる。
+    pub fn is_quantized(self) -> bool {
+        !matches!(self, Self::F32 | Self::F16 | Self::Bf16)
+    }
+
+    /// GPU での計算に、活性値の 32 要素ごとの和を使うか(`engine/src/common.hpp` の `uses_sub`)。
+    pub fn uses_sums(self) -> bool {
+        matches!(self, Self::Q4K | Self::Q5K | Self::Q20 | Self::Iq1S)
     }
 
     /// CPU と内蔵 GPU が計算するときのバイト数。復元の重い形式は、値を変えずに開いて置く

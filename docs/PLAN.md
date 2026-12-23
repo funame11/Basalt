@@ -505,6 +505,25 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-23 **P4-05 done.** The GPU computes all 16 quantized formats plus F16 and BF16, bit for bit the same as the reference for T = 1 to 18, 41 and 64. A small model that mixes all 18 formats gives identical results wherever its layers are placed. Conversion from GGUF now keeps every quantized matrix in its original format. Speed in billions of weights per second (a matrix of 360 million weights, mean of 3 measurements, within 1% at T = 1):
+
+  | Format | T = 1 | T = 8 | Time at T = 8 / Q4_K |
+  |---|---|---|---|
+  | Q4_K | 439 | 421 | 1.00 |
+  | INT4_GROUP | 473 | 463 | 0.91 |
+  | IQ1_S, IQ1_M | 1220, 1076 | 553, 696 | 0.76, 0.61 |
+  | IQ2_XXS, IQ2_XS, IQ2_S | 937, 838, 753 | 676, 654, 668 | 0.62–0.64 |
+  | IQ3_XXS, IQ3_S | 609, 554 | 600, 544 | 0.70, 0.78 |
+  | IQ4_XS, IQ4_NL | 438, 419 | 413, 400 | 1.02, 1.05 |
+  | Q2_0, Q2_K, Q3_K | 856, 746, 572 | 599, 694, 545 | 0.70, 0.61, 0.77 |
+  | Q5_K | 359 | 342 | 1.24 |
+  | **Q6_K** | 302 | 293 | **1.44** |
+  | **Q8_0** | 234 | 229 | **1.84** |
+  | **F16, BF16** | 125 | 97, 98 | **4.35, 4.31** |
+
+  - Q6_K, Q8_0, F16 and BF16 miss the 1.3x limit. For Q6_K and Q8_0 the ratio is about the same as the ratio of bytes per weight (1.46 and 1.89), so VRAM bandwidth is the limit.
+  - Grid tables are kept in shared memory. IQ4 codes are renumbered when a matrix is put in GPU order, so that values are found without a table. The size does not change.
+  - The first measurements were wrong: the matrix fitted in the GPU's L2 cache (32 MB), which made low-bit formats look up to 3.5 times faster than they are. It was measured again with a matrix 4 times larger.
 - 2026-12-23 **P4-03 and P4-04 implemented, but not marked done: some formats miss the speed criteria.** The CPU computes all 16 quantized formats plus F16 and BF16, and the integrated GPU computes the 16 quantized formats, all bit for bit the same as the reference. Expanded forms hold exactly the original integers and coefficients. Speed of each alone, in billions of weights per second (a matrix of 89 million weights, mean of 3 measurements per format, 6 for Q4_K):
 
   | Format | CPU T = 1 | CPU T = 8 | iGPU T = 1 | iGPU T = 8 |
