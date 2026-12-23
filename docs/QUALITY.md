@@ -89,6 +89,27 @@ Measured on 2026-12-24 against llama.cpp b13525 with the same GGUF, using the to
 - **On unnatural input, the three implementations disagree widely.** The first attempt reused 10 sequences written in Muse Glimmer's chat format. KL between Densil and the CUDA version exceeded 0.5 at 26 of 801 positions, and between the CPU and CUDA versions at 21. The means, 0.27 and 0.24, are within tolerance, but from position 2,112 on the mean was 0.20 against a tolerance of 0.12. Which implementation stands out depends on the position, and neither an f16 KV cache nor a different batch size reduced the number of such positions. In the two sets above, no position exceeds 0.5.
 - Results stay the same however requests are run (`check`) and with constrained output (`grammar`). The API checks (`api_check.py`) and a three-turn conversation also passed.
 
+## Comparing quantizations (for gate G3)
+
+Compared on 2026-12-24 to choose the default quantizations. Speed is Densil with one request at a time, 96 tokens for each of 4 prompts, two rounds in opposite orders (DFlash-2 on, calibrated, GPU at 55–58 °C). Quality uses 3,072 positions of the long texts above.
+
+| Qwen3.8 27B | Download with drafter | Speed | KL from the original, mean | Median | Increase in negative log likelihood |
+|---|---|---|---|---|---|
+| Published Q4_K_M as is (attention in Q8_0) | 21.5 GB | 3.5 tok/s (one run, no speculation) | 0 (reference) | 0 | 0 (reference, 1.340) |
+| Attention reduced to 4-bit (conversion before P4-02) | 21.5 GB | 16.5 (16.0, 17.1) | 0.018 | 0.005 | +0.010 ± 0.004 |
+| GSQ-RCO IQ3_S | 13.8 GB | 20.9 (20.8, 20.9) | 0.047 | 0.013 | +0.021 ± 0.006 |
+| GSQ-RCO IQ3_XXS | 12.2 GB | 24.1 (24.1, 24.0) | 0.081 | 0.023 | +0.051 ± 0.009 |
+
+| Muse Glimmer 1.5 30B | Download with drafter | Speed | Negative log likelihood |
+|---|---|---|---|
+| Official INT4 (current default) | 17.6 GB | 18.1 (18.0, 18.2) | 1.374 |
+| GSQ-RCO IQ3_XXS | 14.5 GB | 17.7 (17.6, 17.8) | 1.402 (+0.029 ± 0.010) |
+
+- ± is the standard error from the spread across positions.
+- The reference for Qwen3.8 is the published Q4_K_M computed by llama.cpp CUDA. It was not compared with the original 16-bit model.
+- There are no higher-precision logits for Muse, so KL is not given. GSQ-RCO steps are 20% shorter, but speculation advances 3.1 tokens per step instead of 3.5, so the speed is the same.
+- Against llama.cpp with the same GGUF (1,055 positions), Muse GSQ-RCO is within tolerance on 5 of 6 measures. **Only the median KL exceeds it** (0.0030; the tolerance is 0.0028, 1.5 times the CPU version's 0.0019). The mean is 0.039, below the CPU version's 0.040.
+
 ## Moving work between devices
 
 The logits of 2 sequences (814 tokens) matched bit for bit in these four setups:
