@@ -13,6 +13,8 @@ class Igpu {
   static std::unique_ptr<Igpu> open(size_t max_cols, std::string& why);
   ~Igpu();
   const std::string& name() const;
+  // 形式 e(RAM 用の並び)の行列積を使えるようにする。submit の前に、使う形式ごとに 1 度呼ぶ。計算できない形式なら false。
+  bool prepare(Enc e);
   // ページ境界から始まる RAM を登録し、番号を返す。
   int share(void* p, size_t bytes);
 

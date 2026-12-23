@@ -85,6 +85,7 @@ TEST(Matmul, EveryDeviceMatchesTheReference) {
   g.upload_matrix(m.mat(), d, 0, pool);
   std::string why;
   const auto ig = Igpu::open(cols, why);
+  if (ig) ig->prepare(Enc::Int4);
   if (!ig) std::printf("内蔵 GPU なし: %s\n", why.c_str());
   HostMem w(m.bytes());
   std::memcpy(w.data(), m.blob.data(), m.bytes());
@@ -608,6 +609,7 @@ TEST(Igpu, SharedMemoryStaysCoherent) try {
   const auto m = ref::Matrix::random(rows, cols, rng());
   std::string why;
   const auto ig = Igpu::open(cols, why);
+  if (ig) ig->prepare(Enc::Int4);
   if (!ig) GTEST_SKIP() << why;
   HostMem w(m.bytes());
   std::memcpy(w.data(), m.blob.data(), m.bytes());
@@ -675,6 +677,7 @@ TEST(Matmul, DISABLED_Throughput) {
   g.upload_matrix(at(0), d, 0, pool);
   std::string why;
   const auto ig = Igpu::open(cols, why);
+  if (ig) ig->prepare(Enc::Int4);
   const int wid = ig ? ig->share(w.data(), w.size()) : 0;
   std::printf("  T    CPU         AVX2        内蔵 GPU    NVIDIA GPU (GB/s)\n");
   for (int T : {1, 2, 3, 4, 6, 8, 16}) {

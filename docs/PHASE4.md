@@ -323,7 +323,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-02** Read the stage 1 formats, with a reference implementation (medium)
   - Depends on: nothing
   - Done when: decoded values match ggml bit for bit in every format, and `NUMERICS.md` has the formulas
-- [x] **P4-03** Common forms and CPU kernels (medium)
+- [ ] **P4-03** Common forms and CPU kernels (medium)
   - Depends on: P4-01, P4-02
   - Done when: expanded values are identical to the original, speed at T = 1 is at least 90% of Q4_K, and loading takes at most 10 seconds longer
 - [ ] **P4-04** Integrated GPU kernels (medium)

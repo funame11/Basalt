@@ -56,11 +56,12 @@ constexpr uint32_t OPENED = 256;
 constexpr bool opened(Enc e) { return uint32_t(e) & OPENED; }
 constexpr Enc original(Enc e) { return Enc(uint32_t(e) & ~OPENED); }
 
-// RAM での開き方。値は変えない(docs/NUMERICS.md)。1 群は次の順に続く。
-//   W: {d 単精度, scale 符号付き 8 ビット[16], 値}。Min が付くものは、後ろに {dmin 単精度, min 符号付き 8 ビット[16]}
-//   F: {d 単精度[8](32 要素ごと), 値}
-// 値は、8 なら符号付き 8 ビット[256]。4 なら 4 ビットの番号 128 バイトで、level() で値に直す。番号は 32 バイトごとに 64 要素で、
-// 下位 4 ビットが前半の 32 要素、上位 4 ビットが後半の 32 要素。
+// RAM での開き方。値は変えない(docs/NUMERICS.md)。全行分の塊(codes)の後ろに、全行分の単精度の係数(aux)が続く。
+//   塊: {scale 符号付き 8 ビット[16], (Min だけ)min 符号付き 8 ビット[16], 値}。F には scale も min もない。
+//       値は、8 なら符号付き 8 ビット[256]。4 なら 4 ビットの番号 128 バイトで、level() で値に直す。番号は 32 バイトごとに 64 要素で、
+//       下位 4 ビットが前半の 32 要素、上位 4 ビットが後半の 32 要素。
+//   係数: W は {d}、Min は {d, dmin}、F は {d[8](32 要素ごと)}
+// 塊を 16 バイトの倍数にし、単精度を分けたのは、内蔵 GPU が読む回数を減らすためである(T = 1 で 4 割ほど速い)。
 enum class Form { Same, W4, W4Min, W8, W8Min, F4, F8 };
 constexpr Form form(Enc e) {
   switch (original(e)) {
@@ -78,6 +79,8 @@ constexpr Form form(Enc e) {
   }
 }
 constexpr int IQ4_LEVELS[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// 同じ 16 個の値の並べ替え。番号のビットの AND と XOR で値を作るときに、項がいちばん少ない(焼きなましで探した)。
+constexpr int IQ4_OPENED[16] = {-65, 38, -49, -22, -35, 25, -83, 13, 1, -104, 113, -10, 69, -127, 53, 89};
 // 4 ビットの番号が表す値。内蔵 GPU が表を引かずに計算できる式になるよう、番号の割り当てを選んである。使わない番号は 0。
 constexpr int level(Enc e, int i) {
   switch (original(e)) {
@@ -92,7 +95,7 @@ constexpr int level(Enc e, int i) {
     case Enc::Iq3Xxs: return 8 * i - 60 + (i == 15 ? 2 : i == 0 ? -2 : 0);
     case Enc::Iq3S: return 2 * i - 15;
     case Enc::Iq4Xs:
-    case Enc::Iq4Nl: return IQ4_LEVELS[i];
+    case Enc::Iq4Nl: return IQ4_OPENED[i];
     default: return 0;
   }
 }
@@ -106,8 +109,8 @@ struct Mat {
   };
   static constexpr Parts parts(Enc e) {
     if (opened(e)) {
-      constexpr size_t BYTES[] = {0, 148, 168, 276, 296, 160, 288};
-      return {BYTES[int(form(e))], 0, 0};
+      constexpr Parts OPEN[] = {{0, 0, 0}, {144, 4, 0}, {160, 8, 0}, {272, 4, 0}, {288, 8, 0}, {128, 32, 0}, {256, 32, 0}};
+      return OPEN[int(form(e))];
     }
     switch (e) {
       case Enc::Int4: return {128, 4, 1};

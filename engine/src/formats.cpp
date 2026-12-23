@@ -162,25 +162,25 @@ void decode(Enc enc, const uint8_t* b, Group& o) {
   fail(DENSIL_UNSUPPORTED, "format " + std::to_string(uint32_t(enc)));
 }
 
-void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* out) {
-  const size_t from = Mat::parts(e).all(), to = Mat::parts(ram_form(e)).all();
+void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* codes, uint8_t* aux) {
+  const size_t from = Mat::parts(e).all();
   const Form f = form(e);
   uint8_t code[256]{};  // 値 → 番号
   for (int i = 15; i >= 0; --i) code[uint8_t(level(e, i))] = uint8_t(i);
   Group o;
-  for (; n; --n, b += from, out += to) {
+  for (; n; --n, b += from) {
     decode(e, b, o);
-    uint8_t* p = out;
-    const auto put = [&](const void* a, size_t k) { std::memcpy(p, a, k), p += k; };
-    if (f == Form::F4 || f == Form::F8) put(o.d, 32);
-    else put(o.d, 4), put(o.scale, 16);
+    const auto put = [](uint8_t*& to, const void* a, size_t k) { std::memcpy(to, a, k), to += k; };
+    const bool floats = f == Form::F4 || f == Form::F8, min = f == Form::W4Min || f == Form::W8Min;
+    put(aux, o.d, floats ? 32 : 4);
+    if (!floats) put(codes, o.scale, 16);
+    if (min) put(aux, &o.dmin, 4), put(codes, o.min, 16);
     if (f == Form::W8 || f == Form::W8Min || f == Form::F8) {
-      put(o.value, GROUP);
+      put(codes, o.value, GROUP);
     } else {
-      for (int i = 0; i < GROUP; i += 64, p += 32)
-        for (int k = 0; k < 32; ++k) p[k] = uint8_t(code[uint8_t(o.value[i + k])] | code[uint8_t(o.value[i + k + 32])] << 4);
+      for (int i = 0; i < GROUP; i += 64, codes += 32)
+        for (int k = 0; k < 32; ++k) codes[k] = uint8_t(code[uint8_t(o.value[i + k])] | code[uint8_t(o.value[i + k + 32])] << 4);
     }
-    if (f == Form::W4Min || f == Form::W8Min) put(&o.dmin, 4), put(o.min, 16);
   }
 }
 

@@ -2,6 +2,7 @@
 #include "blocks.hpp"
 #include "cpu.hpp"
 #include "host.hpp"
+#include "igpu.hpp"
 
 #include <gtest/gtest.h>
 
@@ -65,24 +66,23 @@ TEST(Formats, DecodeLikeGgml) {
       // RAM 用に開いても、値と係数は変わらない
       const Form f = form(c.enc);
       if (f != Form::Same) {
-        const size_t n = Mat::parts(ram_form(c.enc)).all();
-        std::vector<uint8_t> open(n);
-        open_blocks(c.enc, &b[i * c.bytes], 1, open.data());
-        const bool floats = f == Form::F4 || f == Form::F8, nibbles = f == Form::W4 || f == Form::W4Min || f == Form::F4;
-        const uint8_t* p = open.data();
-        ASSERT_EQ(std::memcmp(p, o.d, floats ? 32 : 4), 0) << c.name;
-        p += floats ? 32 : 4;
+        const Mat::Parts n = Mat::parts(ram_form(c.enc));
+        std::vector<uint8_t> value(n.codes), aux(n.aux);
+        open_blocks(c.enc, &b[i * c.bytes], 1, value.data(), aux.data());
+        const bool floats = f == Form::F4 || f == Form::F8, nibbles = f == Form::W4 || f == Form::W4Min || f == Form::F4, min = f == Form::W4Min || f == Form::W8Min;
+        const uint8_t* p = value.data();
+        ASSERT_EQ(std::memcmp(aux.data(), o.d, floats ? 32 : 4), 0) << c.name;
+        ASSERT_EQ(n.aux, floats ? 32u : min ? 8u : 4u);
         if (!floats) {
           ASSERT_EQ(std::memcmp(p, o.scale, 16), 0) << c.name;
           p += 16;
         }
-        for (int k = 0; k < GROUP; ++k) ASSERT_EQ(nibbles ? level(c.enc, p[k / 64 * 32 + k % 32] >> k % 64 / 32 * 4 & 15) : int8_t(p[k]), o.value[k]) << c.name;
-        p += nibbles ? 128 : 256;
-        if (f == Form::W4Min || f == Form::W8Min) {
-          ASSERT_TRUE(!std::memcmp(p, &o.dmin, 4) && !std::memcmp(p + 4, o.min, 16)) << c.name;
-          p += 20;
+        if (min) {
+          ASSERT_TRUE(!std::memcmp(aux.data() + 4, &o.dmin, 4) && !std::memcmp(p, o.min, 16)) << c.name;
+          p += 16;
         }
-        ASSERT_EQ(p, open.data() + n) << c.name;
+        for (int k = 0; k < GROUP; ++k) ASSERT_EQ(nibbles ? level(c.enc, p[k / 64 * 32 + k % 32] >> k % 64 / 32 * 4 & 15) : int8_t(p[k]), o.value[k]) << c.name;
+        ASSERT_EQ(p + (nibbles ? 128 : 256), value.data() + n.codes) << c.name;
       }
       for (size_t k = 0; k < GROUP; ++k) sum += mix(std::bit_cast<uint32_t>(v[k] + 0.f) ^ (i * GROUP + k) * 0x9E3779B97F4A7C15u);
     }
@@ -90,21 +90,28 @@ TEST(Formats, DecodeLikeGgml) {
   }
 }
 
-// CPU の行列積は、すべての形式で参照実装とビット単位で一致する。
-TEST(Formats, CpuMatchesTheReference) {
+// CPU と内蔵 GPU の行列積は、すべての形式で参照実装とビット単位で一致する。
+TEST(Formats, RamSideMatchesTheReference) {
   std::mt19937 rng(9);
   std::normal_distribution<float> n(0, 1);
-  constexpr int rows = 5, cols = 3072, groups = cols / GROUP;
+  constexpr int rows = 64, cols = 3072, groups = cols / GROUP;
+  std::string why;
+  const auto ig = Igpu::open(cols, why);
+  if (!ig) std::printf("内蔵 GPU なし: %s\n", why.c_str());
   std::vector<Enc> all{Enc::F16, Enc::Bf16};
   for (const Case& c : CASES) all.push_back(c.enc);
   for (const Enc enc : all) {
     const auto m = Blocks::random(enc, rows, cols, rng);
-    std::vector<uint8_t> w(Mat::bytes(rows, cols, ram_form(enc)) + 64);
+    HostMem w(Mat::bytes(rows, cols, ram_form(enc)));
+    const bool igpu = ig && ig->prepare(ram_form(enc));
+    EXPECT_EQ(igpu, ig && enc != Enc::F16 && enc != Enc::Bf16);
     const Mat open = Mat::at(w.data(), rows, cols, ram_form(enc));
     to_ram_layout(m.raw(), 0, 2, open), to_ram_layout(m.raw(), 2, rows, open);
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 11, 64}) {
-      ref::Vec h(size_t(cols) * T), sum(size_t(groups) * T + 8), scale(sum.size()), out(size_t(rows) * T + 1, 5.f);
-      std::vector<int8_t> q(h.size());
+      ref::Vec h(size_t(cols) * T), sum(size_t(groups) * T + 8);
+      HostMem qs(h.size()), scales(sum.size() * 4), outs((size_t(rows) * T + 1) * 4);
+      auto* const q = reinterpret_cast<int8_t*>(qs.data());
+      auto *const scale = reinterpret_cast<float*>(scales.data()), *const out = reinterpret_cast<float*>(outs.data());
       std::vector<int> sub(size_t(groups) * T * 8);
       std::vector<ref::Vec> want;
       for (int t = 0; t < T; ++t) {
@@ -112,32 +119,43 @@ TEST(Formats, CpuMatchesTheReference) {
         for (int i = 0; i < cols; ++i) h[size_t(i) * T + t] = x[i] = n(rng) * std::pow(10.f, float(t % 7 - 3));
         want.push_back(m.mul(x));
       }
-      const Act a{q.data(), sum.data(), scale.data(), sub.data()};
+      const Act a{q, sum.data(), scale, sub.data()};
       cpu_quantize(0, groups, T, h.data(), a);
       for (bool vnni : {false, true}) {
         if (vnni && !cpu_has_vnni()) continue;
-        cpu_matmul(open, 0, 2, T, a, out.data(), vnni), cpu_matmul(open, 2, rows, T, a, out.data(), vnni);
+        out[size_t(rows) * T] = 5;
+        cpu_matmul(open, 0, 2, T, a, out, vnni), cpu_matmul(open, 2, rows, T, a, out, vnni);
         for (int r = 0; r < rows; ++r)
           for (int t = 0; t < T; ++t) ASSERT_EQ(out[size_t(r) * T + t], want[t][r]) << "形式 " << uint32_t(enc) << " T=" << T << " VNNI=" << vnni;
-        EXPECT_EQ(out.back(), 5.f);
+        EXPECT_EQ(out[size_t(rows) * T], 5.f);
       }
+      if (!igpu || enc == Enc::Q4K) continue;  // Q4_K は blocks_test.cpp で確かめる
+      std::memset(outs.data(), 0, outs.size());
+      const auto id = [&](const HostMem& m) { return ig->share(m.data(), m.size()); };
+      ig->submit({id(qs), -1, -1, id(scales), groups, T}, {{id(w), 0, rows, 0, id(outs), open.enc}});
+      ig->wait();
+      for (int r = 0; r < rows; ++r)
+        for (int t = 0; t < T; ++t) ASSERT_EQ(out[size_t(r) * T + t], want[t][r]) << "内蔵 GPU 形式 " << uint32_t(enc) << " T=" << T;
     }
   }
 }
 
-// CPU の速さを形式ごとに測る。通常のテストでは動かさない:
+// CPU と内蔵 GPU の速さを、別々に、形式ごとに測る。通常のテストでは動かさない:
 //   densil_engine_tests --gtest_also_run_disabled_tests --gtest_filter=Formats.*Throughput
-TEST(Formats, DISABLED_CpuThroughput) {
+TEST(Formats, DISABLED_RamSideThroughput) {
   constexpr int rows = 17408, cols = 5120, copies = 3, groups = cols / GROUP;
   std::mt19937 rng(1);
   Pool pool(physical_cores());
   pool.pin_caller();
-  std::printf("  形式       バイト/群    T=1    T=4    T=8 (10 億重み/秒)   開く時間(1 億重み)\n");
+  std::string why;
+  std::printf("  形式       バイト/群   CPU T=1    T=8   内蔵 GPU T=1    T=8   (10 億重み/秒)   カーネルを作る時間、1 億重みを開く時間\n");
   std::vector<std::pair<const char*, Enc>> all;
   for (const Case& c : CASES) all.push_back({c.name, c.enc});
   std::swap(all[0], all[2]);  // Q4_K を基準として、最初と最後に測る
   all.push_back(all[0]);
+  const char* only = std::getenv("DENSIL_FORMATS");  // 例: "IQ3_S Q2_K"。指定したものだけ測る
   for (const auto& [name, enc] : all) {
+    if (only && !std::strstr(only, name)) continue;
     const auto small = Blocks::random(enc, 64, cols, rng);
     const size_t bytes = Mat::bytes(rows, cols, ram_form(enc));
     HostMem w(pages(bytes) * copies);
@@ -145,27 +163,50 @@ TEST(Formats, DISABLED_CpuThroughput) {
     for (int c = 0; c < copies; ++c) {
       const Mat to = Mat::at(w.data() + pages(bytes) * c, rows, cols, ram_form(enc));
       const auto t = Clock::now();
-      pool.each(rows, 64, [&](int a, int b) { to_ram_layout(small.raw(), 0, b - a, Mat::at(to.codes + Mat::bytes(a, cols, ram_form(enc)), rows, cols, ram_form(enc))); });
+      pool.each(rows, 64, [&](int a, int b) { 
+        const Mat::Parts z = Mat::parts(to.enc);  // 小さな行列を繰り返し並べる
+        const size_t n = size_t(a) * groups;
+        to_ram_layout(small.raw(), 0, b - a, {to.codes + n * (z.codes + (to.enc == Enc::Q4K ? z.aux : 0)), to.aux + n * z.aux, to.mul, rows, cols, to.enc});
+      });
       open_ns = double(ns(t, Clock::now()));
     }
-    double rate[3];
+    const auto ig = Igpu::open(cols, why);
+    const auto t0 = Clock::now();
+    if (ig) ig->prepare(ram_form(enc));
+    const double build_ns = double(ns(t0, Clock::now()));
+    const int wid = ig ? ig->share(w.data(), w.size()) : 0;
+    double rate[4]{};
     int at = 0;
-    for (const int T : {1, 4, 8}) {
-      std::vector<int8_t> q(size_t(cols) * T, 77);
-      ref::Vec sum(size_t(groups) * T + 8, 1.f), scale(sum), out(size_t(rows) * T);
-      std::vector<int> sub(size_t(groups) * T * 8, 5);
+    for (const int T : {1, 8}) {
+      HostMem qs(size_t(cols) * T), scales((size_t(groups) * T + 8) * 4), subs(size_t(groups) * T * 32), outs(size_t(rows) * T * 4);
+      std::memset(qs.data(), 77, qs.size());
+      auto *const scale = reinterpret_cast<float*>(scales.data()), *const out = reinterpret_cast<float*>(outs.data());
+      ref::Vec sum(size_t(groups) * T + 8, 1.f);
+      const Act x{reinterpret_cast<int8_t*>(qs.data()), sum.data(), scale, reinterpret_cast<int*>(subs.data())};
       std::vector<double> v;
       pool.awake(true);
       for (int i = 0; i < 90; ++i) {
         const Mat m = Mat::at(w.data() + pages(bytes) * (i % copies), rows, cols, ram_form(enc));
         const auto t = Clock::now();
-        pool.each(rows, 32, [&](int a, int b) { cpu_matmul(m, a, b, T, {q.data(), sum.data(), scale.data(), sub.data()}, out.data(), cpu_has_vnni()); });
+        pool.each(rows, 32, [&](int a, int b) { cpu_matmul(m, a, b, T, x, out, cpu_has_vnni()); });
         v.push_back(double(rows) * cols / double(ns(t, Clock::now())));
       }
       pool.awake(false);
       std::sort(v.begin(), v.end());
       rate[at++] = v[v.size() / 2];
+      if (!ig) continue;
+      const auto id = [&](const HostMem& m) { return ig->share(m.data(), m.size()); };
+      const Igpu::Input in{id(qs), -1, id(subs), id(scales), groups, T};
+      const int oid = id(outs);
+      v.clear();
+      for (int i = 0; i < 40; ++i) {
+        const auto t = Clock::now();
+        ig->submit(in, {{wid, pages(bytes) * (i % copies), rows, 0, oid, ram_form(enc)}}), ig->wait();
+        v.push_back(double(rows) * cols / double(ns(t, Clock::now())));
+      }
+      std::sort(v.begin(), v.end());
+      rate[at + 1] = v[v.size() / 2];
     }
-    std::printf("  %-8s   %6zu     %6.1f %6.1f %6.1f        %6.1f ms\n", name, Mat::parts(ram_form(enc)).all(), rate[0], rate[1], rate[2], open_ns / 1e6 / (double(rows) * cols / 1e8));
+    std::printf("  %-8s   %6zu     %6.1f %6.1f        %6.1f %6.1f          %5.0f ms, %5.1f ms\n", name, Mat::parts(ram_form(enc)).all(), rate[0], rate[1], rate[2], rate[3], build_ns / 1e6, open_ns / 1e6 / (double(rows) * cols / 1e8));
   }
 }

@@ -9,7 +9,9 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <future>
 #include <immintrin.h>
+#include <map>
 #ifdef _WIN32
 #  include <windows.h>
 #endif
@@ -17,7 +19,7 @@
 namespace densil {
 namespace {
 
-// N はまとめて計算するトークン数。計算の順序は docs/NUMERICS.md で決めている。
+// N はまとめて計算するトークン数、KIND は作るカーネル。計算の順序は docs/NUMERICS.md で決めている。
 // dot_4x8packed_us_int は、符号なし 8 ビットと符号付き 8 ビットの 4 組の内積
 // (OpenCL C 3.0 の 6.15.3。符号の向きは起動時の照合で確かめる)。
 const char* SOURCE = R"(
@@ -25,6 +27,7 @@ const char* SOURCE = R"(
 #pragma OPENCL FP_CONTRACT OFF
 #define DOT(a, b) (dot_4x8packed_us_int(a.s0, b.s0) + dot_4x8packed_us_int(a.s1, b.s1) + dot_4x8packed_us_int(a.s2, b.s2) + dot_4x8packed_us_int(a.s3, b.s3))
 #define DOTS(a, b) (dot_4x8packed_ss_int(a.s0, b.s0) + dot_4x8packed_ss_int(a.s1, b.s1) + dot_4x8packed_ss_int(a.s2, b.s2) + dot_4x8packed_ss_int(a.s3, b.s3))
+#if KIND == 0
 __attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul(__global const uchar* w, ulong offset, int rows, int G,
     __global const uint4* x, __global const float* xsum, __global const float* xs, int T, int t0, int valid, __global float* out) {
   size_t r = get_global_id(0), n = (size_t)rows * G;
@@ -52,8 +55,9 @@ __attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul(__global con
   }
   for (int j = 0; j < valid; j++) out[r * T + t0 + j] = acc[j];
 }
+#elif KIND == 1
 // ggml と同じ並びの Q4_K。1 群は、係数 16 バイトと符号 128 バイト。sub は 32 要素ごとの和 [群][トークン][8]
-__attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul_q4k(__global const uchar* w, ulong offset, int rows, int G,
+__attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul(__global const uchar* w, ulong offset, int rows, int G,
     __global const uint4* x, __global const int* sub, __global const float* xs, int T, int t0, int valid, __global float* out) {
   size_t r = get_global_id(0);
   __global const uint4* p = (__global const uint4*)(w + offset) + r * G * 9;
@@ -87,37 +91,113 @@ __attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul_q4k(__global
   }
   for (int j = 0; j < valid; j++) out[r * T + t0 + j] = acc[j];
 }
-// 値 1 つに 1 バイトの共通形式。1 群は {d, 係数 16 バイト, 値 256 バイト} で、4 バイト境界から始まる
-__attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul_w8(__global const uchar* w, ulong offset, int rows, int G,
-    __global const uint4* x, __global const int* unused, __global const float* xs, int T, int t0, int valid, __global float* out) {
+#elif KIND == 2
+// 開いた並び(common.hpp の Form)。NIBBLES は 4 ビットの番号か、
+// FLOATS は 32 要素ごとに単精度の係数を持つか、MIN は下限があるか。
+// VALUE(x) は、4 個の番号を 0 以上 128 未満の 4 つの値に直す。それから OFFSET を引いたものが重みになる(common.hpp の level)。
+#if NIBBLES
+#define SIGNED(u) ((((u) | 0x80808080u) - OFFSET * 0x01010101u) ^ 0x80808080u)
+#define LOAD0(m, q) uint4 raw = data[(m) * 2 + (q)], v0 = LEVEL(raw), v1 = LEVEL(raw >> 4)
+#if TABLE
+// common.hpp の IQ4_OPENED。表を引くより 3 倍速い
+uint4 LEVEL(uint4 x) {
+  uint4 a = (x & 0x01010101u) * 255u, b = ((x >> 1) & 0x01010101u) * 255u, c = ((x >> 2) & 0x01010101u) * 255u, d = ((x >> 3) & 0x01010101u) * 255u;
+  uint4 e = c & d;
+  return 0xBFBFBFBFu ^ (b & 0x70707070u) ^ (c & 0x62626262u) ^ (d & 0xBEBEBEBEu) ^ (e & 0x26262626u) ^
+         (a & (0x99999999u ^ (c & 0x5D5D5D5Du) ^ (b & (0xBCBCBCBCu ^ (c & 0xD8D8D8D8u) ^ (d & 0xA2A2A2A2u) ^ (e & 0x6E6E6E6Eu)))));
+}
+#else
+uint4 LEVEL(uint4 raw) {
+  uint4 x = raw & 0x0F0F0F0Fu;
+  return SIGNED(VALUE);
+}
+#endif
+#else
+#define LOAD0(m, q) uint4 v0 = data[(m) * 4 + (q)], v1 = data[(m) * 4 + (q) + 2]
+#endif
+__attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul(__global const uchar* w, ulong offset, int rows, int G,
+    __global const uint4* x, __global const short* pairs, __global const float* xs, int T, int t0, int valid, __global float* out) {
   size_t r = get_global_id(0);
-  __global const uint* p = (__global const uint*)(w + offset) + r * G * 69;
+  const int head = FLOATS ? 0 : MIN ? 2 : 1, units = head + (NIBBLES ? 8 : 16), coefs = FLOATS ? 8 : MIN ? 2 : 1;
+  __global const uint4* data = (__global const uint4*)(w + offset) + r * G * units;
+  __global const uint* p = (__global const uint*)(w + offset + (size_t)rows * G * units * 16) + r * G * coefs;
+  float4 ahead = 0;  // 先に読んだ、続く 4 群の d
+  int left = 0;
   float acc[N];
   for (int j = 0; j < N; j++) acc[j] = 0;
-  for (int g = 0; g < G; g++, p += 69) {
-    int c[16];
-    vstore16(convert_int16(as_char16(vload4(0, p + 1))), 0, c);
+  for (int g = 0; g < G; g++, data += units - head, p += coefs) {
+#if FLOATS
+    float8 d = as_float8(vload8(0, p));
+#elif MIN
+    float2 d = as_float2(vload2(0, p));
+#else
+    if (left == 0 && g + 4 <= G) ahead = as_float4(vload4(0, p)), left = 4;
+    float d = left ? ahead.x : as_float(p[0]);
+    if (left) ahead = ahead.yzww, left--;
+#endif
+#if !FLOATS
+    short c[16];  // 16 ビットなら、掛け算が 1 命令で済む
+    vstore16(convert_short16(as_char16(*data++)), 0, c);
     int s[N];
     for (int j = 0; j < N; j++) s[j] = 0;
-    __attribute__((opencl_unroll_hint(16))) for (int u = 0; u < 16; u++) {
-      int e = (u >> 2) * 4 + (u & 1) * 2 + ((u >> 1) & 1);
-      uint4 v = vload4(e, p + 5);
-      __attribute__((opencl_unroll_hint(N))) for (int j = 0; j < N; j++) {
-        uint4 y = x[(g * 16 + u) * N + j];
-        s[j] += c[e] * DOTS(v, y);
-      }
+#endif
+#if MIN
+    int8 low;
+    int t[N];
+    int16 low16 = convert_int16(as_char16(*data++));
+    for (int j = 0; j < N; j++) {
+      int16 a = low16 * convert_int16(vload16(g * N + j, pairs));
+      low = a.lo + a.hi;
+      int4 b = low.lo + low.hi;
+      t[j] = b.x + b.y + b.z + b.w;
     }
-    float d = as_float(p[0]);
+#endif
+    __attribute__((opencl_unroll_hint(4))) for (int m = 0; m < 4; m++) {
+#if FLOATS
+      int a[N], b[N];
+      for (int j = 0; j < N; j++) a[j] = b[j] = 0;
+#endif
+      __attribute__((opencl_unroll_hint(2))) for (int q = 0; q < 2; q++) {
+        LOAD0(m, q);
+        __attribute__((opencl_unroll_hint(N))) for (int j = 0; j < N; j++) {
+          uint4 y = x[((g * 8 + m * 2 + q) * 2) * N + j], z = x[((g * 8 + m * 2 + q) * 2 + 1) * N + j];
+#if FLOATS
+          a[j] += DOTS(v0, y), b[j] += DOTS(v1, z);
+#else
+          s[j] += c[m * 4 + q] * DOTS(v0, y) + c[m * 4 + q + 2] * DOTS(v1, z);
+#endif
+        }
+      }
+#if FLOATS
+      float d0 = m == 0 ? d.s0 : m == 1 ? d.s2 : m == 2 ? d.s4 : d.s6, d1 = m == 0 ? d.s1 : m == 1 ? d.s3 : m == 2 ? d.s5 : d.s7;
+      for (int j = 0; j < valid; j++) {
+        float f = xs[g * T + t0 + j];
+        acc[j] = fma((float)b[j] * f, d1, fma((float)a[j] * f, d0, acc[j]));
+      }
+#endif
+    }
+#if MIN
+    for (int j = 0; j < valid; j++) {
+      float f = xs[g * T + t0 + j];
+      acc[j] = fma(-((float)t[j] * f), d.y, fma((float)s[j] * f, d.x, acc[j]));
+    }
+#elif !FLOATS
     for (int j = 0; j < valid; j++) acc[j] = fma((float)s[j] * xs[g * T + t0 + j], d, acc[j]);
+#endif
   }
   for (int j = 0; j < valid; j++) out[r * T + t0 + j] = acc[j];
 }
-// [群][トークン][256] を [群][16 要素 x 16][トークン] へ並べ替える。同時に使う値が連続し、キャッシュを無駄なく使える
-__kernel void arrange(__global const uint4* x, __global uint4* o, int T, int t0, int valid) {
+#else
+// [群][トークン][256] を [群][16 要素 x 16][トークン] へ並べ替える。同時に使う値が連続し、キャッシュを無駄なく使える。
+// pairs は、下限のある形式で使う 16 要素ごとの和 [群][トークン][16]
+__kernel void arrange(__global const uint4* x, __global uint4* o, __global short* pairs, int T, int t0, int valid) {
   size_t i = get_global_id(0), g = i / N / 16;
   int j = i % N, e = i / N % 16, u = (e >> 2) * 2 + (e & 1), h = (e >> 1) & 1;
-  o[((g * 8 + u) * 2 + h) * N + j] = j < valid ? x[(g * T + t0 + j) * 16 + e] : (uint4)(0);
+  uint4 v = j < valid ? x[(g * T + t0 + j) * 16 + e] : (uint4)(0), one = (uint4)(0x01010101u);
+  o[((g * 8 + u) * 2 + h) * N + j] = v;
+  pairs[(g * N + j) * 16 + e] = (short)DOTS(one, v);
 }
+#endif
 )";
 
 void check(cl_int e, const char* what) {
@@ -130,14 +210,42 @@ void arg(cl_kernel k, cl_uint i, const T& v) {
   CL(clSetKernelArg(k, i, sizeof v, &v));
 }
 
+// 形式ごとの、カーネルの作り方。
+std::string options(Enc e) {
+  if (e == Enc::Int4) return "-DKIND=0";
+  if (e == Enc::Q4K) return "-DKIND=1";
+  const Form f = form(e);
+  const bool nibbles = f == Form::W4 || f == Form::W4Min || f == Form::F4, floats = f == Form::F4 || f == Form::F8, min = f == Form::W4Min || f == Form::W8Min;
+  std::string s = "-DKIND=2 -DNIBBLES=" + std::to_string(nibbles) + " -DFLOATS=" + std::to_string(floats) + " -DMIN=" + std::to_string(min);
+  if (!nibbles) return s;
+  // 番号の 4 つ組から値への式。どの値も 1 バイトに収まり、桁が隣にあふれない
+  const auto value = [&](const char* v, int offset) { return s + " -DTABLE=0 -DVALUE=" + v + " -DOFFSET=" + std::to_string(offset) + "u"; };
+  switch (original(e)) {
+    case Enc::Iq1S:
+    case Enc::Iq1M: return value("(((x&0x03030303u)<<3)|((x>>1)&0x02020202u))", 9);
+    case Enc::Iq2Xxs:
+    case Enc::Iq2Xs:
+    case Enc::Iq2S: return value("((x&0x07070707u)*17u+((x>>3)&0x01010101u))", 43);
+    case Enc::Iq3Xxs: return value("((x<<3)+((((x+0x01010101u)>>4)&0x01010101u)+(((x+0x0F0F0F0Fu)>>4)&0x01010101u))*2u)", 62);
+    case Enc::Iq3S: return value("(x<<1)", 15);
+    case Enc::Q3K: return value("x", 4);
+    case Enc::Q20: return value("x", 1);
+    case Enc::Q2K: return value("x", 0);
+    default: return s + " -DTABLE=1";
+  }
+}
+
 }  // namespace
 
 struct Igpu::Impl {
   std::string name;
   cl_context ctx = nullptr;
   cl_command_queue q = nullptr;
-  cl_program program[5]{};
-  cl_kernel matmul[5]{}, matmul_q4k[5]{}, matmul_w8[5]{}, arrange[5]{};
+  cl_device_id dev = nullptr;
+  // まとめて計算するトークン数 1、2、4、8、16 のそれぞれのカーネル。matmul は作り方(options)ごとに持つ
+  using Kernels = std::array<cl_kernel, 5>;
+  std::map<std::string, Kernels> matmul;
+  Kernels arrange{};
   struct Buf {
     cl_mem mem;
     size_t size;
@@ -159,23 +267,54 @@ struct Igpu::Impl {
     if (b.map) CL(clEnqueueUnmapMemObject(q, b.mem, b.map, 0, nullptr, nullptr));
     b.map = nullptr;
   }
-  cl_mem x = nullptr;
+  cl_mem x = nullptr, pairs = nullptr;  // arrange の結果
   cl_event last = nullptr;  // 投入した計算がすべて終わり、結果を CPU から読める印
 
   ~Impl() {
     if (q) clFinish(q);
     if (last) clReleaseEvent(last);
-    for (int i = 0; i < 5; ++i) {
-      if (matmul[i]) clReleaseKernel(matmul[i]);
-      if (matmul_q4k[i]) clReleaseKernel(matmul_q4k[i]);
-      if (matmul_w8[i]) clReleaseKernel(matmul_w8[i]);
-      if (arrange[i]) clReleaseKernel(arrange[i]);
-      if (program[i]) clReleaseProgram(program[i]);
-    }
+    matmul["arrange"] = arrange;
+    for (const auto& [_, ks] : matmul)
+      for (cl_kernel k : ks)
+        if (k) clReleaseKernel(k);
     if (x) clReleaseMemObject(x);
+    if (pairs) clReleaseMemObject(pairs);
     for (const Buf& b : bufs) clReleaseMemObject(b.mem);
     if (q) clReleaseCommandQueue(q);
     if (ctx) clReleaseContext(ctx);
+  }
+
+  // 初回は 1 つ 0.5 秒ほどかかるので、並行して作る。2 回目からはドライバーが覚えている。
+  Kernels build(const std::string& how, const char* kernel) {
+    const auto one = [&](int i) {
+      cl_int e;
+      cl_program p = clCreateProgramWithSource(ctx, 1, &SOURCE, nullptr, &e);
+      CL(e);
+      const std::string o = "-cl-std=CL3.0 " + how + " -DN=" + std::to_string(1 << i);
+      if (clBuildProgram(p, 1, &dev, o.c_str(), nullptr, nullptr)) {
+        std::string log(4096, 0);
+        clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, log.size() - 1, log.data(), nullptr);
+        clReleaseProgram(p);
+        fail(DENSIL_UNSUPPORTED, name + tr(": could not build the program: ", " のプログラムを作れません: ") + log.c_str());
+      }
+      cl_kernel k = clCreateKernel(p, kernel, &e);
+      clReleaseProgram(p);  // カーネルが使っている間は残る
+      CL(e);
+      return k;
+    };
+    std::array<std::future<cl_kernel>, 5> f;
+    for (int i = 0; i < 5; ++i) f[i] = std::async(std::launch::async, one, i);
+    Kernels ks{};
+    std::exception_ptr error;
+    for (int i = 0; i < 5; ++i) try {
+        ks[i] = f[i].get();
+      } catch (...) {
+        error = std::current_exception();
+      }
+    if (!error) return ks;
+    for (cl_kernel k : ks)
+      if (k) clReleaseKernel(k);
+    std::rethrow_exception(error);
   }
 };
 
@@ -210,7 +349,7 @@ std::unique_ptr<Igpu> Igpu::open(size_t max_cols, std::string& why) {
   auto p = std::make_unique<Impl>();
   char name[256]{};
   clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof name - 1, name, nullptr);
-  p->name = name;
+  p->name = name, p->dev = dev;
   cl_bool unified = CL_FALSE;
   clGetDeviceInfo(dev, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof unified, &unified, nullptr);
   cl_device_fp_config fp = 0;
@@ -224,30 +363,22 @@ std::unique_ptr<Igpu> Igpu::open(size_t max_cols, std::string& why) {
     CL(e);
     p->q = clCreateCommandQueueWithProperties(p->ctx, dev, nullptr, &e);
     CL(e);
-    for (int i = 0; i < 5; ++i) {
-      p->program[i] = clCreateProgramWithSource(p->ctx, 1, &SOURCE, nullptr, &e);
-      CL(e);
-      const std::string o = "-cl-std=CL3.0 -DN=" + std::to_string(1 << i);
-      if (clBuildProgram(p->program[i], 1, &dev, o.c_str(), nullptr, nullptr)) {
-        std::string log(4096, 0);
-        clGetProgramBuildInfo(p->program[i], dev, CL_PROGRAM_BUILD_LOG, log.size() - 1, log.data(), nullptr);
-        return why = p->name + tr(": could not build the program: ", " のプログラムを作れません: ") + log.c_str(), nullptr;
-      }
-      p->matmul[i] = clCreateKernel(p->program[i], "matmul", &e);
-      CL(e);
-      p->matmul_q4k[i] = clCreateKernel(p->program[i], "matmul_q4k", &e);
-      CL(e);
-      p->matmul_w8[i] = clCreateKernel(p->program[i], "matmul_w8", &e);
-      CL(e);
-      p->arrange[i] = clCreateKernel(p->program[i], "arrange", &e);
-      CL(e);
-    }
+    p->arrange = p->build("-DKIND=3", "arrange");
     p->x = clCreateBuffer(p->ctx, CL_MEM_READ_WRITE, max_cols * 16, nullptr, &e);
+    CL(e);
+    p->pairs = clCreateBuffer(p->ctx, CL_MEM_READ_WRITE, max_cols * 2, nullptr, &e);
     CL(e);
     return std::unique_ptr<Igpu>(new Igpu(std::move(p)));
   } catch (const Error& e) {
     return why = e.what, nullptr;
   }
+}
+
+bool Igpu::prepare(Enc e) {
+  if (e == Enc::F16 || e == Enc::Bf16) return false;
+  const std::string how = options(e);
+  if (!d->matmul.contains(how)) d->matmul[how] = d->build(how, "matmul");
+  return true;
 }
 
 int Igpu::share(void* p, size_t n) {
@@ -270,15 +401,15 @@ void Igpu::submit(const Input& in, const std::vector<Rows>& work) {
     const cl_int valid = std::min(16, in.T - t);
     const int i = std::countr_zero(std::bit_ceil(unsigned(valid)));
     cl_kernel k = d->arrange[i];
-    arg(k, 0, d->bufs[in.q].mem), arg(k, 1, d->x), arg(k, 2, in.T), arg(k, 3, t), arg(k, 4, valid);
+    arg(k, 0, d->bufs[in.q].mem), arg(k, 1, d->x), arg(k, 2, d->pairs), arg(k, 3, in.T), arg(k, 4, t), arg(k, 5, valid);
     const size_t items = size_t(in.groups) * 16 << i;
     CL(clEnqueueNDRangeKernel(d->q, k, 1, nullptr, &items, nullptr, 0, nullptr, nullptr));
     for (const Rows& w : work) {
       if (w.first >= w.rows) continue;
-      k = (w.enc == Enc::Int4 ? d->matmul : w.enc == Enc::Q4K ? d->matmul_q4k : d->matmul_w8)[i];
-      const int sums = uses_sum(w.enc) ? in.sum : uses_sub(w.enc) ? in.sub : in.scale;
+      k = d->matmul.at(options(w.enc))[i];
+      const cl_mem sums = uses_sum(w.enc) ? d->bufs[in.sum].mem : uses_sub(w.enc) ? d->bufs[in.sub].mem : d->pairs;
       arg(k, 0, d->bufs[w.weights].mem), arg(k, 1, cl_ulong(w.offset)), arg(k, 2, w.rows), arg(k, 3, in.groups), arg(k, 4, d->x);
-      arg(k, 5, d->bufs[sums].mem), arg(k, 6, d->bufs[in.scale].mem), arg(k, 7, in.T), arg(k, 8, t), arg(k, 9, valid), arg(k, 10, d->bufs[w.out].mem);
+      arg(k, 5, sums), arg(k, 6, d->bufs[in.scale].mem), arg(k, 7, in.T), arg(k, 8, t), arg(k, 9, valid), arg(k, 10, d->bufs[w.out].mem);
       const size_t first = size_t(w.first), count = size_t(w.rows - w.first), local = 64;
       CL(clEnqueueNDRangeKernel(d->q, k, 1, &first, &count, &local, 0, nullptr, nullptr));
     }

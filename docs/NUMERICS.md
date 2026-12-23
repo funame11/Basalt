@@ -114,15 +114,15 @@ The CPU and the integrated GPU read formats that are slow to unpack in an expand
 
 | Form | One group (256 elements) | Bytes | Used for |
 |---|---|---|---|
-| W4 | `d` (f32), 16 `scale` (int8), 256 numbers of 4 bits | 148 | IQ1 to IQ4_XS, Q3_K |
-| W4 with min | W4, then `dmin` (f32), 16 `min` (int8) | 168 | Q2_K |
-| W8 | `d` (f32), 16 `scale` (int8), 256 `value` (int8) | 276 | Q6_K |
-| W8 with min | W8, then `dmin` (f32), 16 `min` (int8) | 296 | Q5_K |
-| F4 | 8 `d` (f32), 256 numbers of 4 bits | 160 | IQ4_NL, Q2_0 |
-| F8 | 8 `d` (f32), 256 `value` (int8) | 288 | Q8_0 |
+| W4 | 16 `scale` (int8), 256 numbers of 4 bits; separately `d` (f32) | 148 | IQ1 to IQ4_XS, Q3_K |
+| W4 with min | 16 `scale`, 16 `min` (int8), 256 numbers of 4 bits; separately `d` and `dmin` (f32) | 168 | Q2_K |
+| W8 | 16 `scale` (int8), 256 `value` (int8); separately `d` (f32) | 276 | Q6_K |
+| W8 with min | 16 `scale`, 16 `min`, 256 `value` (int8); separately `d` and `dmin` (f32) | 296 | Q5_K |
+| F4 | 256 numbers of 4 bits; separately 8 `d` (f32) | 160 | IQ4_NL, Q2_0 |
+| F8 | 256 `value` (int8); separately 8 `d` (f32) | 288 | Q8_0 |
 | As is | The same blocks as the file | | INT4_GROUP, Q4_K, F16, BF16 |
 
-A 4-bit number stands for one of up to 16 values; `level()` in `engine/src/common.hpp` gives the values for each format.
+Coefficients marked "separately" are stored together after the blocks of all rows of the matrix. A 4-bit number stands for one of up to 16 values; `level()` in `engine/src/common.hpp` gives the values for each format.
 
 ### Linear attention (Gated DeltaNet)
 
