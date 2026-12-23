@@ -169,12 +169,12 @@ const HELP: &[(&str, &str)] = &[
         "実際に読み込んで時間を測り、この PC の係数を保存する",
     ),
     (
-        "Model name (muse or qwen3.8), or a .gguf or .dnst file. If left out, choose from a list",
-        "モデルの名前(muse か qwen3.8)か、.gguf か .dnst のファイル。省略すると一覧から選ぶ",
+        "Model name (muse or qwen3.8), a .gguf or .dnst file, or hf:owner/name on Hugging Face. If left out, choose from a list",
+        "モデルの名前(muse か qwen3.8)、.gguf か .dnst のファイル、または Hugging Face の hf:所有者/名前。省略すると一覧から選ぶ",
     ),
     (
-        "GGUF file of a DFlash-2 drafter to use with a .gguf model",
-        ".gguf のモデルと一緒に使う、DFlash-2 ドラフターの GGUF ファイル",
+        "DFlash-2 drafter to use with a .gguf or hf: model: a GGUF file or hf:owner/name/file.gguf",
+        ".gguf か hf: のモデルと使う DFlash-2 ドラフター。GGUF ファイルか、hf:所有者/名前/ファイル.gguf",
     ),
     (
         "Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder",
@@ -212,8 +212,12 @@ const HELP: &[(&str, &str)] = &[
         "SafeTensors の行列の精度(q4_k か q6_k)。量子化済みの GGUF は元の精度を保つ",
     ),
     (
-        "Precision of the SafeTensors output head (q4_k or q6_k)",
-        "SafeTensors の出力ヘッドの精度(q4_k か q6_k)",
+        "Reduce the output head to this precision (q4_k or q6_k)",
+        "出力ヘッドをこの精度に落とす(q4_k か q6_k)",
+    ),
+    (
+        "Reduce the attention matrices to this precision (q4_k or q6_k)",
+        "Attention の行列をこの精度に落とす(q4_k か q6_k)",
     ),
     (".dnst file", ".dnst ファイル"),
     (

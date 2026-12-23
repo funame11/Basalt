@@ -1,5 +1,6 @@
 //! `densil launch`。モデルの取得、変換、起動までを、案内しながら行う。
 
+use crate::hub::{self, Address, Source, fetch, head_of_file, left};
 use crate::model;
 use densil_core::{Error, Result, pick, say, tr};
 use densil_format::convert::{Quant, outline};
@@ -12,16 +13,16 @@ use densil_sched::{Forecast, Options};
 use densil_text::{ChatTemplate, Tokenizer};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{IsTerminal, Read, Write};
+use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(clap::Args)]
 pub struct Launch {
-    /// Model name (muse or qwen3.8), or a .gguf or .dnst file. If left out, choose from a list
+    /// Model name (muse or qwen3.8), a .gguf or .dnst file, or hf:owner/name on Hugging Face. If left out, choose from a list
     model: Option<String>,
-    /// GGUF file of a DFlash-2 drafter to use with a .gguf model
+    /// DFlash-2 drafter to use with a .gguf or hf: model: a GGUF file or hf:owner/name/file.gguf
     #[arg(long, value_name = "GGUF")]
     draft: Option<PathBuf>,
     /// Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder
@@ -47,41 +48,22 @@ pub struct Launch {
     keep: bool,
 }
 
-/// 取得するファイル。中身が後から変わらないよう、版と SHA-256 まで決めておく。
-struct Source {
-    repo: &'static str,
-    revision: &'static str,
-    file: &'static str,
-    size: u64,
-    sha256: &'static str,
-}
-
-impl Source {
-    fn url(&self) -> String {
-        let Self {
-            repo,
-            revision,
-            file,
-            ..
-        } = self;
-        format!("https://huggingface.co/{repo}/resolve/{revision}/{file}")
-    }
-}
-
 struct Item {
     id: &'static str,
     name: &'static str,
     /// 英語と日本語。
     about: [&'static str; 2],
     /// 本体とドラフター。
-    main: Source,
-    draft: Source,
+    main: Source<'static>,
+    draft: Source<'static>,
     /// 変換後のおおよその大きさ。
     size: u64,
 }
 
-const QWEN: &str = "ggml-org/Qwen3.8-27B-GGUF";
-const QWEN_REVISION: &str = "04022f64f79dd60cc01a1916a0021683f6bf5a06";
+const QWEN: &str = "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF";
+const QWEN_REVISION: &str = "b00a77081c17303af762b6166ebfe0f07d0bfc90";
+const QWEN_DRAFT: &str = "ggml-org/Qwen3.8-27B-GGUF";
+const QWEN_DRAFT_REVISION: &str = "04022f64f79dd60cc01a1916a0021683f6bf5a06";
 const MUSE: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const MUSE_REVISION: &str = "916bf4e6737f6e99751310a7d4c569f21da516aa";
 
@@ -90,29 +72,32 @@ static CATALOG: [Item; 2] = [
         id: "qwen3.8",
         name: "Qwen3.8 27B",
         about: [
-            "adjustable reasoning, or none at all",
-            "推論の強さを選べる。推論なしも可",
+            "the faster of the two, with adjustable reasoning or none",
+            "速さを優先するならこちら。推論なしも可",
         ],
         main: Source {
             repo: QWEN,
             revision: QWEN_REVISION,
-            file: "Qwen3.8-27B-Q4_K_M.gguf",
-            size: 19_403_678_976,
-            sha256: "53c76c79094c8f908c185c12a7b341454be014f18bf43f140c4589890657c8cb",
+            file: "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf",
+            size: 11_771_546_784,
+            sha256: "64b53b64c7aa39f20a7e54bd80582fe595b1d745624ee8a72e92508c0326d810",
         },
         draft: Source {
-            repo: QWEN,
-            revision: QWEN_REVISION,
+            repo: QWEN_DRAFT,
+            revision: QWEN_DRAFT_REVISION,
             file: "dflash-Qwen3.8-27B-Q8_0.gguf",
             size: 2_056_414_752,
             sha256: "36217a655ca56629c8e7aa594ade5e9806bd379c9fbd8fdc63aa49d7d3d28ee0",
         },
-        size: 16_850_000_000,
+        size: 13_130_000_000,
     },
     Item {
         id: "muse",
         name: "Muse Glimmer 1.5 30B",
-        about: ["the faster of the two", "速さを優先するならこちら"],
+        about: [
+            "4-bit weights from its own publisher",
+            "配布元が作った 4 bit の重みを使う",
+        ],
         main: Source {
             repo: MUSE,
             revision: MUSE_REVISION,
@@ -131,7 +116,7 @@ static CATALOG: [Item; 2] = [
     },
 ];
 
-fn gb(n: u64) -> String {
+pub fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / 1e9)
 }
 
@@ -178,11 +163,20 @@ fn ask(question: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
+fn confirm(a: &Launch) -> Result<()> {
+    let ok = a.yes || {
+        let s = ask(pick("Start? [Y/n]: ", "始めますか? [Y/n]: "))?;
+        matches!(s.as_str(), "" | "y" | "Y" | "yes")
+    };
+    ok.then_some(()).ok_or(Error::Cancelled)
+}
+
 /// 1 から始まる番号で選ばせる。空なら 1。
 fn choose(title: &str, choices: &[String]) -> Result<usize> {
     println!("\n{title}");
+    let width = choices.len().to_string().len();
     for (i, c) in choices.iter().enumerate() {
-        println!("  {}. {c}", i + 1);
+        println!("  {:>width$}. {c}", i + 1);
     }
     loop {
         if let Some(i) = picked(&ask(pick("Number [1]: ", "番号 [1]: "))?, choices.len()) {
@@ -207,124 +201,8 @@ fn picked(line: &str, n: usize) -> Option<usize> {
     }
 }
 
-fn partial(to: &Path) -> PathBuf {
-    let mut name = OsString::from(to);
-    name.push(".partial");
-    name.into()
-}
-
-fn size(p: &Path) -> u64 {
+pub fn size(p: &Path) -> u64 {
     fs::metadata(p).map_or(0, |m| m.len())
-}
-
-fn sha256(p: &Path) -> Result<String> {
-    let io = |e| Error::io(p.display(), e);
-    let (mut f, mut h) = (File::open(p).map_err(io)?, Sha256::new());
-    let mut b = vec![0; 8 << 20];
-    loop {
-        match f.read(&mut b).map_err(io)? {
-            0 => break,
-            n => h.update(&b[..n]),
-        }
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// 途中から続けて取得し、中身を確かめる。確かめ終わるまでは `.partial` の名前で置く。
-fn fetch(url: &str, s: &Source, to: &Path) -> Result<()> {
-    if size(to) == s.size {
-        return Ok(());
-    }
-    let part = partial(to);
-    if size(&part) > s.size {
-        fs::remove_file(&part).map_err(|e| Error::io(part.display(), e))?;
-    }
-    if size(&part) < s.size {
-        say!(
-            "\nDownloading {} ({})",
-            "\n{}({})を取得しています",
-            s.file,
-            gb(s.size)
-        );
-        let status = Command::new("curl")
-            .args([
-                "-fL",
-                "--progress-bar",
-                "--retry",
-                "10",
-                "--retry-delay",
-                "3",
-            ])
-            .args([
-                "--retry-all-errors",
-                "--connect-timeout",
-                "30",
-                "-C",
-                "-",
-                "-o",
-            ])
-            .arg(&part)
-            .arg(url)
-            .status()
-            .map_err(|e| Error::io("curl", e))?;
-        if !status.success() {
-            return Err(Error::io(
-                s.file,
-                std::io::Error::other(tr!(
-                    "could not finish the download ({status}). Run this again to continue where it stopped",
-                    "取得できませんでした({status})。もう一度実行すると、途中から続けます"
-                )),
-            ));
-        }
-    }
-    say!("Checking {}", "{} の中身を確かめています", s.file);
-    if size(&part) != s.size || sha256(&part)? != s.sha256 {
-        // 残しておくと、次も同じところで失敗する
-        fs::remove_file(&part).map_err(|e| Error::io(part.display(), e))?;
-        return Err(Error::format(tr!(
-            "{} was damaged during the download, so it was deleted. Run this again",
-            "取得した {} が壊れていたため、消しました。もう一度実行してください",
-            s.file
-        )));
-    }
-    fs::rename(&part, to).map_err(|e| Error::io(to.display(), e))
-}
-
-/// 目次を含む、ファイルの先頭。`size` はファイル全体の大きさ。
-///
-/// 目次の長さは読むまで分からない。ほとんどは 30 MB に収まる。
-fn head(size: u64, read: impl Fn(u64) -> Result<Vec<u8>>) -> Result<Gguf<Vec<u8>>> {
-    let small = Gguf::head(read(32 << 20)?, size as usize);
-    match small {
-        Err(Error::Format(_)) if size > 32 << 20 => Gguf::head(read(160 << 20)?, size as usize),
-        r => r,
-    }
-}
-
-fn head_of_file(p: &Path, size: u64) -> Result<Gguf<Vec<u8>>> {
-    head(size, |n| {
-        let io = |e| Error::io(p.display(), e);
-        let mut b = Vec::new();
-        let f = File::open(p).map_err(io)?;
-        f.take(n).read_to_end(&mut b).map_err(io)?;
-        Ok(b)
-    })
-}
-
-fn head_of_url(url: &str, size: u64) -> Result<Gguf<Vec<u8>>> {
-    head(size, |n| {
-        let range = format!("0-{}", n.min(size) - 1);
-        let args = ["-fsSL", "--retry", "3", "--connect-timeout", "30", "-r"];
-        let out = Command::new("curl").args(args).args([&range, url]).output();
-        let out = out.map_err(|e| Error::io("curl", e))?;
-        match out.status.success() {
-            true => Ok(out.stdout),
-            false => {
-                let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                Err(Error::io(url, std::io::Error::other(why)))
-            }
-        }
-    })
 }
 
 /// 文字と会話の扱いに対応しているか。重みを読む前に確かめる。
@@ -407,14 +285,21 @@ fn judge(m: &Machine, i: &Index, a: &Launch) -> Result<()> {
 }
 
 /// 手元の GGUF から、それを指すだけの `.dnst` を作る。重みは写さない。
-fn link(m: &Machine, model: &Path, dir: &Path, a: &Launch) -> Result<PathBuf> {
+///
+/// `show` は、置き方と見込みを示し、動くかを確かめる。
+fn link(
+    model: &Path,
+    draft: Option<&Path>,
+    dir: &Path,
+    show: impl Fn(&Index) -> Result<()>,
+) -> Result<PathBuf> {
     let full = |p: &Path| std::path::absolute(p).map_err(|e| Error::io(p.display(), e));
     let when = |p: &Path| {
         let t = fs::metadata(p).and_then(|m| m.modified());
         t.map_err(|e| Error::io(p.display(), e))
     };
     let model = full(model)?;
-    let draft = a.draft.as_deref().map(full).transpose()?;
+    let draft = draft.map(full).transpose()?;
     let mut newest = when(&model)?;
     let mut key = Sha256::new();
     key.update(model.as_os_str().as_encoded_bytes());
@@ -434,7 +319,7 @@ fn link(m: &Machine, model: &Path, dir: &Path, a: &Launch) -> Result<PathBuf> {
         // 元のファイルより後に作ったものだけを使い回す。中身は読み込むときにも確かめる
         match Dnst::open(&out) {
             Ok(d) if when(&out)? > newest => {
-                judge(m, &d.index, a)?;
+                show(&d.index)?;
                 return Ok(out);
             }
             _ => say!(
@@ -447,7 +332,7 @@ fn link(m: &Machine, model: &Path, dir: &Path, a: &Launch) -> Result<PathBuf> {
     check_text(&g)?;
     let d = draft.as_deref().map(|p| head_of_file(p, size(p)));
     let index = outline(&g, d.transpose()?.as_ref())?;
-    judge(m, &index, a)?;
+    show(&index)?;
     fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
     let all = index
         .tensors
@@ -494,13 +379,9 @@ fn prepare(m: &Machine, i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
         return Ok(out);
     }
     let sources = [&i.main, &i.draft];
-    let peek = |s: &Source| match dir.join(s.file) {
-        p if size(&p) == s.size => head_of_file(&p, s.size),
-        _ => head_of_url(&s.url(), s.size),
-    };
+    let peek = |s: &Source| s.head(&dir.join(s.file));
     judge(m, &outline(&peek(&i.main)?, Some(&peek(&i.draft)?))?, a)?;
-    let have = |s: &Source| size(&dir.join(s.file)).max(size(&partial(&dir.join(s.file))));
-    let left: u64 = sources.iter().map(|s| s.size.saturating_sub(have(s))).sum();
+    let left: u64 = sources.iter().map(|s| left(s, &dir.join(s.file))).sum();
     let need = left + i.size + (1 << 30);
     fs::create_dir_all(dir).map_err(|e| Error::io(dir.display(), e))?;
     let free = free_space(dir)?;
@@ -519,22 +400,12 @@ fn prepare(m: &Machine, i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
         gb(free)
     );
     for s in sources {
-        println!(
-            "  https://huggingface.co/{}/blob/{}/{}",
-            s.repo, s.revision, s.file
-        );
+        println!("  {}", s.page());
     }
     if free < need {
         return Err(no_space(need, free));
     }
-    if !a.yes
-        && !matches!(
-            ask(pick("Start? [Y/n]: ", "始めますか? [Y/n]: "))?.as_str(),
-            "" | "y" | "Y" | "yes"
-        )
-    {
-        return Err(Error::Cancelled);
-    }
+    confirm(a)?;
     for s in sources {
         fetch(&s.url(), s, &dir.join(s.file))?;
     }
@@ -547,6 +418,182 @@ fn prepare(m: &Machine, i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
         }
     }
     Ok(out)
+}
+
+/// 一覧で示す、1 つのファイルの見込み。
+enum Hope {
+    /// 速さ、ドラフターを使えるか、4 bit に変換するか。
+    Runs(f64, bool, bool),
+    /// いまの空きメモリでは動かない。
+    Short,
+    /// 対応していない理由。
+    No(String),
+}
+
+fn hope(m: &Machine, g: Result<Gguf<Vec<u8>>>, draft: Option<&Gguf<Vec<u8>>>) -> Hope {
+    let run = || {
+        let g = g?;
+        let i = outline(&g, draft)?;
+        let raw = g.tensors.iter().all(|t| !t.encoding.is_quantized());
+        Ok((Forecast::new(m.clone(), &i, &Options::default())?, raw))
+    };
+    match run() {
+        Ok((f, raw)) => Hope::Runs(f.speed(), f.plan.draft, raw),
+        Err(Error::Shortage(_)) => Hope::Short,
+        Err(e) => Hope::No(e.to_string().replace('\n', " ")),
+    }
+}
+
+/// 配布物の中から 1 つを選ばせる。本体は取得せず、目次だけで見込みを示す。
+fn pick_file<'a>(
+    m: &Machine,
+    all: &[Source<'a>],
+    draft: Option<&Gguf<Vec<u8>>>,
+    dir: &Path,
+) -> Result<Source<'a>> {
+    say!(
+        "Reading the headers of {} files. The models themselves are not downloaded yet",
+        "{} 個のファイルの目次を読んでいます。本体はまだ取得しません",
+        all.len()
+    );
+    // 語彙は量子化によらないので、1 つだけ全体を読む。両端の大きさのものは、別の用途のことがある
+    let first = &all[all.len() / 2];
+    let like = first.head(&first.place(dir))?;
+    check_text(&like)?;
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut v = Vec::new();
+        while let Some(s) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+            v.push((s, hope(m, hub::sibling(s, &like), draft)));
+        }
+        v
+    };
+    let mut rows: Vec<_> = std::thread::scope(|t| {
+        let all: Vec<_> = (0..8).map(|_| t.spawn(work)).collect();
+        let done = all.into_iter().map(|h| h.join().expect("no panic"));
+        done.flatten().collect()
+    });
+    rows.sort_by_key(|(s, _)| std::cmp::Reverse(s.size));
+    let (mut runs, mut lines) = (Vec::new(), Vec::new());
+    let width = rows.iter().map(|(s, _)| s.file.len()).max().unwrap_or(0);
+    for (s, h) in rows {
+        let name = format!("{:<width$}  {:>8}", s.file, gb(s.size));
+        let why = match h {
+            Hope::Runs(speed, draft, raw) => {
+                let how = match draft {
+                    true => pick("with a drafter", "ドラフターあり"),
+                    false => pick("no drafter", "ドラフターなし"),
+                };
+                let raw = match raw {
+                    true => pick(", converted to 4-bit", "、4 bit に変換"),
+                    false => "",
+                };
+                lines.push(tr!(
+                    "{name}  about {speed:>2.0} tok/s, {how}, {}{raw}",
+                    "{name}  約 {speed:>2.0} tok/s、{how}、{}{raw}",
+                    s.status()
+                ));
+                runs.push(*s);
+                continue;
+            }
+            Hope::Short => pick("not enough free memory", "空きメモリが足りない").into(),
+            Hope::No(e) => e,
+        };
+        println!("  -  {name}  {why}");
+    }
+    match runs.is_empty() {
+        true => Err(Error::unsupported(pick(
+            "nothing here runs on this PC right now",
+            "この中に、いまこの PC で動くものはありません",
+        ))),
+        false => Ok(runs[choose(pick("Choose a file", "ファイルを選んでください"), &lines)?]),
+    }
+}
+
+/// Hugging Face の GGUF を取得し、それを指す `.dnst` を作る。
+fn from_hub(m: &Machine, at: &Address, dir: &Path, a: &Launch) -> Result<PathBuf> {
+    let repo = at.look()?;
+    let models = repo.models()?;
+    // ドラフターは、指定があればそれを、なければ一緒に配布されているものを使う
+    let named = a.draft.as_deref().and_then(Path::to_str);
+    let other = named.and_then(Address::parse).transpose()?;
+    let other = other.map(|d| Ok((d.look()?, d.file))).transpose()?;
+    let draft = match &other {
+        Some((r, Some(f))) => Some(r.file(f)?),
+        Some((r, None)) => Some(r.drafter().ok_or_else(|| {
+            Error::invalid(pick(
+                "no DFlash-2 drafter was found there. Give the file name too",
+                "そこに DFlash-2 のドラフターが見つかりません。ファイル名も付けてください",
+            ))
+        })?),
+        None if a.draft.is_some() => None,
+        None => repo.drafter(),
+    };
+    let known = CATALOG.iter().find(|i| repo.is_about(i.name));
+    if let (None, None, Some(i)) = (&draft, &a.draft, known) {
+        say!(
+            "Tip: a drafter makes it faster. Add --draft hf:{}/{}",
+            "ヒント: ドラフターを付けると速くなります。--draft hf:{}/{} を付けてください",
+            i.draft.repo,
+            i.draft.file
+        );
+    }
+    let draft_at = match &draft {
+        Some(s) => Some(s.place(dir)),
+        None => a.draft.clone(),
+    };
+    let d = match (&draft, &draft_at) {
+        (Some(s), Some(p)) => Some(s.head(p)?),
+        (None, Some(p)) => Some(head_of_file(p, size(p))?),
+        _ => None,
+    };
+    let main = match &at.file {
+        Some(f) => repo.file(f)?,
+        None if models.len() == 1 => models[0],
+        None if a.yes => {
+            return Err(Error::invalid(tr!(
+                "there are several files, so add one to the address, for example hf:.../{}",
+                "ファイルが複数あるので、hf:.../{} のように 1 つを指定してください",
+                models[0].file
+            )));
+        }
+        None => pick_file(m, &models, d.as_ref(), dir)?,
+    };
+    let main_at = main.place(dir);
+    let g = main.head(&main_at)?;
+    check_text(&g)?;
+    judge(m, &outline(&g, d.as_ref())?, a)?;
+    say!("  Status: {}", "  状態: {}", main.status());
+    let sources = [
+        Some((&main, &main_at)),
+        draft.as_ref().zip(draft_at.as_ref()),
+    ];
+    let sources = || sources.iter().flatten();
+    let rest: u64 = sources().map(|(s, p)| left(s, p)).sum();
+    if rest > 0 {
+        // ドラフターは、変換したものをもう 1 つ置く
+        let need = rest + draft.map_or(0, |s| s.size) + (1 << 30);
+        fs::create_dir_all(dir).map_err(|e| Error::io(dir.display(), e))?;
+        let free = free_space(dir)?;
+        say!(
+            "\nDownload {} to {} ({} free now)",
+            "\n{} を {} に取得します(今の空き {})",
+            gb(rest),
+            dir.display(),
+            gb(free)
+        );
+        sources().for_each(|(s, _)| println!("  {}", s.page()));
+        if free < need {
+            return Err(no_space(need, free));
+        }
+        confirm(a)?;
+    }
+    for (s, p) in sources() {
+        let folder = p.parent().expect("inside the model folder");
+        fs::create_dir_all(folder).map_err(|e| Error::io(folder.display(), e))?;
+        fetch(&s.url(), s, p)?;
+    }
+    link(&main_at, draft_at.as_deref(), dir, |_| Ok(()))
 }
 
 /// 起動するコマンドの引数を返す。準備だけなら `None`。
@@ -570,19 +617,24 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
         let e = Path::new(s).extension();
         e.is_some_and(|e| e.eq_ignore_ascii_case(ext))
     };
-    if a.draft.is_some() && !a.model.as_ref().is_some_and(|s| is(s, "gguf")) {
+    let hub = a.model.as_deref().and_then(Address::parse).transpose()?;
+    if a.draft.is_some() && hub.is_none() && !a.model.as_ref().is_some_and(|s| is(s, "gguf")) {
         return Err(Error::invalid(pick(
-            "--draft only works with a .gguf model",
-            "--draft は .gguf のモデルでだけ使えます",
+            "--draft only works with a .gguf or hf: model",
+            "--draft は .gguf か hf: のモデルでだけ使えます",
         )));
     }
     let path = match &a.model {
+        _ if let Some(at) = &hub => from_hub(&m, at, &dir, &a)?,
         Some(s) if is(s, "dnst") => {
             let path = PathBuf::from(s);
             judge(&m, &Dnst::open(&path)?.index, &a)?;
             path
         }
-        Some(s) if is(s, "gguf") => link(&m, Path::new(s), &dir, &a)?,
+        Some(s) if is(s, "gguf") => {
+            let show = |i: &Index| judge(&m, i, &a);
+            link(Path::new(s), a.draft.as_deref(), &dir, show)?
+        }
         given => {
             let i = match given {
                 Some(s) => CATALOG.iter().position(|i| i.id == s).ok_or_else(|| {
@@ -665,63 +717,5 @@ mod tests {
         assert_eq!(picked("", 2), Some(0));
         assert_eq!(picked("2", 2), Some(1));
         assert!(["0", "3", "x", "-1"].iter().all(|s| picked(s, 2).is_none()));
-    }
-
-    /// 目次が最初に読む分に収まらなければ、もっと読む。
-    #[test]
-    fn heads_are_read_from_files_and_urls() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("m.gguf");
-        for long in [10, 40 << 20] {
-            let mut b = b"GGUF\x03\0\0\0".to_vec();
-            b.extend(0u64.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            b.extend(1u64.to_le_bytes());
-            b.extend(b"k\x08\0\0\0");
-            b.extend((long as u64).to_le_bytes());
-            b.resize(b.len() + long, b'x');
-            b.resize(b.len().next_multiple_of(32), 0);
-            fs::write(&file, &b).unwrap();
-            let slash = file.to_str().unwrap().replace('\\', "/");
-            let url = format!("file:///{}", slash.trim_start_matches('/'));
-            let n = b.len() as u64;
-            for g in [head_of_file(&file, n), head_of_url(&url, n)] {
-                assert_eq!(g.unwrap().meta.str("k").unwrap().len(), long);
-            }
-            fs::write(&file, &b[..b.len() / 2]).unwrap();
-            assert!(head_of_file(&file, n / 2).is_err());
-        }
-        assert!(head_of_url("file:///no/such/file", 100).is_err());
-    }
-
-    /// 途中で切れた取得は続きから行い、壊れたファイルは残さない。
-    #[test]
-    fn downloads_resume_and_are_verified() {
-        let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (dir.path().join("src"), dir.path().join("m.gguf"));
-        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
-        fs::write(&from, &data).unwrap();
-        let digest = sha256(&from).unwrap();
-        let slash = from.to_str().unwrap().replace('\\', "/");
-        let url = format!("file:///{}", slash.trim_start_matches('/'));
-        let s = |sha256: &str| Source {
-            repo: "",
-            revision: "",
-            file: "m.gguf",
-            size: 300_000,
-            sha256: sha256.to_owned().leak(),
-        };
-        fs::write(partial(&to), &data[..123_456]).unwrap();
-        fetch(&url, &s(&digest), &to).unwrap();
-        assert_eq!(fs::read(&to).unwrap(), data);
-        fs::remove_file(&to).unwrap();
-        fs::write(partial(&to), vec![0; 1000]).unwrap();
-        assert!(matches!(
-            fetch(&url, &s(&digest), &to),
-            Err(Error::Format(_))
-        ));
-        assert!(!to.exists() && !partial(&to).exists());
-        fetch(&url, &s(&digest), &to).unwrap();
-        assert!(to.exists());
     }
 }

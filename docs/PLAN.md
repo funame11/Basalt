@@ -505,6 +505,19 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-08 done (gate G3).** The user decided to change `qwen3.8` in the list to GSQ-RCO IQ3_S, with IQ3_XXS available for more speed. `muse` stays on the official INT4.
+
+  - Speeds for one request, as used for the decision: IQ3_S 20.9, IQ3_XXS 24.1, the earlier conversion 16.5, Muse INT4 18.1 tok/s. Measured alternately with llama.cpp, IQ3_S reached 20.4 against 4.3 with one request and 9.9 against 2.9 with four (`BASELINE.md`). For quality, see `QUALITY.md`.
+  - Attention is reduced to 4-bit only when `densil convert --quant-attention` asks for it. This also fixes the problem found in P4-10, where a fresh install ran at 3.5 tok/s.
+  - The user accepted some kernel speeds below the target as limits: Q5_K, Q6_K and Q8_0 on the CPU (76–82%) and IQ4_XS on the integrated GPU (82% at T = 8). Q2_K on the integrated GPU (85% at T = 1) has not been put to the user yet, so P4-04 stays open.
+- 2026-12-24 **P4-12 done.** `tools/quality/check.py <model.gguf>` now does everything: it compares tokens, makes input that includes the model's own answers, compares with llama.cpp, judges the result, and prints tables in both languages. It was run on Qwen3.8 GSQ-RCO IQ3_S, the new built-in default, and all six measures are within tolerance (`QUALITY.md`). It takes about 10 minutes, 6 of them for the CPU version of llama.cpp.
+
+  - `retoken`, which made input for other models, was replaced by `inputs`. The chat sequences are now answered by the model being tested, because P4-07 showed that unnatural input makes implementations differ far more.
+- 2026-12-24 **P4-11 done.** `densil launch hf:<owner>/<name>` now lets you choose a GGUF on Hugging Face and run it. For each file it shows the size, expected speed, whether a drafter can be used and whether the file is verified, all before downloading a model. A download of Qwen3 14B Q4_K_M (9.0 GB) was stopped partway. The same command continued it, checked its SHA-256 and set it up.
+
+  - Most of a header is the vocabulary, which does not depend on the quantization. So only one header is read in full. For the others, Densil reads about 1 MB around the list of tensors. Even with 27 files, this is little more than one header. After you choose, the header of that file is read in full and judged again.
+  - With real repositories, it stops and gives the reason when there is no GGUF, when terms must be accepted first, when nothing is found, when a format is unsupported (Q4_0, Q4_1, NVFP4) and when memory is short.
+  - The revision is pinned to a commit, and files go into folders named after their SHA-256. File names come from the publisher and are not trusted: names that leave the folder or contain control characters are dropped from the list.
 - 2026-12-24 **P4-10 done.** `densil launch <model.gguf>` now runs a local GGUF without copying its weights. For Qwen3.8 GSQ-RCO (10.4 GB), setup takes 23 seconds and writes only 1.4 GB, all of it the drafter. The 160 tokens it produced for the same question match those from a copied `.dnst`.
 
   - Before starting, it shows where the FFN layers go, the memory needed and the expected speed. Planning needs only the header, so this comes before any weights are read. For models in the list, it reads only the header of the published GGUF before downloading and applies the same check. The fixed warning (7,500 MiB of VRAM, 30,000 MiB of RAM) is gone. For six calibrated configurations, the forecast was within 25% of the measured speed. P4-21 covers accuracy without calibration.

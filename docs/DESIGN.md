@@ -301,7 +301,7 @@ In Qwen3.8 27B, 48 of the 64 layers use linear attention (Gated DeltaNet) and 16
 - **The state cannot return to an earlier length.** A KV cache goes back to a shorter length by dropping its end, but a linear attention state mixes together every token so far. A step does not change the state; it advances only after the accepted tokens are known. Nothing needs rolling back when speculation misses.
 - **A prefix can be reused only from a saved length.** Up to 8 copies of about 157 MB each are kept in RAM: 8 tokens before the end of an input, where it diverges from other inputs, and at the full length when a request ends.
 - **Each sequence needs a lot of VRAM.** On 8 GB, more simultaneous requests leave too little room for the drafter or for streaming. The server's default is the highest number that loses nothing compared with one request.
-- **Attention is reduced to 4-bit.** At the original GGUF's 8-bit, the part on the GPU alone would be 8.6 GB. [QUALITY.md](QUALITY.md) shows the effect.
+- **The built-in model uses GSQ-RCO, whose attention is small too.** The widely used Q4_K_M keeps attention and the output head in 8-bit, so the part on the GPU alone is 8.6 GB. Densil reduces attention only when asked, with `densil convert --quant-attention`. [QUALITY.md](QUALITY.md) compares the options.
 
 ## 7. Settled decisions
 

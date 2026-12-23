@@ -89,6 +89,41 @@ Measured on 2026-12-24 against llama.cpp b13525 with the same GGUF, using the to
 - **On unnatural input, the three implementations disagree widely.** The first attempt reused 10 sequences written in Muse Glimmer's chat format. KL between Densil and the CUDA version exceeded 0.5 at 26 of 801 positions, and between the CPU and CUDA versions at 21. The means, 0.27 and 0.24, are within tolerance, but from position 2,112 on the mean was 0.20 against a tolerance of 0.12. Which implementation stands out depends on the position, and neither an f16 KV cache nor a different batch size reduced the number of such positions. In the two sets above, no position exceeds 0.5.
 - Results stay the same however requests are run (`check`) and with constrained output (`grammar`). The API checks (`api_check.py`) and a three-turn conversation also passed.
 
+## Qwen3.8 27B GSQ-RCO IQ3_S
+
+The GGUF chosen as the default was checked on 2026-12-24 with `check.py` (see "Running it again"), at 1,241 positions in 7 sequences. The reference is the CUDA version of llama.cpp with the same GGUF.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0042 | 0.0033 | 0.0050 or less | Pass |
+| KL divergence, median | 0.0005 | 0.0004 | 0.0006 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.043 | 0.038 | 0.057 or less | Pass |
+| Most likely token matches | 97.2% | 98.0% | 96.0% or more | Pass |
+| Difference in negative log-likelihood | 0.0047 | 0.0016 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0016 | 0.0016 | 0.0024 or less | Pass |
+
+## Comparing quantizations
+
+Compared on 2026-12-24 to choose the default quantizations. Speed is Densil with one request at a time, 96 tokens for each of 4 prompts, two rounds in opposite orders (DFlash-2 on, calibrated, GPU at 55–58 °C). Quality uses 3,072 positions of the long texts above.
+
+| Qwen3.8 27B | Download with drafter | Speed | KL from the original, mean | Median | Increase in negative log likelihood |
+|---|---|---|---|---|---|
+| Published Q4_K_M as is (attention in Q8_0) | 21.5 GB | 3.5 tok/s (one run, no speculation) | 0 (reference) | 0 | 0 (reference, 1.340) |
+| Attention reduced to 4-bit (conversion before P4-02) | 21.5 GB | 16.5 (16.0, 17.1) | 0.018 | 0.005 | +0.010 ± 0.004 |
+| GSQ-RCO IQ3_S (default) | 13.8 GB | 20.9 (20.8, 20.9) | 0.047 | 0.013 | +0.021 ± 0.006 |
+| GSQ-RCO IQ3_XXS | 12.2 GB | 24.1 (24.1, 24.0) | 0.081 | 0.023 | +0.051 ± 0.009 |
+
+| Muse Glimmer 1.5 30B | Download with drafter | Speed | Negative log likelihood |
+|---|---|---|---|
+| Official INT4 (default) | 17.6 GB | 18.1 (18.0, 18.2) | 1.374 |
+| GSQ-RCO IQ3_XXS | 14.5 GB | 17.7 (17.6, 17.8) | 1.402 (+0.029 ± 0.010) |
+
+- **On 2026-12-24, the default for Qwen3.8 changed to GSQ-RCO IQ3_S, and Muse stayed on the official INT4.** IQ3_S is 27% faster than the earlier conversion, and loses less than half as much quality as IQ3_XXS. For Muse, GSQ-RCO is no faster.
+- ± is the standard error from the spread across positions.
+- The reference for Qwen3.8 is the published Q4_K_M computed by llama.cpp CUDA. It was not compared with the original 16-bit model.
+- There are no higher-precision logits for Muse, so KL is not given. GSQ-RCO steps are 20% shorter, but speculation advances 3.1 tokens per step instead of 3.5, so the speed is the same.
+- Against llama.cpp with the same GGUF (1,055 positions), Muse GSQ-RCO is within tolerance on 5 of 6 measures. **Only the median KL exceeds it** (0.0030; the tolerance is 0.0028, 1.5 times the CPU version's 0.0019). The mean is 0.039, below the CPU version's 0.040.
+
 ## Moving work between devices
 
 The logits of 2 sequences (814 tokens) matched bit for bit in these four setups:
@@ -135,16 +170,27 @@ These samples are too few to prove 100% compliance by measurement alone. The gua
 
 ## Running it again
 
+Given a GGUF, one command compares it with llama.cpp, judges the result and prints a table like the ones above.
+
+```powershell
+uv run --no-project --python 3.12 --with numpy tools\quality\check.py <model.gguf> [--draft <drafter.gguf>]
+```
+
+1. It checks that about 30,000 tokens of documents, code, many languages and randomly mixed characters match llama.cpp. If they differ, it stops here.
+2. It makes the input in the model's own vocabulary and chat format: 2,560 tokens of code, 768 of Japanese, 768 of English, and the model's own answers to 4 questions.
+3. It runs the same input through Densil and the CUDA and CPU versions of llama.cpp, and writes the logits of every 4th token.
+4. It applies the tolerances above. If everything is within them, the exit code is 0.
+
+A 27B model takes about 10 minutes, mostly for the CPU version. The CUDA and CPU results are kept if you stop partway. The llama.cpp folder is set by `LLAMA` in `tools/bench.py`.
+
+When a file passes, add its SHA-256 to `VERIFIED` in `crates/densil-cli/src/hub.rs`. `densil launch hf:` then shows it as "verified".
+
+The checks for different ways of running and for constrained output are separate.
+
 ```powershell
 cargo run --release -p densil-sched --example check -- <model.dnst> n=32
 cargo run --release -p densil-sched --example grammar -- <model.dnst> same
 cargo run --release -p densil-sched --example grammar -- <model.dnst> speed
-.\tools\drafter\build.ps1 -Source tools\quality\llama_logits.cpp
-$env:PATH = "C:\MyFolder\AI\llama-cpp\bin;$env:PATH"
-.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <model.gguf> bench\raw\quality.txt cuda.bin cuda
-.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <model.gguf> bench\raw\quality.txt cpu.bin cpu
-cargo run --release -p densil-sched --example logits -- <model.dnst> bench\raw\quality.txt densil.bin
-uv run --no-project --python 3.12 --with numpy tools\quality\compare.py bench\raw\quality.txt cuda.bin "Densil=densil.bin" "llama CPU=cpu.bin"
 ```
 
-Replace `C:\MyFolder\AI\llama-cpp\bin` with your llama.cpp folder. The CPU version takes about 10 minutes, the others 1 to 3. To compare another model, use `retoken` to make input that fits its vocabulary and chat format. The environment variable `STRIDE` sets the spacing of the compared positions for all three tools. The input is 9 sequences under 1,000 tokens and one of 4,360 tokens, taken from `bench/raw/sequences.txt` (made with `tools/drafter/make_sequences.py`).
+The tables for Muse Glimmer and Qwen3.8 up to 2026-12-24 were measured with other inputs, before this command existed.

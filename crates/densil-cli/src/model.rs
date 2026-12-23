@@ -22,15 +22,18 @@ pub struct Convert {
     /// Precision of SafeTensors matrices (q4_k or q6_k). Quantized GGUF matrices keep theirs
     #[arg(long, value_name = "PRECISION")]
     quant: Option<String>,
-    /// Precision of the SafeTensors output head (q4_k or q6_k)
+    /// Reduce the output head to this precision (q4_k or q6_k)
     #[arg(long, value_name = "PRECISION")]
     quant_output: Option<String>,
+    /// Reduce the attention matrices to this precision (q4_k or q6_k)
+    #[arg(long, value_name = "PRECISION")]
+    quant_attention: Option<String>,
 }
 
 const GB: f64 = 1e9;
 
 pub fn convert(a: Convert) -> Result<()> {
-    if (a.quant.is_some() || a.quant_output.is_some()) && !a.model.is_dir() {
+    if a.quant.is_some() && !a.model.is_dir() {
         return Err(densil_core::Error::invalid(pick(
             "--quant only works when converting from SafeTensors",
             "--quant は SafeTensors からの変換でだけ使えます",
@@ -40,9 +43,9 @@ pub fn convert(a: Convert) -> Result<()> {
     if let Some(s) = &a.quant {
         q.matrix = parse_target(s)?;
     }
-    if let Some(s) = &a.quant_output {
-        q.output = parse_target(s)?;
-    }
+    let parse = |s: &Option<String>| s.as_deref().map(parse_target).transpose();
+    q.output = parse(&a.quant_output)?;
+    q.attention = parse(&a.quant_attention)?;
     run(&a.model, a.draft.as_deref(), &a.out, q)
 }
 

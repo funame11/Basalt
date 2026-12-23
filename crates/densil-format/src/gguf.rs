@@ -20,6 +20,8 @@ pub struct Gguf<B = memmap2::Mmap> {
     data: B,
     pub meta: Meta,
     pub tensors: Vec<TensorInfo>,
+    /// テンソルの一覧が始まる位置。
+    list: usize,
 }
 
 impl Gguf {
@@ -39,12 +41,36 @@ impl<B: AsRef<[u8]>> Gguf<B> {
 
     /// 全体が `size` バイトのファイルの、先頭だけを読む。目次がすべて入っていればよい。
     pub fn head(data: B, size: usize) -> Result<Self> {
-        let (meta, tensors) = parse(data.as_ref(), size)?;
+        let (meta, tensors, list) = parse(data.as_ref(), size)?;
         Ok(Self {
             data,
             meta,
             tensors,
+            list,
         })
+    }
+
+    /// テンソルの一覧が始まる位置。
+    pub fn list(&self) -> usize {
+        self.list
+    }
+
+    /// メタデータはこのファイルのものを使い、テンソルの一覧だけを別のファイルから読む。
+    ///
+    /// `other` は、別のファイルの先頭 24 バイトと、一覧を含む部分を続けたもの。一覧が見つからなければ `None`。
+    /// 重みの位置は正しくないので、配置の見込みにだけ使える。
+    pub fn with_list(&self, other: &[u8]) -> Option<Gguf<Vec<u8>>> {
+        const START: usize = 24;
+        let (start, near) = other.split_at_checked(START)?;
+        let first = &self.tensors.first()?.name;
+        let mut mark = (first.len() as u64).to_le_bytes().to_vec();
+        mark.extend(first.as_bytes());
+        let at = near.windows(mark.len()).position(|w| w == mark)?;
+        let mut b = self.data.as_ref().get(..self.list)?.to_vec();
+        // テンソルの数だけは、別のファイルのものにする
+        b[8..16].copy_from_slice(&start[8..16]);
+        b.extend(&near[at..]);
+        Gguf::head(b, usize::MAX).ok()
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
@@ -171,7 +197,8 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
     })
 }
 
-fn parse(b: &[u8], size: usize) -> Result<(Meta, Vec<TensorInfo>)> {
+/// メタデータ、テンソル、テンソルの一覧が始まる位置。
+fn parse(b: &[u8], size: usize) -> Result<(Meta, Vec<TensorInfo>, usize)> {
     let mut c = Cursor { b, at: 0 };
     if c.take(4)? != b"GGUF" {
         return Err(Error::format(pick(
@@ -210,6 +237,7 @@ fn parse(b: &[u8], size: usize) -> Result<(Meta, Vec<TensorInfo>)> {
         }
     };
 
+    let list = c.at;
     let (mut tensors, mut names) = (Vec::new(), HashSet::new());
     for _ in 0..n_tensor {
         let name = c.string()?;
@@ -270,7 +298,7 @@ fn parse(b: &[u8], size: usize) -> Result<(Meta, Vec<TensorInfo>)> {
         })?;
         t.range = base + t.range.start..end;
     }
-    Ok((meta, tensors))
+    Ok((meta, tensors, list))
 }
 
 #[cfg(test)]
@@ -345,6 +373,33 @@ pub(crate) mod tests {
             ],
             &[("v", &[2], 0, &[1; 8]), ("m", &[256, 2], 12, &[9; 288])],
         )
+    }
+
+    /// 別の量子化の一覧を借りても、形式と寸法はそのファイルのものになる。
+    #[test]
+    fn a_list_from_another_file_replaces_its_own() {
+        let meta = |s: &str| vec![("k", Value::Str(s.into()))];
+        let a = build(&meta("a"), &[("w", &[256, 2], 0, &[0; 2048])]);
+        let two = [
+            ("w", &[256, 2][..], 8, &[0; 544][..]),
+            ("x", &[32], 0, &[0; 128]),
+        ];
+        let b = build(&meta(&"b".repeat(99)), &two);
+        let a = Gguf::parse(a).unwrap();
+        let at = Gguf::parse(&b[..]).unwrap().list();
+        let cut = |from: usize| [&b[..24], &b[from..]].concat();
+        let g = a.with_list(&cut(at - 40)).unwrap();
+        assert_eq!(g.meta.str("k").unwrap(), "a");
+        let seen: Vec<_> = g
+            .tensors
+            .iter()
+            .map(|t| (&t.name[..], t.encoding, t.rows))
+            .collect();
+        assert_eq!(seen, [("w", Encoding::Q80, 2), ("x", Encoding::F32, 1)]);
+        // 一覧が含まれていないか、途中で切れている
+        assert!(a.with_list(&cut(at + 4)).is_none());
+        assert!(a.with_list(&[&b[..24], &b[at..at + 20]].concat()).is_none());
+        assert!(a.with_list(&b[..10]).is_none());
     }
 
     #[test]

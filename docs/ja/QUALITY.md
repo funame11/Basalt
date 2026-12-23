@@ -89,6 +89,41 @@ CUDA 版は係数の単位が最も細かく、丸めの誤差が小さいので
 - **不自然な入力では、3 者の答えが大きく割れる。** 最初は、Muse Glimmer の会話の書式で書いた 10 系列をそのまま使った。801 か所のうち 26 か所で Densil と CUDA 版の KL が 0.5 を超え、CPU 版と CUDA 版の間でも 21 か所で超えた。平均は 0.27 と 0.24 で許容差に収まるが、位置 2,112 以降の平均は 0.20 で、許容差の 0.12 を超えた。どの実装が外れるかは位置によって違い、KV を f16 にしても、まとめて計算する数を変えても、外れる位置の数は減らなかった。上の 2 組では、0.5 を超えた位置は 1 つもない。
 - 進め方を変えたときの一致(`check`)、制約したときの一致(`grammar`)、API の確認(`api_check.py`)、3 往復の会話も、すべて合格した。
 
+## Qwen3.8 27B GSQ-RCO IQ3_S
+
+2026-12-24 に、一覧の標準にした GGUF を、下の「再実行」の `check.py` で確かめた。7 系列、1,241 か所で、基準は同じ GGUF の llama.cpp CUDA 版。
+
+| 指標 | Densil | llama.cpp CPU | 許容差 | 判定 |
+|---|---|---|---|---|
+| KL ダイバージェンスの平均 | 0.0042 | 0.0033 | 0.0050 以下 | 合格 |
+| 同、中央値 | 0.0005 | 0.0004 | 0.0006 以下 | 合格 |
+| 実際の次のトークンの対数確率の差、平均 | 0.043 | 0.038 | 0.057 以下 | 合格 |
+| 最も確率の高いトークンの一致 | 97.2 % | 98.0 % | 96.0 % 以上 | 合格 |
+| 負の対数尤度の差 | 0.0047 | 0.0016 | 0.0200 以下 | 合格 |
+| 位置 2,112 以降の KL の平均 | 0.0016 | 0.0016 | 0.0024 以下 | 合格 |
+
+## 量子化どうしの比較
+
+2026-12-24 に、標準の量子化を決めるために比べた。速さは Densil で、同時 1 件、4 つの質問に 96 トークンずつ、順序を入れ替えて 2 回測った(DFlash-2 あり、較正済み、GPU 55〜58 ℃)。品質は、上の長い文章の 3,072 か所で測った。
+
+| Qwen3.8 27B | 取得(ドラフター込み) | 速さ | 元との KL、平均 | 中央値 | 負の対数尤度の増え方 |
+|---|---|---|---|---|---|
+| 配布物の Q4_K_M のまま(Attention は Q8_0) | 21.5 GB | 3.5 tok/s(1 回、投機なし) | 0(基準) | 0 | 0(基準、1.340) |
+| Attention を 4 bit に落とす(P4-02 より前の変換) | 21.5 GB | 16.5(16.0、17.1) | 0.018 | 0.005 | +0.010 ± 0.004 |
+| GSQ-RCO IQ3_S(標準) | 13.8 GB | 20.9(20.8、20.9) | 0.047 | 0.013 | +0.021 ± 0.006 |
+| GSQ-RCO IQ3_XXS | 12.2 GB | 24.1(24.1、24.0) | 0.081 | 0.023 | +0.051 ± 0.009 |
+
+| Muse Glimmer 1.5 30B | 取得(ドラフター込み) | 速さ | 負の対数尤度 |
+|---|---|---|---|
+| 公式の INT4(標準) | 17.6 GB | 18.1(18.0、18.2) | 1.374 |
+| GSQ-RCO IQ3_XXS | 14.5 GB | 17.7(17.6、17.8) | 1.402(+0.029 ± 0.010) |
+
+- **2026-12-24 に、Qwen3.8 の標準を GSQ-RCO IQ3_S に替え、Muse は公式の INT4 のままにした。** 以前の変換より 27 % 速く、品質の低下は IQ3_XXS の半分以下のため。Muse では、GSQ-RCO にしても速くならない。
+- ± は、位置ごとのばらつきから求めた標準誤差。
+- Qwen3.8 の基準は、配布物の Q4_K_M を llama.cpp CUDA で計算したもの。16 bit の元のモデルとは比べていない。
+- Muse には、もとになる高精度のロジットがないので、KL は求めていない。GSQ-RCO は 1 ステップが 2 割短いが、投機で進む数が 3.5 から 3.1 に減り、速さは変わらない。
+- Muse の GSQ-RCO を、同じ GGUF の llama.cpp と比べると(1,055 か所)、6 項目のうち 5 項目が許容差に収まり、**KL の中央値だけが超えた**(0.0030。許容差は CPU 版 0.0019 の 1.5 倍の 0.0028)。平均は 0.039 で、CPU 版の 0.040 より小さい。
+
 ## 担当を変えたときの一致
 
 2 系列、814 トークンのロジットが、次の 4 通りでビット単位で一致した。
@@ -135,18 +170,27 @@ JSON Schema とツールの文法で制約しても、出力は投機の有無�
 
 ## 再実行
 
+GGUF を渡すと、llama.cpp との比較から判定、上の形の表まで、1 つのコマンドで進む。
+
+```powershell
+uv run --no-project --python 3.12 --with numpy tools\quality\check.py <本体.gguf> [--draft <ドラフター.gguf>]
+```
+
+1. 文書、コード、多くの言語、乱数で並べた文字の約 3 万トークンが、llama.cpp と一致するかを確かめる。違えば、ここで止まる。
+2. コード 2,560、日本語 768、英語 768 トークンの文章と、4 つの質問へのモデル自身の答えを、そのモデルの語彙と会話の書式で作る。
+3. 同じ入力を Densil、llama.cpp の CUDA 版、CPU 版で計算し、4 トークンごとのロジットを書き出す。
+4. 上の許容差で判定する。すべて収まれば終了コード 0。
+
+27B で約 10 分かかり、ほとんどは CPU 版の計算である。CUDA 版と CPU 版の結果は、途中で止めても残る。llama.cpp の場所は `tools/bench.py` の `LLAMA` で決めている。
+
+合格したファイルは、SHA-256 を `crates/densil-cli/src/hub.rs` の `VERIFIED` に加える。`densil launch hf:` が「検証済み」と表示するようになる。
+
+進め方や制約による一致は、別に確かめる。
+
 ```powershell
 cargo run --release -p densil-sched --example check -- <モデル.dnst> n=32
 cargo run --release -p densil-sched --example grammar -- <モデル.dnst> same
 cargo run --release -p densil-sched --example grammar -- <モデル.dnst> speed
-.\tools\drafter\build.ps1 -Source tools\quality\llama_logits.cpp
-$env:PATH = "C:\MyFolder\AI\llama-cpp\bin;$env:PATH"
-.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <本体.gguf> bench\raw\quality.txt cuda.bin cuda
-.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <本体.gguf> bench\raw\quality.txt cpu.bin cpu
-cargo run --release -p densil-sched --example logits -- <モデル.dnst> bench\raw\quality.txt densil.bin
-uv run --no-project --python 3.12 --with numpy tools\quality\compare.py bench\raw\quality.txt cuda.bin "Densil=densil.bin" "llama CPU=cpu.bin"
 ```
 
-CPU 版は約 10 分、ほかは 1〜3 分かかる。別のモデルで比べるときは、`retoken` で、そのモデルの語彙と会話の書式に合わせた入力を作る。書き出す位置の間隔は、環境変数 `STRIDE` で 3 つの道具にまとめて渡せる。
-
-入力は `bench/raw/sequences.txt`(`tools/drafter/make_sequences.py` で作る)から、1,000 トークン未満の 9 系列と 4,360 トークンの 1 系列を選んだ。
+2026-12-24 までの Muse Glimmer と Qwen3.8 の表は、このコマンドができる前に、別の入力で測ったもの。

@@ -16,16 +16,31 @@ use std::path::Path;
 /// 新しく量子化するときの形式。量子化された GGUF は、元の精度のまま扱う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quant {
+    /// 量子化されていない行列に使う精度。
     pub matrix: Encoding,
-    /// 出力ヘッドだけに使う精度。
-    pub output: Encoding,
+    /// 出力ヘッドの精度。省くと、量子化済みなら元のまま、そうでなければ Q6_K にする。
+    pub output: Option<Encoding>,
+    /// Attention の行列の精度。省くと、ほかの行列と同じに扱う。
+    pub attention: Option<Encoding>,
+}
+
+impl Quant {
+    /// 利用者が、この行列の精度を名指しで決めたか。
+    fn asked(&self, kind: TensorKind) -> Option<Encoding> {
+        match kind {
+            TensorKind::Output => self.output,
+            k if k.is_matrix() && !k.is_ffn_weight() => self.attention,
+            _ => None,
+        }
+    }
 }
 
 impl Default for Quant {
     fn default() -> Self {
         Self {
             matrix: Encoding::Q4K,
-            output: Encoding::Q6K,
+            output: None,
+            attention: None,
         }
     }
 }
@@ -466,13 +481,20 @@ fn sources<'a, B: AsRef<[u8]>>(
 fn target(c: &ModelConfig, kind: TensorKind, from: Encoding, q: Quant, keep: bool) -> Encoding {
     use TensorKind::*;
     let half = matches!(from, Encoding::F16 | Encoding::Bf16);
+    let size = |e: Encoding| e.bytes(1, 256);
     match kind {
         _ if c.shape(kind).0 == 1 || kind == LinearConv => Encoding::F32,
+        // 名指しされた行列だけは落とす。すでに小さい形式は、値を失うだけなので変えない
+        _ if let Some(e) = q.asked(kind)
+            && size(e) < size(from) =>
+        {
+            e
+        }
         _ if from.is_quantized() || (keep && half) => from,
         // 係数だけを決める小さな行列は、精度を優先する
         LinearCtl if half => from,
         LinearCtl => Encoding::Q6K,
-        Output => q.output,
+        Output => q.output.unwrap_or(Encoding::Q6K),
         _ => q.matrix,
     }
 }
@@ -525,7 +547,7 @@ fn from_hf(m: &HfModel, q: Quant, w: &mut Writer, progress: Progress) -> Result<
     let mut out = Vec::new();
     for role in roles(&m.model) {
         let (rows, cols) = m.model.shape(role.kind);
-        let encoding = m.encoding(role, q.matrix, q.output);
+        let encoding = m.encoding(role, q.asked(role.kind), q.matrix);
         const STEP: usize = 2048;
         let blob = w.blob(|put| {
             for r in (0..rows as usize).step_by(STEP) {
@@ -728,6 +750,26 @@ pub(crate) mod tests {
             Dnst::open(&at("link.dnst")),
             Err(Error::Io { .. })
         ));
+    }
+
+    /// 名指しした Attention だけを落とし、ほかの行列と、すでに小さい行列は変えない。
+    #[test]
+    fn attention_is_reduced_only_when_asked() {
+        let c = ModelConfig::from_meta(&Gguf::parse(build(&meta(), &[])).unwrap().meta).unwrap();
+        let q = Quant {
+            attention: Some(Encoding::Q4K),
+            ..Quant::default()
+        };
+        let to = |kind, from| target(&c, kind, from, q, true);
+        use TensorKind::*;
+        for k in [AttnQ, AttnK, AttnV, AttnOutput, LinearIn, LinearOut] {
+            assert_eq!(to(k, Encoding::Q80), Encoding::Q4K);
+            assert_eq!(to(k, Encoding::Bf16), Encoding::Q4K);
+            assert_eq!(to(k, Encoding::Iq3S), Encoding::Iq3S);
+        }
+        for k in [FfnUp, Output, TokenEmbd, LinearCtl] {
+            assert_eq!(to(k, Encoding::Q80), Encoding::Q80);
+        }
     }
 
     /// 分かれた行を持つ行列と、形式を変えるテンソルが混ざっていても、写したものと同じになる。

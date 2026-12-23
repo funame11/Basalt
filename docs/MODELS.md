@@ -4,8 +4,8 @@
 
 | If you want | Use |
 |---|---|
-| A safe default, Japanese, or tools | `densil launch qwen3.8` |
-| Speed first | `densil launch muse` |
+| A safe default, speed, or no reasoning | `densil launch qwen3.8` |
+| 4-bit weights made by the model's own publisher | `densil launch muse` |
 | A GGUF you already have | [Other GGUF files](#other-gguf-files) |
 
 ## Built-in models
@@ -15,26 +15,34 @@
 | | Qwen3.8 27B | Muse Glimmer 1.5 30B |
 |---|---|---|
 | Name to use | `qwen3.8` | `muse` |
-| Download | 21.5 GB | 17.6 GB |
-| Size after conversion | 16.8 GB | 16.2 GB |
-| Weight precision | 4-bit (6-bit output head) | 4-bit |
+| Download | 13.8 GB | 17.6 GB |
+| Size after conversion | 13.1 GB | 16.2 GB |
+| Weight precision | About 3.5 bits on average (GSQ-RCO IQ3_S) | 4-bit |
 | Speculative decoding (DFlash-2) | Yes | Yes |
-| Requests at once (default) | 1 | Up to 4 |
+| Requests at once (default) | Up to 4 | Up to 4 |
 | Reasoning effort | `none`, `low`, `medium`, `xhigh` | `low`, `medium`, `high`, `xhigh` |
 | Tool calls, JSON Schema | Yes | Yes |
 | Image input | No | No |
-| Speed (one request, average) | 13.8 tok/s | 16.4 tok/s |
-| Publisher | [ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) | [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
+| Speed (one request, average) | 20.9 tok/s | 18.1 tok/s |
+| Publisher | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) (drafter: [ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF)) | [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
 
 Each model comes under its publisher's own terms.
 
 ### Qwen3.8 precision
 
-The published GGUF stores the FFN in 4-bit, but attention and the output head in 8-bit. That does not fit in 8 GB of VRAM, so Densil converts attention to 4-bit and the output head to 6-bit. The most likely token still matches the original GGUF 96.7% of the time, about the same as llama.cpp at the same precision (96.1%). [Measurements](QUALITY.md#qwen38-27b)
+GSQ-RCO picks one of 14 formats for each matrix to make the model smaller with little loss in quality. Densil uses the weights as they are, without changing any value. Compared with the widely used Q4_K_M, the download is about two thirds the size and the loss in quality is small. [Measurements](QUALITY.md#comparing-quantizations)
+
+| Option | Speed | How to use it |
+|---|---|---|
+| IQ3_S (default) | 20.9 tok/s | `densil launch qwen3.8` |
+| IQ3_XXS (faster still) | 24.1 tok/s | Choose it in `densil launch hf:ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF --draft hf:ggml-org/Qwen3.8-27B-GGUF` |
+| Q4_K_M with attention reduced to 4-bit | 16.5 tok/s | `densil convert <model.gguf> --draft <drafter.gguf> --quant-attention q4_k --quant-output q6_k -o <name>.dnst` |
+
+If you set up `qwen3.8` before 2026-12-24, you have the third option, and it still works. To switch to the new default, delete `qwen3.8.dnst` from your model folder and run `densil launch qwen3.8` again.
 
 ### Requests at once
 
-The API server picks the highest number of simultaneous requests that costs no speed. Qwen3.8 needs a lot of VRAM per request, so on 8 GB that number is 1, and other requests wait their turn. You can raise it with, for example, `densil serve <model.dnst> --parallel 4`, but the drafter may then no longer fit in VRAM.
+The API server picks the highest number of simultaneous requests that costs no speed. For both built-in models on 8 GB of VRAM, that is 4, and other requests wait their turn. For a larger model it can be 1. You can raise it with, for example, `densil serve <model.dnst> --parallel 8`, but the drafter may then no longer fit in VRAM.
 
 ### Continuing a conversation
 
@@ -43,10 +51,17 @@ With both models, Densil reuses what it has already read when a new request star
 ## Other GGUF files
 
 ```powershell
-densil launch <model.gguf> --draft <drafter.gguf>
+densil launch <model.gguf> --draft <drafter.gguf>    # a file you have
+densil launch hf:<owner>/<name>                      # choose from Hugging Face
 ```
 
-The weights are neither copied nor quantized again.
+With `hf:`, Densil lists each GGUF with its size, its expected speed on this PC, and whether a drafter can be used. Only the headers are read at this point. Once you choose a file, Densil downloads it and checks its SHA-256. Use `hf:<owner>/<name>/<file.gguf>` to name a file, or `hf:<owner>/<name>@<revision>` for a revision.
+
+- "Verified" means that the probabilities stayed within [tolerance](QUALITY.md) of llama.cpp using the same GGUF. Files marked "not verified" run too, but their output has not been checked.
+- If the publisher offers a DFlash-2 drafter next to the model, Densil uses it automatically. For one published elsewhere, add `--draft hf:<owner>/<name>`.
+- If a model asks you to accept its terms, download it yourself and run `densil launch <file.gguf>`.
+
+The weights are neither copied nor quantized again. The one exception is a GGUF with only 16-bit weights, which is converted to 4-bit.
 
 | Kind | Status |
 |---|---|

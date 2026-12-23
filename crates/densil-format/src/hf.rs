@@ -336,11 +336,16 @@ impl HfModel {
         Ok(out)
     }
 
-    pub fn encoding(&self, role: TensorRole, matrix: Encoding, output: Encoding) -> Encoding {
+    pub fn encoding(
+        &self,
+        role: TensorRole,
+        asked: Option<Encoding>,
+        matrix: Encoding,
+    ) -> Encoding {
         match (self.model.shape(role.kind).0, role.kind) {
             (1, _) => Encoding::F32,
-            (_, TensorKind::Output) => output,
-            _ => matrix,
+            (_, TensorKind::Output) => asked.unwrap_or(Encoding::Q6K),
+            _ => asked.unwrap_or(matrix),
         }
     }
 }

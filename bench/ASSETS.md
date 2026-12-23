@@ -30,6 +30,7 @@ Downloaded to `models/gguf/` on 2026-12-23 and 24 from `ISTA-DASLab/Qwen3.8-27B-
 |---|---|---|
 | `Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf` | 10,442,827,840 | `63f29a2189a6b4cc31f81e093d3856ad293a5583114439f41ae1ed7af4093262` |
 | `Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf` | 11,771,546,784 | `64b53b64c7aa39f20a7e54bd80582fe595b1d745624ee8a72e92508c0326d810` |
+| `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` | 12,120,016,960 | `58fd826723939933dc86f45b7fe04545cbc2de1c70f6fe2cdd3858c87a98c12f` |
 | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` | 12,627,774,976 | `744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762` |
 
 ### Qwen3.8 at the same precision

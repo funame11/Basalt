@@ -323,12 +323,15 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-02** Read the stage 1 formats, with a reference implementation (medium)
   - Depends on: nothing
   - Done when: decoded values match ggml bit for bit in every format, and `NUMERICS.md` has the formulas
-- [ ] **P4-03** Common forms and CPU kernels (medium)
+- [x] **P4-03** Common forms and CPU kernels (medium)
   - Depends on: P4-01, P4-02
   - Done when: expanded values are identical to the original, speed at T = 1 is at least 90% of Q4_K, and loading takes at most 10 seconds longer
+  - Exception: Q5_K, Q6_K and Q8_0 reach 76–82%, not 90%. RAM bandwidth sets this limit, and the owner accepted it on 2026-12-24
 - [ ] **P4-04** Integrated GPU kernels (medium)
   - Depends on: P4-03
   - Done when: results are bit-identical to the CPU, and W4 runs at 90% or more of today's Q4_K
+  - Exception: IQ4_XS reaches 82% at T = 8. The owner accepted this on the same day
+  - Open: Q2_K also stops at 85% at T = 1. This was left out when acceptance was asked for, so the task stays open until the owner has seen it
 - [x] **P4-05** Decoding on the GPU (large)
   - Depends on: P4-01, P4-02
   - Done when: results are bit-identical to the reference, and at T = 8 the time per weight is at most 1.3 times Q4_K in every format. Formats that miss this are recorded
@@ -338,9 +341,10 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-07** Check with a real model: Qwen3.8 27B GSQ-RCO IQ3_XXS-mtp, 10.4 GB (medium)
   - Depends on: P4-03, P4-04, P4-05, P4-06
   - Done when: it agrees with llama.cpp on the same GGUF within the tolerance in `QUALITY.md`, DFlash-2, parallel requests, continued chats and JSON work, and its speed is compared with llama.cpp and today's Qwen3.8
-- [ ] **P4-08** [Gate G3] Decide the default quantization of the models in the list
+- [x] **P4-08** [Gate G3] Decide the default quantization of the models in the list
   - Depends on: P4-07
   - Done when: the owner has seen quality and speed and decided whether `qwen3.8` and `muse` stay as they are or switch to GSQ-RCO, and whether to keep the conversion that lowers attention to 4 bits
+  - Decision (2026-12-24): `qwen3.8` switches to GSQ-RCO IQ3_S and `muse` stays on the official INT4. Attention is reduced only when asked for in `densil convert`
 
 ### 4b. Easy to run (A)
 
@@ -350,10 +354,10 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-10** Run a local GGUF with `launch` (medium)
   - Depends on: P4-01, P4-06
   - Done when: it starts without copying the weights, first shows whether the model runs, its placement and expected speed, notices when the original file changes or disappears, and judges by the actual plan instead of fixed warnings (7,500 MiB of VRAM, 30,000 MiB of RAM)
-- [ ] **P4-11** `launch hf:` (medium)
+- [x] **P4-11** `launch hf:` (medium)
   - Depends on: P4-10
   - Done when: it shows the size and expected speed of each file, downloads, resumes and checks SHA-256, and refuses unusable models with the reason before downloading them
-- [ ] **P4-12** Check quality with one command (medium)
+- [x] **P4-12** Check quality with one command (medium)
   - Depends on: P4-07
   - Done when: given a GGUF, it compares with llama.cpp, judges the result and prints the table for `QUALITY.md`
 - [ ] **P4-13** Check with a real model of another family: Qwen3 14B Q4_K_M, 9.0 GB (medium)

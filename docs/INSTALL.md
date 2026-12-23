@@ -19,7 +19,7 @@
 | Driver | One that supports CUDA 13 (580 or newer) |
 | CPU | AVX2, FMA and F16C (most CPUs since about 2013) |
 | RAM | 32 GB |
-| Disk | About 40 GB during setup, then about 17 GB per model. An SSD is recommended |
+| Disk | About 35 GB during setup, then 13–16 GB per model. An SSD is recommended |
 
 You don't need the CUDA Toolkit or Python. If your PC has an Intel integrated GPU, Densil uses it automatically.
 
