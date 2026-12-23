@@ -102,6 +102,19 @@ The GGUF chosen as the default was checked on 2026-12-24 with `check.py` (see "R
 | Difference in negative log-likelihood | 0.0047 | 0.0016 | 0.0200 or less | Pass |
 | KL divergence from position 2,112 on, mean | 0.0016 | 0.0016 | 0.0024 or less | Pass |
 
+## Qwen3 14B Q4_K_M
+
+On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/Qwen_Qwen3-14B-GGUF`, the first real model from a family outside the built-in list. It covers 7 sequences and 1,213 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 37,593 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0033 | 0.0027 | 0.0041 or less | Pass |
+| KL divergence, median | 0.0007 | 0.0006 | 0.0010 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.048 | 0.042 | 0.063 or less | Pass |
+| Most likely token matches | 98.0% | 98.1% | 96.1% or more | Pass |
+| Difference in negative log-likelihood | 0.0046 | 0.0028 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0019 | 0.0015 | 0.0023 or less | Pass |
+
 ## Comparing quantizations
 
 Compared on 2026-12-24 to choose the default quantizations. Speed is Densil with one request at a time, 96 tokens for each of 4 prompts, two rounds in opposite orders (DFlash-2 on, calibrated, GPU at 55–58 °C). Quality uses 3,072 positions of the long texts above.
