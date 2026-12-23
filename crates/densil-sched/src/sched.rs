@@ -6,7 +6,7 @@
 use crate::constraint::{Constraint, Rule};
 use crate::kv::{Kv, Track, common};
 use crate::pressure::Level;
-use crate::spec::{Confidence, Grower, Ngram, Node, Repeat, path};
+use crate::spec::{Confidence, Grower, Guess, Ngram, Node, Repeat, Scored, path};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use densil_core::{Error, Result, pick, tr};
@@ -582,13 +582,22 @@ impl Scheduler {
                 j.ngram.find(&j.tokens, d.min(16))
             })
             .collect();
+        let scored: Vec<Option<Scored>> = (0..ready.len())
+            .map(|k| {
+                Some(Scored {
+                    lattice: &draft?[k],
+                    temperature: self.active[ready[k]].job.confidence.temperature(),
+                })
+            })
+            .collect();
         let mut trees: Vec<_> = (0..ready.len())
             .map(|k| {
-                let j = &mut self.active[ready[k]].job;
-                let repeat = repeats[k].as_ref().map(|r| (r.tokens.as_slice(), r.p));
-                let rule = std::mem::take(&mut j.rule);
-                let (l, t) = (draft.map(|d| &d[k]), j.confidence.temperature());
-                Grower::new(l, t, repeat, depths[k], rule)
+                let rule = std::mem::take(&mut self.active[ready[k]].job.rule);
+                let sources = [
+                    scored[k].as_ref().map(|s| s as &dyn Guess),
+                    repeats[k].as_ref().map(|r| r as &dyn Guess),
+                ];
+                Grower::new(sources, depths[k], rule)
             })
             .collect();
         let base = ready.len();
