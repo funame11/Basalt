@@ -1,6 +1,6 @@
 """起動中の `densil serve` を、公式の Python クライアントで確かめる。
 
-    uv run --no-project --python 3.12 --with openai --with jsonschema tools/api_check.py [basic | schema | tools] [--port 8080]
+    uv run --no-project --python 3.12 --with openai --with jsonschema tools/api_check.py [basic | schema | tools] [--port 8080] [--effort none]
 """
 
 import argparse
@@ -46,6 +46,9 @@ TOOLS = [{"type": "function", "function": {
                        "properties": {"path": {"type": "string"}, "text": {"type": "string"}}}}}]
 
 
+EFFORT = "low"
+
+
 def gather(stream):
     """逐次の応答を、通常の応答と同じ形にまとめる。"""
     out = {"content": "", "reasoning": "", "calls": {}, "finish": None, "usage": None}
@@ -66,7 +69,7 @@ def ask(client, text, stream, **more):
     if stream:
         more["stream_options"] = {"include_usage": True}
     r = client.chat.completions.create(model="densil", messages=messages, stream=stream,
-                                       reasoning_effort="low", max_tokens=2000, **more)
+                                       reasoning_effort=EFFORT, max_tokens=2000, **more)
     if stream:
         return gather(r)
     m = r.choices[0].message
@@ -146,7 +149,9 @@ if __name__ == "__main__":
     a = argparse.ArgumentParser()
     a.add_argument("part", choices=["basic", "schema", "tools"])
     a.add_argument("--port", type=int, default=8080)
+    a.add_argument("--effort", default=EFFORT, help="推論の強さ。Qwen3 のように弱められないモデルでは none")
     a = a.parse_args()
+    EFFORT = a.effort
     client = openai.OpenAI(base_url=f"http://127.0.0.1:{a.port}/v1", api_key="none", max_retries=0, timeout=300)
     {"basic": basic, "schema": schema, "tools": tools}[a.part](client)
     print("合格")
