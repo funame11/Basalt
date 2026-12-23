@@ -17,8 +17,9 @@
 <p align="center">
   <a href="https://github.com/funame11/Densil/releases/latest"><img src="https://img.shields.io/github/v/release/funame11/Densil?label=download&color=0b7a86" alt="最新の Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT ライセンス"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2011-0078d4" alt="Windows 11">
-  <img src="https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900" alt="NVIDIA RTX">
+  <a href="#必要なもの"><img src="https://img.shields.io/badge/platform-Windows%2011-8250df" alt="Windows 11"></a>
+  <a href="docs/ja/SETUP.md"><img src="https://img.shields.io/badge/Rust-1.99%2B-d9703c" alt="Rust 1.99+"></a>
+  <a href="docs/ja/SETUP.md"><img src="https://img.shields.io/badge/CUDA-13.x-76b900" alt="CUDA 13.x"></a>
 </p>
 
 <p align="center"><sub><a href="README.md">English</a> · <b>日本語</b></sub></p>
