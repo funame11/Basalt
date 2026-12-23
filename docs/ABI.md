@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/ABI.md">日本語</a></sub>
 
-# C ABI v4
+# C ABI v5
 
 The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). The types and functions are declared in `engine/include/densil_abi.h`; this document sets the rules for using them.
 
@@ -97,4 +97,5 @@ Instead of KV, layers where `densil_layer.linear` is 1 keep a state whose size d
 ## Errors
 
 - C++ exceptions never cross the boundary. They all become return values and `last_error`.
+- `densil_set_language` chooses the language of `last_error` and `densil_info.note` for the whole process. English is the default. It can be called at any time, from any thread.
 - After `DENSIL_DEVICE`, the engine can only be destroyed. Every other function returns the same error.

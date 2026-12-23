@@ -18,7 +18,7 @@ static densil_status guard(F&& f) noexcept {
     last_error = e.what;
     return e.status;
   } catch (const std::bad_alloc&) {
-    last_error = "RAM を確保できません";
+    last_error = densil::tr("could not allocate RAM", "RAM を確保できません");
     return DENSIL_NO_MEMORY;
   } catch (const std::exception& e) {
     last_error = e.what();
@@ -26,16 +26,17 @@ static densil_status guard(F&& f) noexcept {
   }
 }
 static Engine& ref(densil_engine* e) {
-  if (!e) densil::fail(DENSIL_INVALID, "エンジンが NULL です");
+  if (!e) densil::fail(DENSIL_INVALID, densil::tr("the engine is NULL", "エンジンが NULL です"));
   return *reinterpret_cast<Engine*>(e);
 }
 template <class T>
 static T& need(T* p) {
-  if (!p) densil::fail(DENSIL_INVALID, "NULL の引数です");
+  if (!p) densil::fail(DENSIL_INVALID, densil::tr("an argument is NULL", "NULL の引数です"));
   return *p;
 }
 
 uint32_t densil_abi_version(void) { return DENSIL_ABI_VERSION; }
+void densil_set_language(uint32_t language) { densil::language = language; }
 const char* densil_last_error(void) { return last_error.c_str(); }
 
 densil_status densil_engine_create(const densil_config* c, densil_engine** out) {

@@ -1,4 +1,9 @@
-<h1 align="center">Densil</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/brand/densil-lockup-dark.svg">
+    <img src="docs/media/brand/densil-lockup-light.svg" alt="Densil" width="340">
+  </picture>
+</p>
 
 <h3 align="center">Run AI models too big for your graphics card, on one laptop.</h3>
 <p align="center">Chat with 27B–30B models locally, or use them through an API.</p>
@@ -10,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/funame11/Densil/releases/latest"><img src="https://img.shields.io/github/v/release/funame11/Densil?label=download&color=0b7a86" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078d4" alt="Windows 11">
   <img src="https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900" alt="NVIDIA RTX">
@@ -44,12 +50,6 @@ Then pick a model. Densil downloads, checks, converts and starts it for you.
 densil launch
 ```
 
-> [!IMPORTANT]
-> **The first release is not out yet**, so the install command does not work for now. Until then, [build from source](docs/SETUP.md).
-
-> [!NOTE]
-> The program's own messages are in Japanese for now.
-
 [Full install guide](docs/INSTALL.md) · [Build from source](docs/SETUP.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
 ## Hardware
@@ -71,6 +71,7 @@ Densil has been tested on one PC only: an RTX 4060 Laptop with a Core i7-13620H.
 | Start the API server | `densil launch qwen3.8 --serve` |
 | Watch speed and memory | `densil top` (in another window, while the server runs) |
 | Tune for your PC | `densil doctor <model.dnst> --calibrate` |
+| Show messages in Japanese | `densil lang ja` (`densil lang en` to go back) |
 
 The API is OpenAI-compatible. Point any tool that supports OpenAI at `http://127.0.0.1:8080/v1`:
 

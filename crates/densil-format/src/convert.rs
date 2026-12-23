@@ -7,7 +7,7 @@ use crate::tokenizer::TokenizerSpec;
 use crate::{int4, quant};
 use densil_core::config::{MUSE_GLIMMER, QWEN35};
 use densil_core::{
-    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, Value,
+    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, Value, tr,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -41,7 +41,8 @@ pub fn convert(
     progress: Progress,
 ) -> Result<()> {
     if out.exists() {
-        return Err(Error::invalid(format!(
+        return Err(Error::invalid(tr!(
+            "{} already exists and will not be overwritten. Choose another name, or delete it first",
             "{} は既にあります。上書きしないので、別の名前を指定するか、先に削除してください",
             out.display()
         )));
@@ -116,7 +117,7 @@ fn finish(
             let mut tensors = Vec::new();
             for t in &g.tensors {
                 let (kind, _) = DraftKind::parse(&t.name).ok_or_else(|| {
-                    Error::unsupported(format!("ドラフターのテンソル {}", t.name))
+                    Error::unsupported(tr!("drafter tensor {}", "ドラフターのテンソル {}", t.name))
                 })?;
                 let to = match t.encoding {
                     Encoding::Q80 | Encoding::F16 | Encoding::Bf16 if kind.is_matrix() => {
@@ -162,10 +163,15 @@ fn copy<B: AsRef<[u8]>>(
     let cols = parts[0].t.cols;
     let rows: usize = parts.iter().map(|p| p.rows.len()).sum();
     let dim = |n: usize| {
-        u32::try_from(n).map_err(|_| Error::format(format!("テンソル {name} が大きすぎます")))
+        u32::try_from(n).map_err(|_| {
+            Error::format(tr!(
+                "tensor {name} is too large",
+                "テンソル {name} が大きすぎます"
+            ))
+        })
     };
     let bytes = |p: &Rows, r: &Range<usize>| {
-        let each = p.t.encoding.bytes(1, cols).expect("寸法は確認済み");
+        let each = p.t.encoding.bytes(1, cols).expect("size already checked");
         &g.bytes(p.t)[r.start * each..r.end * each]
     };
     let mut encoding = to;
@@ -215,7 +221,8 @@ fn rope_factors<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<f32>> {
         return Ok(Vec::new());
     };
     if t.encoding != Encoding::F32 {
-        return Err(Error::unsupported(format!(
+        return Err(Error::unsupported(tr!(
+            "{ROPE_FACTORS} in format {}",
             "{ROPE_FACTORS} の形式 {}",
             t.encoding.name()
         )));
@@ -247,8 +254,12 @@ fn sources<'a, B: AsRef<[u8]>>(
             Some(l) => format!("blk.{l}.{stem}"),
             None => stem.to_owned(),
         };
-        g.tensor(&name)
-            .ok_or_else(|| Error::format(format!("テンソル {name} がありません")))
+        g.tensor(&name).ok_or_else(|| {
+            Error::format(tr!(
+                "tensor {name} is missing",
+                "テンソル {name} がありません"
+            ))
+        })
     };
     let all = |t: &'a TensorInfo| Rows { t, rows: 0..t.rows };
     // 2 つに分かれていることのあるテンソル
@@ -271,7 +282,8 @@ fn sources<'a, B: AsRef<[u8]>>(
             let skip = if role.kind == AttnGate { hd } else { 0 };
             let heads = 0..c.n_head as usize;
             if t.rows != 2 * hd * heads.len() {
-                return Err(Error::format(format!(
+                return Err(Error::format(tr!(
+                    "tensor {} has the wrong size",
                     "テンソル {} の寸法が不正です",
                     t.name
                 )));
@@ -290,7 +302,8 @@ fn sources<'a, B: AsRef<[u8]>>(
     let rows: usize = v.iter().map(|p| p.rows.len()).sum();
     let (r, cols) = c.shape(role.kind);
     if rows != r as usize || v.iter().any(|p| p.t.cols != cols as usize) {
-        return Err(Error::format(format!(
+        return Err(Error::format(tr!(
+            "tensor {} has the wrong size",
             "テンソル {} の寸法が不正です",
             role.name()
         )));
@@ -337,7 +350,7 @@ fn from_gguf<B: AsRef<[u8]>>(
         .iter()
         .find(|t| t.name != ROPE_FACTORS && !used.contains(t.name.as_str()) && !extra(&t.name))
     {
-        return Err(Error::unsupported(format!("テンソル {}", t.name)));
+        return Err(Error::unsupported(tr!("tensor {}", "テンソル {}", t.name)));
     }
     let mut out = Vec::new();
     for (role, parts) in plan {

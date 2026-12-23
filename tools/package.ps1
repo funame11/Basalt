@@ -17,7 +17,7 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory $stage -Force | Out-Null
 foreach ($f in 'target\release\densil.exe', 'engine\build\densil_engine.dll', 'THIRD_PARTY.md') { Copy-Item (Join-Path $root $f) $stage }
 $license = Join-Path $root 'LICENSE'
-if (Test-Path $license) { Copy-Item $license $stage } else { Write-Warning 'LICENSE がありません。このまま配布しないでください。' }
+if (Test-Path $license) { Copy-Item $license $stage } else { Write-Warning 'LICENSE is missing. Do not distribute this package.' }
 # CUDA ランタイムと CUB の条件
 Copy-Item (Join-Path ([Environment]::GetEnvironmentVariable('CUDA_PATH', 'Machine')) 'EULA.txt') (Join-Path $stage 'CUDA-EULA.txt')
 # 使っているクレートのライセンスの全文

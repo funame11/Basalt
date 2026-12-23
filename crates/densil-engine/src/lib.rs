@@ -4,7 +4,7 @@ pub mod ffi;
 pub mod mock;
 pub mod native;
 
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, tr};
 pub use ffi::{LayerTime, NONE, Output, Pick, Sampling, Stats, Token};
 pub use mock::MockBackend;
 pub use native::{Native, NativeConfig};
@@ -154,13 +154,20 @@ pub trait Backend {
 
 /// 長さ `length` までの表がそろっているかを確かめる。
 fn check_seq(s: &SeqView, length: u32, l: Limits) -> Result<()> {
-    let no = |m: &str| Err(Error::invalid(format!("系列の{m}")));
+    let no = |m: &str| Err(Error::invalid(tr!("sequence: {m}", "系列の{m}")));
     let n = length.div_ceil(KV_BLOCK) as usize;
     if length > l.context {
-        return no(&format!("長さ {length}(上限 {})", l.context));
+        return no(&tr!(
+            "length {length} (limit {})",
+            "長さ {length}(上限 {})",
+            l.context
+        ));
     }
     if s.global.len() < n || s.local.len() != s.global.len() {
-        return no("ブロックの表が短すぎます");
+        return no(pick(
+            "the block table is too short",
+            "ブロックの表が短すぎます",
+        ));
     }
     let first = l.first_local(s.length);
     let global = s.global[..n].iter().all(|&b| b < l.global_blocks);
@@ -169,10 +176,10 @@ fn check_seq(s: &SeqView, length: u32, l: Limits) -> Result<()> {
         .enumerate()
         .all(|(i, &b)| b < l.local_blocks || (b == NONE && i < first));
     if !global || !local {
-        return no("ブロックの番号");
+        return no(pick("block number", "ブロックの番号"));
     }
     if l.states > 0 && s.state >= l.states {
-        return no(&format!("状態の番号 {}", s.state));
+        return no(&tr!("state number {}", "状態の番号 {}", s.state));
     }
     Ok(())
 }
@@ -184,7 +191,10 @@ fn check_commit(c: &Commit, l: Limits) -> Result<()> {
     let saved = l.states..l.states + l.saved_states;
     let ok = |s: Save| (1..=n).contains(&s.at) && saved.contains(&s.to);
     match c.save {
-        Some(s) if l.states == 0 || !ok(s) => Err(Error::invalid(format!("状態の写し先 {s:?}"))),
+        Some(s) if l.states == 0 || !ok(s) => Err(Error::invalid(tr!(
+            "state to copy to: {s:?}",
+            "状態の写し先 {s:?}"
+        ))),
         _ => Ok(()),
     }
 }
@@ -199,7 +209,10 @@ fn check_states(pairs: &[[u32; 2]], l: Limits) -> Result<()> {
     let ok = |&[from, to]: &[u32; 2]| (from < all || from == NONE) && to < all;
     match pairs.iter().all(ok) {
         true => Ok(()),
-        false => Err(Error::invalid("写す状態の番号")),
+        false => Err(Error::invalid(pick(
+            "number of the state to copy",
+            "写す状態の番号",
+        ))),
     }
 }
 
@@ -208,10 +221,19 @@ fn check(step: &Step, l: Limits) -> Result<()> {
     let no = |m: String| Err(Error::Invalid(m));
     let n = step.tokens.len();
     if n == 0 || n > l.max_batch as usize {
-        return no(format!("1 ステップのトークン数 {n}(1〜{})", l.max_batch));
+        return no(tr!(
+            "{n} tokens in one step (must be 1 to {})",
+            "1 ステップのトークン数 {n}(1〜{})",
+            l.max_batch
+        ));
     }
     if step.seqs.is_empty() || step.seqs.len() > l.max_seqs as usize {
-        return no(format!("系列の数 {}(1〜{})", step.seqs.len(), l.max_seqs));
+        return no(tr!(
+            "{} sequences (must be 1 to {})",
+            "系列の数 {}(1〜{})",
+            step.seqs.len(),
+            l.max_seqs
+        ));
     }
     for s in step.seqs {
         check_seq(s, s.length, l)?;
@@ -219,30 +241,42 @@ fn check(step: &Step, l: Limits) -> Result<()> {
     let mut position = Vec::with_capacity(n);
     for (i, t) in step.tokens.iter().enumerate() {
         if t.id >= l.vocab {
-            return no(format!("トークン {} は語彙の範囲外です", t.id));
+            return no(tr!(
+                "token {} is outside the vocabulary",
+                "トークン {} は語彙の範囲外です",
+                t.id
+            ));
         }
         let Some(s) = step.seqs.get(t.seq as usize) else {
-            return no(format!("系列の番号 {}", t.seq));
+            return no(tr!("sequence number {}", "系列の番号 {}", t.seq));
         };
         let p = match t.parent {
             NONE => s.length,
             p if (p as usize) < i && step.tokens[p as usize].seq == t.seq => {
                 position[p as usize] + 1
             }
-            p => return no(format!("トークン {i} の親 {p}")),
+            p => return no(tr!("token {i} has parent {p}", "トークン {i} の親 {p}")),
         };
         if p >= l.context {
-            return no(format!("コンテキスト長 {} を超えます", l.context));
+            return no(tr!(
+                "longer than the context of {} tokens",
+                "コンテキスト長 {} を超えます",
+                l.context
+            ));
         }
         position.push(p);
     }
     let ordered = step.picks.windows(2).all(|w| w[0].token < w[1].token);
     let inside = step.picks.last().is_none_or(|p| (p.token as usize) < n);
     if !ordered || !inside || step.picks.len() > l.max_picks as usize {
-        return no("次のトークンを選ぶ位置".into());
+        return no(pick(
+            "positions for choosing the next token",
+            "次のトークンを選ぶ位置",
+        )
+        .into());
     }
     if step.masks as usize > step.picks.len() {
-        return no("マスクの数".into());
+        return no(pick("number of masks", "マスクの数").into());
     }
     for p in step.picks {
         let s = &p.sampling;
@@ -252,13 +286,16 @@ fn check(step: &Step, l: Limits) -> Result<()> {
             && s.top_p <= 1.0
             && (0.0..=1.0).contains(&s.min_p);
         if !ok {
-            return no(format!(
+            return no(tr!(
+                "sampling settings (temperature {}, top_p {}, min_p {})",
                 "サンプリング設定(temperature {}、top_p {}、min_p {})",
-                s.temperature, s.top_p, s.min_p
+                s.temperature,
+                s.top_p,
+                s.min_p
             ));
         }
         if p.mask != NONE && p.mask >= step.masks {
-            return no(format!("マスクの番号 {}", p.mask));
+            return no(tr!("mask number {}", "マスクの番号 {}", p.mask));
         }
     }
     Ok(())

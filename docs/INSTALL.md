@@ -35,8 +35,6 @@ irm https://raw.githubusercontent.com/funame11/Densil/main/install.ps1 | iex
 
 The script downloads the zip from [Releases](https://github.com/funame11/Densil/releases), checks its SHA-256, puts it in `%LOCALAPPDATA%\Programs\Densil`, and adds that folder to your user PATH.
 
-> The first release is not out yet. Until then, [build from source](SETUP.md).
-
 Then choose a model and start:
 
 ```powershell
@@ -49,8 +47,6 @@ densil launch
 4. Choose between a chat and the API server.
 
 If you stop partway, run `densil launch` again to pick up the download where it left off. From the second time on, the model starts right away.
-
-The program's own messages are in Japanese for now.
 
 ### Skip the questions
 
@@ -75,6 +71,17 @@ densil doctor "$env:LOCALAPPDATA\densil\models\qwen3.8.dnst" --calibrate
 ```
 
 This step is optional. Without it, Densil starts from standard values and adjusts while it runs.
+
+## Change the language
+
+Messages are in English. To switch to Japanese, or back:
+
+```powershell
+densil lang ja
+densil lang en
+```
+
+Densil remembers the choice, including for `--help` and API errors. The `DENSIL_LANG` environment variable (`en` or `ja`) comes first if it is set. The language of the model's replies does not change.
 
 ## Connect your apps
 
@@ -101,7 +108,7 @@ Close Densil, then run the install command again. Your models keep working.
 |---|---|
 | Densil | `%LOCALAPPDATA%\Programs\Densil` |
 | Models | `%LOCALAPPDATA%\densil\models` |
-| Speed measurements | `%LOCALAPPDATA%\densil` |
+| Speed measurements and the language setting | `%LOCALAPPDATA%\densil` |
 
 ## Uninstall
 

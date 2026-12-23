@@ -9,17 +9,15 @@ densil --version
 densil doctor <model.dnst>     # free memory, and the plan for placing the weights
 ```
 
-The program's own messages are in Japanese for now. This page quotes them together with their meaning.
-
 ## Install
 
 **`densil` is not recognized.**
 Open a new PowerShell window. Windows that were already open don't see the change to PATH.
 
-**「計算エンジン … が見つかりません」 or 「… を読み込めません」 (the compute engine is missing or cannot be loaded).**
+**"compute engine … not found" or "could not load the compute engine".**
 Update your NVIDIA driver to 580 or newer. If that doesn't help, run the install command again.
 
-**「NVIDIA の GPU が見つかりません」 (no NVIDIA GPU found).**
+**"no NVIDIA GPU was found".**
 Check whether `nvidia-smi` works. If it doesn't, the problem is the driver. Densil does not run on PCs that only have AMD or Intel graphics.
 
 **The download stops partway.**
@@ -30,7 +28,7 @@ Choose another drive, for example `densil launch --dir D:\models`.
 
 ## Starting
 
-**Densil says there is not enough VRAM or RAM.**
+**"not enough VRAM" or "not enough RAM".**
 The message tells you what is short and by how much.
 
 | Short of | Try |
@@ -62,7 +60,7 @@ Densil reads input at about 50 tokens per second, so a long document can take mi
 **Requests sent together run one after another.**
 Densil runs only as many at once as it can without losing speed, and the rest wait. For Qwen3.8 on 8 GB of VRAM, that is one. `densil serve <model.dnst> --parallel 4` raises the number, but each request gets slower. For around 8 at once, adding `--no-draft` gives a higher total speed.
 
-**「ドラフターを使わずに…」 (running without the drafter).**
+**"Running without the drafter" or "the plan leaves out the drafter".**
 There is not enough VRAM for speculative decoding, and speed drops to less than half. Close apps that use the GPU, or lower `--parallel`.
 
 ## Replies

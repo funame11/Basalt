@@ -57,4 +57,6 @@
     Write-Host ''
     Write-Host '    densil launch' -ForegroundColor Cyan
     Write-Host ''
+    Write-Host 'Messages are in English. For Japanese, run: densil lang ja'
+    Write-Host ''
 }

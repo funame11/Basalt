@@ -95,7 +95,7 @@ __kernel void arrange(__global const uint4* x, __global uint4* o, int T, int t0,
 )";
 
 void check(cl_int e, const char* what) {
-  if (e) fail(DENSIL_DEVICE, std::string("内蔵 GPU: ") + what + " がエラー " + std::to_string(e) + " を返しました");
+  if (e) fail(DENSIL_DEVICE, std::string(tr("integrated GPU: ", "内蔵 GPU: ")) + what + tr(" returned error ", " がエラー ") + std::to_string(e) + tr("", " を返しました"));
 }
 #define CL(x) check((x), #x)
 
@@ -160,7 +160,7 @@ static cl_device_id find(std::string& why) {
 #ifdef _WIN32
   // OpenCL.dll は遅延読み込みにしてあるので、ない PC でも起動できる
   if (!LoadLibraryExA("OpenCL.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
-    why = "OpenCL がありません";
+    why = tr("OpenCL is not available", "OpenCL がありません");
     return nullptr;
   }
 #endif
@@ -173,7 +173,7 @@ static cl_device_id find(std::string& why) {
     cl_device_id dev = nullptr;
     if (std::strstr(vendor, "Intel") && !clGetDeviceIDs(ps[i], CL_DEVICE_TYPE_GPU, 1, &dev, nullptr)) return dev;
   }
-  why = "Intel の内蔵 GPU が見つかりません";
+  why = tr("no Intel integrated GPU was found", "Intel の内蔵 GPU が見つかりません");
   return nullptr;
 }
 
@@ -189,8 +189,8 @@ std::unique_ptr<Igpu> Igpu::open(size_t max_cols, std::string& why) {
   cl_device_fp_config fp = 0;
   clGetDeviceInfo(dev, CL_DEVICE_SINGLE_FP_CONFIG, sizeof fp, &fp, nullptr);
   constexpr cl_device_fp_config need = CL_FP_ROUND_TO_NEAREST | CL_FP_FMA | CL_FP_DENORM;
-  if (!unified) return why = p->name + " は RAM を共有しません", nullptr;
-  if ((fp & need) != need) return why = p->name + " は必要な丸めに対応していません", nullptr;
+  if (!unified) return why = p->name + tr(" does not share RAM", " は RAM を共有しません"), nullptr;
+  if ((fp & need) != need) return why = p->name + tr(" does not support the required rounding", " は必要な丸めに対応していません"), nullptr;
   try {
     cl_int e;
     p->ctx = clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &e);
@@ -204,7 +204,7 @@ std::unique_ptr<Igpu> Igpu::open(size_t max_cols, std::string& why) {
       if (clBuildProgram(p->program[i], 1, &dev, o.c_str(), nullptr, nullptr)) {
         std::string log(4096, 0);
         clGetProgramBuildInfo(p->program[i], dev, CL_PROGRAM_BUILD_LOG, log.size() - 1, log.data(), nullptr);
-        return why = p->name + " のプログラムを作れません: " + log.c_str(), nullptr;
+        return why = p->name + tr(": could not build the program: ", " のプログラムを作れません: ") + log.c_str(), nullptr;
       }
       p->matmul[i] = clCreateKernel(p->program[i], "matmul", &e);
       CL(e);
@@ -259,14 +259,14 @@ void Igpu::submit(const Input& in, const std::vector<Rows>& work) {
 bool Igpu::done() const {
   cl_int s = 0;
   CL(clGetEventInfo(d->last, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof s, &s, nullptr));
-  if (s < 0) check(s, "計算");
+  if (s < 0) check(s, tr("computation", "計算"));
   return s == CL_COMPLETE;
 }
 void Igpu::wait() const {
   const auto t = Clock::now();
   while (!done()) {
     for (int i = 0; i < 16; ++i) _mm_pause();
-    if (ns(t, Clock::now()) > 10'000'000'000ull) fail(DENSIL_DEVICE, "内蔵 GPU が 10 秒間応答しません");
+    if (ns(t, Clock::now()) > 10'000'000'000ull) fail(DENSIL_DEVICE, tr("the integrated GPU has not responded for 10 seconds", "内蔵 GPU が 10 秒間応答しません"));
   }
   std::atomic_thread_fence(std::memory_order_acquire);
 }

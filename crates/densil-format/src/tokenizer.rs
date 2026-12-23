@@ -1,6 +1,6 @@
 //! モデルファイルから取り出したトークナイザの定義。解釈は densil-text が行う。
 
-use densil_core::{Error, Meta, Result, Value};
+use densil_core::{Error, Meta, Result, Value, pick, tr};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -40,21 +40,26 @@ impl TokenizerSpec {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let model = m.str("tokenizer.ggml.model")?;
         if model != "gpt2" {
-            return Err(Error::unsupported(format!(
+            return Err(Error::unsupported(tr!(
+                "tokenizer {model} (only BPE can be used)",
                 "トークナイザ {model}(BPE だけに対応)"
             )));
         }
         let tokens = m.strings("tokenizer.ggml.tokens")?;
         let types = m.u32s("tokenizer.ggml.token_type")?;
         if types.len() != tokens.len() {
-            return Err(Error::format("トークンの数と種別の数が一致しません"));
+            return Err(Error::format(pick(
+                "the numbers of tokens and token types do not match",
+                "トークンの数と種別の数が一致しません",
+            )));
         }
         let id = |k: &str| -> Result<Option<u32>> {
             let v = m.u32_opt(&format!("tokenizer.ggml.{k}"))?;
             match v {
-                Some(i) if i as usize >= tokens.len() => {
-                    Err(Error::format(format!("{k} = {i} が語彙の範囲外です")))
-                }
+                Some(i) if i as usize >= tokens.len() => Err(Error::format(tr!(
+                    "{k} = {i} is outside the vocabulary",
+                    "{k} = {i} が語彙の範囲外です"
+                ))),
                 v => Ok(v),
             }
         };

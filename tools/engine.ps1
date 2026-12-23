@@ -12,7 +12,7 @@ $env:CUDA_PATH = [Environment]::GetEnvironmentVariable('CUDA_PATH', 'Machine')
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products * -property installationPath
-if (-not $vs) { throw 'Visual Studio の C++ ツールが見つかりません。docs/SETUP.md を参照してください。' }
+if (-not $vs) { throw 'Visual Studio C++ tools not found. See docs/SETUP.md.' }
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && set" | ForEach-Object {
     if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] }
 }

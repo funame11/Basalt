@@ -37,8 +37,6 @@ irm https://raw.githubusercontent.com/funame11/Densil/main/install.ps1 | iex
 
 [Release](https://github.com/funame11/Densil/releases) から zip を取得し、SHA-256 を確かめて、`%LOCALAPPDATA%\Programs\Densil` に置きます。そのフォルダを、利用者の PATH に加えます。
 
-> 最初の Release はまだ公開していません。それまでは [ソースからビルド](SETUP.md) してください。
-
 続けて、モデルを選んで始めます。
 
 ```powershell
@@ -76,6 +74,17 @@ densil doctor "$env:LOCALAPPDATA\densil\models\qwen3.8.dnst" --calibrate
 
 測らなくても動きます。その場合は、標準の値から始めて、動かしながら合わせます。
 
+## 表示の言語を変える
+
+標準は英語です。日本語にするとき、英語に戻すときは、次を実行します。
+
+```powershell
+densil lang ja
+densil lang en
+```
+
+設定は保存され、`--help` や API のエラーにも効きます。環境変数 `DENSIL_LANG`(`en` か `ja`)があれば、そちらを優先します。モデルの返事の言語は変わりません。
+
 ## アプリから使う
 
 API サーバーは OpenAI 互換です。接続先に `http://127.0.0.1:8080/v1` を指定し、API キーには適当な文字を入れます。使える項目は [API の説明](API.md) にあります。
@@ -101,7 +110,7 @@ Densil を終わらせてから、最初と同じコマンドをもう一度実�
 |---|---|
 | 本体 | `%LOCALAPPDATA%\Programs\Densil` |
 | モデル | `%LOCALAPPDATA%\densil\models` |
-| 速さの測定の結果 | `%LOCALAPPDATA%\densil` |
+| 速さの測定の結果、言語の設定 | `%LOCALAPPDATA%\densil` |
 
 ## 削除
 

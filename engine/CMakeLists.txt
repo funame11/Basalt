@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 4.0)
 # RTX 20、30、40、50 シリーズ
-set(CMAKE_CUDA_ARCHITECTURES 75 86 89 120 CACHE STRING "対象の GPU")
+set(CMAKE_CUDA_ARCHITECTURES 75 86 89 120 CACHE STRING "GPUs to build for")
 # Visual C++ の再頒布パッケージがない PC でも動くようにする
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(densil_engine VERSION 0.1.0 LANGUAGES CXX CUDA)
@@ -47,7 +47,7 @@ add_library(densil_engine SHARED src/abi.cpp)
 target_link_libraries(densil_engine PRIVATE engine_objects)
 target_include_directories(densil_engine PUBLIC include)
 
-option(DENSIL_BUILD_TESTS "テストをビルドする" ON)
+option(DENSIL_BUILD_TESTS "Build the tests" ON)
 if(DENSIL_BUILD_TESTS)
   include(FetchContent)
   set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)

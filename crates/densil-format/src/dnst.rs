@@ -2,7 +2,7 @@
 
 use crate::tokenizer::TokenizerSpec;
 use densil_core::{
-    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole,
+    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, pick, tr,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -66,9 +66,12 @@ impl Draft {
         for t in &self.tensors {
             let role = DraftKind::parse(&t.name)
                 .filter(|(_, l)| l.is_none_or(|l| l < self.config.n_layer))
-                .ok_or_else(|| Error::unsupported(format!("ドラフターのテンソル {}", t.name)))?;
+                .ok_or_else(|| {
+                    Error::unsupported(tr!("drafter tensor {}", "ドラフターのテンソル {}", t.name))
+                })?;
             if (t.rows, t.cols) != self.config.shape(role.0) {
-                return Err(Error::format(format!(
+                return Err(Error::format(tr!(
+                    "drafter tensor {} has the wrong size",
                     "ドラフターのテンソル {} の寸法が不正です",
                     t.name
                 )));
@@ -78,12 +81,16 @@ impl Draft {
         let layers = self.config.n_layer as usize;
         let each = DraftKind::ALL.iter().filter(|k| k.0.per_layer()).count();
         if seen.len() != DraftKind::ALL.len() - each + layers * each {
-            return Err(Error::format("ドラフターのテンソルが足りません"));
+            return Err(Error::format(pick(
+                "the drafter is missing tensors",
+                "ドラフターのテンソルが足りません",
+            )));
         }
         if self.encoding().is_none() {
-            return Err(Error::unsupported(
+            return Err(Error::unsupported(pick(
+                "a drafter whose matrices have different formats (make them all INT4_G256 or Q4_K)",
                 "行列の形式がそろっていないドラフター(INT4_G256 か Q4_K にそろえてください)",
-            ));
+            )));
         }
         Ok(())
     }
@@ -138,18 +145,25 @@ impl Index {
             let layers = layers.map(|l| kind.per_layer().then_some(l));
             for layer in layers.filter(|&l| self.model.has(kind, l)) {
                 let name = TensorRole { kind, layer }.name();
-                let t = self
-                    .tensor(kind, layer)
-                    .ok_or_else(|| Error::format(format!("テンソル {name} がありません")))?;
+                let t = self.tensor(kind, layer).ok_or_else(|| {
+                    Error::format(tr!(
+                        "tensor {name} is missing",
+                        "テンソル {name} がありません"
+                    ))
+                })?;
                 if (t.rows, t.cols) != self.model.shape(kind) {
-                    return Err(Error::format(format!("テンソル {name} の寸法が不正です")));
+                    return Err(Error::format(tr!(
+                        "tensor {name} has the wrong size",
+                        "テンソル {name} の寸法が不正です"
+                    )));
                 }
             }
         }
         if self.model.linear.is_some() && self.encodings().is_none() {
-            return Err(Error::unsupported(
+            return Err(Error::unsupported(pick(
+                "a model with linear attention whose matrices have different formats (make them all INT4_G256 or Q4_K)",
                 "線形 Attention のあるモデルで、行列の形式がそろっていないもの(INT4_G256 か Q4_K にそろえてください)",
-            ));
+            )));
         }
         for t in self
             .tensors
@@ -158,7 +172,8 @@ impl Index {
         {
             let want = t.encoding.bytes(t.rows as usize, t.cols as usize);
             if want != usize::try_from(t.blob.len).ok() || want.is_none() {
-                return Err(Error::format(format!(
+                return Err(Error::format(tr!(
+                    "the data of tensor {} has the wrong length",
                     "テンソル {} の大きさが不正です",
                     t.name
                 )));
@@ -171,14 +186,26 @@ impl Index {
                 Some(e) if b.offset >= ALIGN && b.offset.is_multiple_of(ALIGN) => {
                     spans.push((b.offset, e))
                 }
-                _ => return Err(Error::format(format!("{name} の位置が不正です"))),
+                _ => {
+                    return Err(Error::format(tr!(
+                        "{name} is at an invalid position",
+                        "{name} の位置が不正です"
+                    )));
+                }
             }
-            blake3::Hash::from_hex(&b.blake3)
-                .map_err(|_| Error::format(format!("{name} のチェックサムが読めません")))?;
+            blake3::Hash::from_hex(&b.blake3).map_err(|_| {
+                Error::format(tr!(
+                    "cannot read the checksum of {name}",
+                    "{name} のチェックサムが読めません"
+                ))
+            })?;
         }
         spans.sort_unstable();
         if spans.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err(Error::format("データの区画が重なっています"));
+            return Err(Error::format(pick(
+                "sections of the file overlap",
+                "データの区画が重なっています",
+            )));
         }
         Ok(())
     }
@@ -256,7 +283,7 @@ impl Writer {
         h.extend(at.len.to_le_bytes());
         h.extend(
             blake3::Hash::from_hex(&at.blake3)
-                .expect("直前に作った値")
+                .expect("value just created")
                 .as_bytes(),
         );
         debug_assert_eq!(h.len(), FIXED);
@@ -308,36 +335,53 @@ impl Dnst {
         let size = file.metadata().map_err(io)?.len();
         let mut h = [0u8; FIXED + 32];
         if size < ALIGN {
-            return Err(bad(".dnst ではないか、途中で切れています"));
+            return Err(bad(pick(
+                "not a .dnst file, or cut off partway",
+                ".dnst ではないか、途中で切れています",
+            )));
         }
         read_at(&file, &mut h, 0).map_err(io)?;
         if h[..8] != MAGIC {
-            return Err(bad(".dnst ではありません"));
+            return Err(bad(pick("not a .dnst file", ".dnst ではありません")));
         }
-        let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 バイト"));
-        let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().expect("8 バイト"));
+        let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
+        let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().expect("8 bytes"));
         let version = u32_at(8);
         if version != VERSION {
-            return Err(Error::unsupported(format!(
+            return Err(Error::unsupported(tr!(
+                ".dnst version {version} (this Densil reads {VERSION}). Create it again with densil convert",
                 ".dnst のバージョン {version}(対応しているのは {VERSION})。densil convert で作り直してください"
             )));
         }
         if blake3::hash(&h[..FIXED]).as_bytes() != &h[FIXED..] {
-            return Err(bad("ヘッダーのチェックサムが一致しません"));
+            return Err(bad(pick(
+                "the header does not match its checksum",
+                "ヘッダーのチェックサムが一致しません",
+            )));
         }
         let (len, off, n) = (u64_at(16), u64_at(24), u64_at(32));
         if len != size {
-            return Err(bad("ファイルの大きさが記録と一致しません"));
+            return Err(bad(pick(
+                "the file size does not match the recorded size",
+                "ファイルの大きさが記録と一致しません",
+            )));
         }
         if n > MAX_INDEX || off.checked_add(n).is_none_or(|e| e > size) {
-            return Err(bad("目次の位置が不正です"));
+            return Err(bad(pick(
+                "the index is at an invalid position",
+                "目次の位置が不正です",
+            )));
         }
         let mut b = vec![0u8; n as usize];
         read_at(&file, &mut b, off).map_err(io)?;
         if blake3::hash(&b).as_bytes()[..] != h[40..FIXED] {
-            return Err(bad("目次のチェックサムが一致しません"));
+            return Err(bad(pick(
+                "the index does not match its checksum",
+                "目次のチェックサムが一致しません",
+            )));
         }
-        let index: Index = serde_json::from_slice(&b).map_err(|e| bad(&format!("目次: {e}")))?;
+        let index: Index =
+            serde_json::from_slice(&b).map_err(|e| bad(&tr!("index: {e}", "目次: {e}")))?;
         index.check(off)?;
         Ok(Self {
             file,
@@ -349,7 +393,10 @@ impl Dnst {
     /// 1 区画を並列に読み、チェックサムを確かめる。
     pub fn read_into(&self, name: &str, b: &Blob, out: &mut [u8]) -> Result<()> {
         if out.len() as u64 != b.len {
-            return Err(Error::invalid(format!("{name} の読み込み先の大きさ")));
+            return Err(Error::invalid(tr!(
+                "size of the buffer for {name}",
+                "{name} の読み込み先の大きさ"
+            )));
         }
         const STEP: usize = 8 << 20;
         out.par_chunks_mut(STEP)
@@ -358,7 +405,8 @@ impl Dnst {
             .map_err(|e| Error::io(self.path.display(), e))?;
         let got = blake3::Hasher::new().update_rayon(out).finalize();
         if got.to_hex().as_str() != b.blake3 {
-            return Err(Error::format(format!(
+            return Err(Error::format(tr!(
+                "{name} does not match its checksum. The file is damaged",
                 "{name} のチェックサムが一致しません。ファイルが壊れています"
             )));
         }

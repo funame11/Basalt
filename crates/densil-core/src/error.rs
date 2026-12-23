@@ -1,3 +1,5 @@
+use crate::lang::{Lang, get};
+use crate::{pick, tr};
 use std::fmt;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -22,11 +24,15 @@ impl fmt::Display for Shortage {
         let mib = |b: u64| b.div_ceil(1 << 20);
         write!(
             f,
-            "{} が足りません: 必要 {} MiB、利用可能 {} MiB、不足 {} MiB",
-            self.what,
-            mib(self.required),
-            self.available >> 20,
-            mib(self.missing())
+            "{}",
+            tr!(
+                "not enough {}: {} MiB needed, {} MiB available, {} MiB short",
+                "{} が足りません: 必要 {} MiB、利用可能 {} MiB、不足 {} MiB",
+                self.what,
+                mib(self.required),
+                self.available >> 20,
+                mib(self.missing())
+            )
         )
     }
 }
@@ -68,12 +74,27 @@ impl Error {
     }
 }
 
+/// OS が返す説明。Windows の言語で書かれているので、英語の表示では、英語でなければ種類と番号に置き換える。
+fn io_text(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match e.raw_os_error() {
+        Some(code) if get() == Lang::English && !s.is_ascii() => {
+            format!("{} (os error {code})", e.kind())
+        }
+        _ => s,
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { what, source } => write!(f, "{what}: {source}"),
-            Self::Format(m) => write!(f, "ファイルの内容が不正です: {m}"),
-            Self::Unsupported(m) => write!(f, "未対応です: {m}"),
+            Self::Io { what, source } => write!(f, "{what}: {}", io_text(source)),
+            Self::Format(m) => write!(
+                f,
+                "{}",
+                tr!("invalid file: {m}", "ファイルの内容が不正です: {m}")
+            ),
+            Self::Unsupported(m) => write!(f, "{}", tr!("not supported: {m}", "未対応です: {m}")),
             Self::Shortage(s) => {
                 for (i, s) in s.iter().enumerate() {
                     if i > 0 {
@@ -83,9 +104,13 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
-            Self::Engine(m) => write!(f, "計算エンジンのエラー: {m}"),
-            Self::Invalid(m) => write!(f, "指定が不正です: {m}"),
-            Self::Cancelled => f.write_str("取り消されました"),
+            Self::Engine(m) => write!(
+                f,
+                "{}",
+                tr!("compute engine error: {m}", "計算エンジンのエラー: {m}")
+            ),
+            Self::Invalid(m) => write!(f, "{}", tr!("invalid input: {m}", "指定が不正です: {m}")),
+            Self::Cancelled => f.write_str(pick("cancelled", "取り消されました")),
         }
     }
 }
@@ -96,5 +121,18 @@ impl std::error::Error for Error {
             Self::Io { source, .. } => Some(source),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_from_the_system_are_in_english() {
+        // 2 は、Windows でも Linux でも「ファイルがない」
+        let e = Error::io("a.dnst", std::io::Error::from_raw_os_error(2)).to_string();
+        assert!(e.is_ascii() && e.starts_with("a.dnst: "), "{e}");
+        assert!(e.contains("os error 2"), "{e}");
     }
 }

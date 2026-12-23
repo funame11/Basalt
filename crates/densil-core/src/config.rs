@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::meta::Meta;
 use crate::tensor::{DraftKind, TensorKind};
+use crate::{pick, tr};
 use serde::{Deserialize, Serialize};
 
 /// 層ごとに変わる性質。
@@ -134,9 +135,10 @@ impl ModelConfig {
                 ..Structure::PLAIN
             },
             _ => {
-                return Err(Error::unsupported(format!(
+                return Err(Error::unsupported(tr!(
+                    "model structure {arch} (only {} can be used)",
                     "モデルの構造 {arch}(対応しているのは {} だけです)",
-                    ARCHITECTURES.join("、")
+                    ARCHITECTURES.join(pick(", ", "、"))
                 )));
             }
         };
@@ -145,7 +147,10 @@ impl ModelConfig {
         let extra = m.u32_opt(&k("nextn_predict_layers"))?.unwrap_or(0);
         let n_layer = m.u32(&k("block_count"))?.saturating_sub(extra);
         if !(1..=1024).contains(&n_layer) {
-            return Err(Error::format(format!("層数 {n_layer} が範囲外です")));
+            return Err(Error::format(tr!(
+                "the number of layers, {n_layer}, is out of range",
+                "層数 {n_layer} が範囲外です"
+            )));
         }
         let (d_model, n_head) = (
             m.u32(&k("embedding_length"))?,
@@ -154,33 +159,48 @@ impl ModelConfig {
         let head_dim = match m.u32_opt(&k("attention.key_length"))? {
             Some(d) => d,
             None if n_head > 0 => d_model / n_head,
-            None => return Err(Error::format("ヘッド数が 0 です")),
+            None => {
+                return Err(Error::format(pick(
+                    "the number of heads is 0",
+                    "ヘッド数が 0 です",
+                )));
+            }
         };
         if m.u32_opt(&k("attention.value_length"))?
             .is_some_and(|d| d != head_dim)
         {
-            return Err(Error::unsupported("K と V でヘッドの次元が異なるモデル"));
+            return Err(Error::unsupported(pick(
+                "a model whose K and V have different head dimensions",
+                "K と V でヘッドの次元が異なるモデル",
+            )));
         }
         let rope_dims = m.u32_opt(&k("rope.dimension_count"))?;
         let rope_dims = rope_dims.filter(|&d| d != head_dim);
         if let Some(d) = rope_dims
             && arch != QWEN35
         {
-            return Err(Error::unsupported(format!(
+            return Err(Error::unsupported(tr!(
+                "RoPE that rotates only part of a head ({d} of {head_dim} dimensions)",
                 "ヘッドの一部だけを回転する RoPE({d} / {head_dim} 次元)"
             )));
         }
         if let Some(crate::Value::Str(s)) = m.get(&k("rope.scaling.type"))
             && s != "none"
         {
-            return Err(Error::unsupported(format!("RoPE のスケーリング方式 {s}")));
+            return Err(Error::unsupported(tr!(
+                "RoPE scaling method {s}",
+                "RoPE のスケーリング方式 {s}"
+            )));
         }
         // 方式を書かずに倍率だけがあるときは、一様に引き伸ばす方式を表す
         if m.get(&k("rope.scaling.type")).is_none()
             && let Some(f) = m.f32_opt(&k("rope.scaling.factor"))?
             && f != 1.0
         {
-            return Err(Error::unsupported(format!("RoPE のスケーリング({f} 倍)")));
+            return Err(Error::unsupported(tr!(
+                "RoPE scaling (factor {f})",
+                "RoPE のスケーリング({f} 倍)"
+            )));
         }
         let layers = if muse {
             let window = m.u32(&k("attention.sliding_window"))?;
@@ -209,7 +229,12 @@ impl ModelConfig {
                 let linear = match m.get(&listed) {
                     Some(_) => m.bools(&listed, (n_layer + extra) as usize)?,
                     None if every > 0 => (1..=n_layer).map(|i| i % every != 0).collect(),
-                    None => return Err(Error::format("通常の Attention の間隔が 0 です")),
+                    None => {
+                        return Err(Error::format(pick(
+                            "the interval between ordinary attention layers is 0",
+                            "通常の Attention の間隔が 0 です",
+                        )));
+                    }
                 };
                 for (l, _) in v.iter_mut().zip(linear).filter(|x| x.1) {
                     l.linear = true;
@@ -227,7 +252,8 @@ impl ModelConfig {
             };
             let (state, inner) = (ssm("state_size")?, ssm("inner_size")?);
             if state != LinearConfig::HEAD_DIM || Some(inner) != c.heads.checked_mul(state) {
-                return Err(Error::unsupported(format!(
+                return Err(Error::unsupported(tr!(
+                    "linear attention dimensions (head dimension {state}, width {inner})",
                     "線形 Attention の寸法(ヘッドの次元 {state}、幅 {inner})"
                 )));
             }
@@ -238,7 +264,12 @@ impl ModelConfig {
         let vocab = match (m.u32_opt(&k("vocab_size"))?, m.get("tokenizer.ggml.tokens")) {
             (Some(n), _) => n,
             (None, Some(crate::Value::Array(a))) => a.len() as u32,
-            _ => return Err(Error::format("語彙数がありません")),
+            _ => {
+                return Err(Error::format(pick(
+                    "there is no vocabulary size",
+                    "語彙数がありません",
+                )));
+            }
         };
         let norm_eps = m.f32(&k("attention.layer_norm_rms_epsilon"))?;
         let c = Self {
@@ -274,28 +305,42 @@ impl ModelConfig {
     pub fn validate(&self) -> Result<()> {
         let no = |m: String| Err(Error::unsupported(m));
         for (name, v, unit) in [
-            ("埋め込み次元", self.d_model, 512),
-            ("FFN の次元", self.d_ff, 512),
-            ("Attention の次元", self.q_dim(), 512),
-            ("KV の次元", self.kv_dim(), 32),
-            ("語彙数", self.vocab, 32),
+            (pick("embedding size", "埋め込み次元"), self.d_model, 512),
+            (pick("FFN size", "FFN の次元"), self.d_ff, 512),
+            (
+                pick("attention size", "Attention の次元"),
+                self.q_dim(),
+                512,
+            ),
+            (pick("KV size", "KV の次元"), self.kv_dim(), 32),
+            (pick("vocabulary size", "語彙数"), self.vocab, 32),
         ] {
             if v == 0 || v % unit != 0 {
-                return no(format!("{name} {v}({unit} の倍数だけに対応)"));
+                return no(tr!(
+                    "{name} {v} (must be a multiple of {unit})",
+                    "{name} {v}({unit} の倍数だけに対応)"
+                ));
             }
         }
         if !matches!(self.head_dim, 128 | 256) {
-            return no(format!(
+            return no(tr!(
+                "head dimension {} (only 128 and 256 can be used)",
                 "ヘッドの次元 {}(128 と 256 だけに対応)",
                 self.head_dim
             ));
         }
         let turned = self.rope_dims.unwrap_or(self.head_dim);
         if turned == 0 || turned > self.head_dim || !turned.is_multiple_of(2) {
-            return Err(Error::format(format!("RoPE で回す要素の数 {turned}")));
+            return Err(Error::format(tr!(
+                "the number of elements RoPE rotates is {turned}",
+                "RoPE で回す要素の数 {turned}"
+            )));
         }
         if self.linear.is_none() && self.layers.iter().any(|l| l.linear) {
-            return Err(Error::format("線形 Attention の寸法がありません"));
+            return Err(Error::format(pick(
+                "there are no linear attention dimensions",
+                "線形 Attention の寸法がありません",
+            )));
         }
         if let Some(l) = &self.linear {
             let fits = (1..=1024).contains(&l.heads)
@@ -304,24 +349,35 @@ impl ModelConfig {
                 && l.heads.is_multiple_of(l.key_heads)
                 && (2..=16).contains(&l.kernel);
             if !fits {
-                return no(format!("線形 Attention の寸法 {l:?}"));
+                return no(tr!(
+                    "linear attention dimensions {l:?}",
+                    "線形 Attention の寸法 {l:?}"
+                ));
             }
         }
         if self.n_kv_head == 0 || !self.n_head.is_multiple_of(self.n_kv_head) {
-            return no(format!(
+            return no(tr!(
+                "a model whose {} heads cannot be divided evenly among {} KV heads",
                 "ヘッド数 {} が KV ヘッド数 {} で割り切れないモデル",
-                self.n_head, self.n_kv_head
+                self.n_head,
+                self.n_kv_head
             ));
         }
         let half = turned as usize / 2;
         if !self.rope_factors.is_empty() && self.rope_factors.len() != half {
-            return Err(Error::format("RoPE の周波数の係数の個数が不正です"));
+            return Err(Error::format(pick(
+                "wrong number of RoPE frequency factors",
+                "RoPE の周波数の係数の個数が不正です",
+            )));
         }
         if self.layers.is_empty() {
-            return Err(Error::format("層がありません"));
+            return Err(Error::format(pick("there are no layers", "層がありません")));
         }
         if self.layers.iter().any(|l| l.window == Some(0)) {
-            return Err(Error::format("sliding window が 0 です"));
+            return Err(Error::format(pick(
+                "the sliding window is 0",
+                "sliding window が 0 です",
+            )));
         }
         let positive = [self.norm_eps, self.post_norm_eps, self.logit_scale];
         let bases = self.layers.iter().filter_map(|l| l.rope_theta);
@@ -332,9 +388,10 @@ impl ModelConfig {
             .chain(self.rope_factors.iter().copied())
             .any(|x| !(x.is_finite() && x > 0.0))
         {
-            return Err(Error::format(
+            return Err(Error::format(pick(
+                "the normalization, logit and RoPE coefficients must be positive",
                 "正規化、ロジット、RoPE の係数は正の値である必要があります",
-            ));
+            )));
         }
         Ok(())
     }
@@ -431,17 +488,26 @@ impl DraftConfig {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let arch = m.str("general.architecture")?;
         if arch != "dflash" {
-            return Err(Error::unsupported(format!("ドラフターの構造 {arch}")));
+            return Err(Error::unsupported(tr!(
+                "drafter structure {arch}",
+                "ドラフターの構造 {arch}"
+            )));
         }
         let n = |k: &str| m.u32(&format!("dflash.{k}"));
         if n("attention.value_length")? != n("attention.key_length")? {
-            return Err(Error::unsupported(
+            return Err(Error::unsupported(pick(
+                "a drafter whose K and V have different head dimensions",
                 "K と V でヘッドの次元が異なるドラフター",
-            ));
+            )));
         }
         let vocab = match m.get("tokenizer.ggml.tokens") {
             Some(crate::Value::Array(a)) => a.len() as u32,
-            _ => return Err(Error::format("ドラフターに語彙がありません")),
+            _ => {
+                return Err(Error::format(pick(
+                    "the drafter has no vocabulary",
+                    "ドラフターに語彙がありません",
+                )));
+            }
         };
         Ok(Self {
             n_layer: n("block_count")?,
@@ -468,23 +534,27 @@ impl DraftConfig {
     pub fn check_target(&self, c: &ModelConfig) -> Result<()> {
         let no = |m: String| Err(Error::Unsupported(m));
         if self.rank == 0 || self.rope_theta <= 0.0 {
-            return no(
-                "古い形式で変換したドラフター。densil convert で変換し直してください".into(),
-            );
+            return no(pick(
+                "a drafter converted to an old format. Convert it again with densil convert",
+                "古い形式で変換したドラフター。densil convert で変換し直してください",
+            )
+            .into());
         }
         for (what, a, b) in [
-            ("隠れ層の次元", self.d_model, c.d_model),
-            ("語彙数", self.vocab, c.vocab),
-            ("ヘッドの次元", self.head_dim, 128),
+            (pick("hidden size", "隠れ層の次元"), self.d_model, c.d_model),
+            (pick("vocabulary size", "語彙数"), self.vocab, c.vocab),
+            (pick("head dimension", "ヘッドの次元"), self.head_dim, 128),
         ] {
             if a != b {
-                return no(format!(
+                return no(tr!(
+                    "a drafter whose {what} is {a} (this model needs {b})",
                     "ドラフターの{what} {a}({b} だけに対応)の組み合わせ"
                 ));
             }
         }
         if let Some(l) = self.target_layers.iter().find(|&&l| l >= c.n_layer()) {
-            return no(format!(
+            return no(tr!(
+                "a drafter that refers to layer {l}, which the main model does not have",
                 "ドラフターが、本体にない層 {l} を参照する組み合わせ"
             ));
         }
@@ -508,7 +578,10 @@ impl DraftConfig {
         if ok {
             Ok(())
         } else {
-            no(format!("ドラフターの設定 {self:?}"))
+            no(tr!(
+                "drafter settings {self:?}",
+                "ドラフターの設定 {self:?}"
+            ))
         }
     }
 
@@ -716,7 +789,7 @@ pub(crate) mod tests {
             (
                 "muse-glimmer.attention.key_length",
                 Value::U64(64),
-                "K と V",
+                "K and V",
             ),
             ("muse-glimmer.attention.head_count_kv", Value::U64(3), "3"),
             ("muse-glimmer.attention.head_count_kv", Value::U64(0), "KV"),
@@ -781,6 +854,6 @@ pub(crate) mod tests {
         let old = r#"{"n_layer":5,"d_model":6656,"block":16,"top_k":16,"target_layers":[2]}"#;
         let old: DraftConfig = serde_json::from_str(old).unwrap();
         let e = old.check_target(&c).unwrap_err().to_string();
-        assert!(e.contains("変換し直して"), "{e}");
+        assert!(e.contains("Convert it again"), "{e}");
     }
 }

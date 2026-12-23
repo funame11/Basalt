@@ -4,7 +4,9 @@
 //! 実物の HF チェックポイントでは未検証で、合成したモデルでだけ確かめている。
 
 use crate::tokenizer::TokenizerSpec;
-use densil_core::{Encoding, Error, Meta, ModelConfig, Result, TensorKind, TensorRole, Value};
+use densil_core::{
+    Encoding, Error, Meta, ModelConfig, Result, TensorKind, TensorRole, Value, pick, tr,
+};
 use half::{bf16, f16};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value as Json;
@@ -37,7 +39,7 @@ fn json(path: &Path) -> Result<Json> {
 
 /// HF のテンソル名を内部の役割に対応付ける。`Ok(None)` は、使わないと分かっているもの(画像用など)。
 pub fn role(name: &str) -> Result<Option<TensorRole>> {
-    let unknown = || Error::unsupported(format!("テンソル {name}"));
+    let unknown = || Error::unsupported(tr!("tensor {name}", "テンソル {name}"));
     if ["vision_tower.", "multi_modal_projector.", "visual."]
         .iter()
         .any(|p| name.trim_start_matches("model.").starts_with(p))
@@ -83,9 +85,14 @@ pub fn role(name: &str) -> Result<Option<TensorRole>> {
 
 /// `config.json` を GGUF と同じ名前のメタデータに直し、同じ検査を通す。
 fn config(root: &Json) -> Result<(ModelConfig, f32)> {
-    let arch = root["architectures"][0].as_str().unwrap_or("(不明)");
+    let arch = root["architectures"][0]
+        .as_str()
+        .unwrap_or(pick("(unknown)", "(不明)"));
     if arch != "MuseGlimmerForConditionalGeneration" {
-        return Err(Error::unsupported(format!("モデルの構造 {arch}")));
+        return Err(Error::unsupported(tr!(
+            "model structure {arch}",
+            "モデルの構造 {arch}"
+        )));
     }
     let c = root.get("text_config").unwrap_or(root);
     let mut m = Meta::default();
@@ -132,14 +139,17 @@ fn config(root: &Json) -> Result<(ModelConfig, f32)> {
             .map(|t| match t.as_str() {
                 Some("sliding_attention") => Ok(Value::Bool(true)),
                 Some("full_attention") => Ok(Value::Bool(false)),
-                _ => Err(Error::unsupported(format!("層の種類 {t}"))),
+                _ => Err(Error::unsupported(tr!("layer type {t}", "層の種類 {t}"))),
             })
             .collect::<Result<_>>()?;
         set("attention.sliding_window_pattern", Value::Array(local));
     }
-    let scale = c["qk_scale_factor"]
-        .as_f64()
-        .ok_or_else(|| Error::format("config.json に qk_scale_factor がありません"))?;
+    let scale = c["qk_scale_factor"].as_f64().ok_or_else(|| {
+        Error::format(pick(
+            "config.json has no qk_scale_factor",
+            "config.json に qk_scale_factor がありません",
+        ))
+    })?;
     Ok((ModelConfig::from_meta(&m)?, scale as f32))
 }
 
@@ -182,13 +192,21 @@ impl HfModel {
         let index = dir.join("model.safetensors.index.json");
         let mut files: Vec<String> = if index.exists() {
             let j = json(&index)?;
-            let map = j["weight_map"]
-                .as_object()
-                .ok_or_else(|| Error::format("分割ファイルの目次に weight_map がありません"))?;
+            let map = j["weight_map"].as_object().ok_or_else(|| {
+                Error::format(pick(
+                    "the index of split files has no weight_map",
+                    "分割ファイルの目次に weight_map がありません",
+                ))
+            })?;
             map.values()
                 .map(|v| v.as_str().map(str::to_owned))
                 .collect::<Option<_>>()
-                .ok_or_else(|| Error::format("weight_map の値が文字列ではありません"))?
+                .ok_or_else(|| {
+                    Error::format(pick(
+                        "a value in weight_map is not a string",
+                        "weight_map の値が文字列ではありません",
+                    ))
+                })?
         } else {
             vec!["model.safetensors".into()]
         };
@@ -196,7 +214,10 @@ impl HfModel {
         files.dedup();
         // 目次に書かれた名前で、モデルのフォルダの外を開かない
         if let Some(f) = files.iter().find(|f| f.contains(['/', '\\', ':'])) {
-            return Err(Error::format(format!("分割ファイルの名前 {f} が不正です")));
+            return Err(Error::format(tr!(
+                "invalid split file name {f}",
+                "分割ファイルの名前 {f} が不正です"
+            )));
         }
         let (mut shards, mut tensors) = (Vec::new(), BTreeMap::new());
         for f in &files {
@@ -210,10 +231,16 @@ impl HfModel {
                 let (rows, cols) = match t.shape[..] {
                     [c] => (1, c),
                     [r, c] => (r, c),
-                    _ => return Err(Error::unsupported(format!("{name} の次元数"))),
+                    _ => {
+                        return Err(Error::unsupported(tr!(
+                            "number of dimensions of {name}",
+                            "{name} の次元数"
+                        )));
+                    }
                 };
                 if !matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
-                    return Err(Error::unsupported(format!(
+                    return Err(Error::unsupported(tr!(
+                        "{name} in type {:?} (only BF16, F16 and F32 can be used)",
                         "{name} の型 {:?}(BF16、F16、F32 だけに対応)",
                         t.dtype
                     )));
@@ -221,7 +248,8 @@ impl HfModel {
                 let known = role.layer.is_none_or(|l| l < model.n_layer());
                 let want = model.shape(role.kind);
                 if !known || (rows, cols) != (want.0 as usize, want.1 as usize) {
-                    return Err(Error::format(format!(
+                    return Err(Error::format(tr!(
+                        "the size of {name}, {rows}x{cols}, does not match config.json",
                         "{name} の寸法 {rows}x{cols} が config.json と一致しません"
                     )));
                 }
@@ -234,7 +262,10 @@ impl HfModel {
                     range: base + t.data_offsets.0..base + t.data_offsets.1,
                 };
                 if tensors.insert(role, source).is_some() {
-                    return Err(Error::format(format!("{name} が重複しています")));
+                    return Err(Error::format(tr!(
+                        "{name} appears twice",
+                        "{name} が重複しています"
+                    )));
                 }
             }
             shards.push(map);
@@ -264,7 +295,7 @@ impl HfModel {
         let t = self
             .tensors
             .get(&role)
-            .ok_or_else(|| Error::format(format!("{} がありません", role.name())))?;
+            .ok_or_else(|| Error::format(tr!("{} is missing", "{} がありません", role.name())))?;
         let b = &self.shards[t.shard][t.range.clone()];
         let row = |r: usize, out: &mut Vec<f32>| match t.dtype {
             Dtype::F32 => out.extend(

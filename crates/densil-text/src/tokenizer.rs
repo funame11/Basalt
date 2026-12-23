@@ -1,6 +1,6 @@
 //! BPE トークナイザ。分割規則は llama.cpp a902b6a89 の `llama-vocab.cpp` に合わせる。
 
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, tr};
 use densil_format::tokenizer::{LLAMA3, TokenizerSpec};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ fn pre_tokenizer(name: &str) -> Result<(String, bool)> {
         )),
         "inkling2" => Ok((format!("{CASED}{TAIL}"), true)),
         "gpt-4o" | "llama4" => Ok((format!("{CASED}{TAIL}"), false)),
-        n => Err(Error::unsupported(format!("トークナイザの分割規則 {n}"))),
+        n => Err(Error::unsupported(tr!("tokenizer splitting rules {n}", "トークナイザの分割規則 {n}"))),
     }
 }
 
@@ -42,7 +42,7 @@ pub struct Tokenizer {
 }
 
 fn bad(e: impl std::fmt::Display) -> Error {
-    Error::format(format!("トークナイザ: {e}"))
+    Error::format(tr!("tokenizer: {e}", "トークナイザ: {e}"))
 }
 
 impl Tokenizer {
@@ -56,7 +56,10 @@ impl Tokenizer {
         let marks = spec.tokens.iter().zip(&spec.types).enumerate();
         for (id, (t, _)) in marks.filter(|(_, (_, ty))| matches!(**ty, CONTROL | USER_DEFINED)) {
             if inner.token_to_id(t) != Some(id as u32) {
-                return Err(bad(format!("{t:?} の番号が {id} になりません")));
+                return Err(bad(tr!(
+                    "{t:?} does not get the number {id}",
+                    "{t:?} の番号が {id} になりません"
+                )));
             }
         }
         Ok(Self {
@@ -163,7 +166,7 @@ fn byte_values() -> HashMap<char, u8> {
     let all = (0..=255u8).map(|b| {
         let c = if shown(b) { u32::from(b) } else { next };
         next += u32::from(!shown(b));
-        (char::from_u32(c).expect("U+0200 より小さい"), b)
+        (char::from_u32(c).expect("less than U+0200"), b)
     });
     all.collect()
 }
@@ -182,7 +185,8 @@ fn to_json(spec: &TokenizerSpec) -> Result<String> {
         }
         // 制御トークンも語彙に入れる。入れないと、番号が語彙の最後から振り直される
         if vocab.insert(token.clone(), Value::from(id)).is_some() {
-            return Err(Error::format(format!(
+            return Err(Error::format(tr!(
+                "token {token:?} appears twice",
                 "トークン {token:?} が重複しています"
             )));
         }
@@ -193,7 +197,9 @@ fn to_json(spec: &TokenizerSpec) -> Result<String> {
         .map(|m| {
             m.split_once(' ')
                 .map(|(a, b)| json!([a, b]))
-                .ok_or_else(|| Error::format(format!("結合規則 {m:?} が不正です")))
+                .ok_or_else(|| {
+                    Error::format(tr!("invalid merge rule {m:?}", "結合規則 {m:?} が不正です"))
+                })
         })
         .collect::<Result<Vec<_>>>()?;
     let normalizer = spec.nfc.then(|| json!({"type": "NFC"}));

@@ -1,6 +1,6 @@
 //! モデルファイルの変換と表示。
 
-use densil_core::{Encoding, Result};
+use densil_core::{Encoding, Result, pick, say, tr};
 use densil_format::convert::{Quant, convert as run_convert};
 use densil_format::dnst::{Dnst, Entry};
 use densil_format::quant::parse_target;
@@ -11,19 +11,19 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Convert {
-    /// 本体の GGUF ファイル、または SafeTensors と config.json のあるフォルダ
+    /// GGUF file of the main model, or a folder with SafeTensors files and config.json
     model: PathBuf,
-    /// 出力する .dnst ファイル
+    /// .dnst file to create
     #[arg(short, long)]
     out: PathBuf,
-    /// 一緒に入れる DFlash-2 ドラフターの GGUF ファイル
+    /// GGUF file of a DFlash-2 drafter to include
     #[arg(long)]
     draft: Option<PathBuf>,
-    /// SafeTensors の行列の精度(q4_k か q6_k)。4 bit と 6 bit の GGUF は元の精度を保つ
-    #[arg(long, value_name = "精度")]
+    /// Precision of SafeTensors matrices (q4_k or q6_k). 4-bit and 6-bit GGUF files keep theirs
+    #[arg(long, value_name = "PRECISION")]
     quant: Option<String>,
-    /// SafeTensors の出力ヘッドの精度(q4_k か q6_k)
-    #[arg(long, value_name = "精度")]
+    /// Precision of the SafeTensors output head (q4_k or q6_k)
+    #[arg(long, value_name = "PRECISION")]
     quant_output: Option<String>,
 }
 
@@ -31,9 +31,10 @@ const GB: f64 = 1e9;
 
 pub fn convert(a: Convert) -> Result<()> {
     if (a.quant.is_some() || a.quant_output.is_some()) && !a.model.is_dir() {
-        return Err(densil_core::Error::invalid(
+        return Err(densil_core::Error::invalid(pick(
+            "--quant only works when converting from SafeTensors",
             "--quant は SafeTensors からの変換でだけ使えます",
-        ));
+        )));
     }
     let mut q = Quant::default();
     if let Some(s) = &a.quant {
@@ -58,7 +59,8 @@ pub fn run(model: &Path, draft: Option<&Path>, out: &Path, q: Quant) -> Result<(
     if live {
         eprintln!();
     }
-    println!(
+    say!(
+        "Created {} ({:.2} GB in {:.0} s)",
         "{} を作成しました({:.2} GB、{:.0} 秒)",
         out.display(),
         done as f64 / GB,
@@ -69,9 +71,9 @@ pub fn run(model: &Path, draft: Option<&Path>, out: &Path, q: Quant) -> Result<(
 
 #[derive(clap::Args)]
 pub struct Inspect {
-    /// .dnst ファイル
+    /// .dnst file
     file: PathBuf,
-    /// 全データのチェックサムも確かめる
+    /// Also check the checksums of all the data
     #[arg(long)]
     verify: bool,
 }
@@ -93,7 +95,8 @@ fn line(label: &str, tensors: &[&Entry]) {
     if enc.is_empty() {
         enc.push("F32");
     }
-    println!(
+    say!(
+        "  {label:<16} {:>9.1} MB  {:>6.3} bits/weight  {}",
         "  {label:<16} {:>9.1} MB  {:>6.3} bit/重み  {}",
         bytes as f64 / 1e6,
         bytes as f64 * 8.0 / weights,
@@ -104,8 +107,9 @@ fn line(label: &str, tensors: &[&Entry]) {
 pub fn inspect(a: Inspect) -> Result<()> {
     let d = Dnst::open(&a.file)?;
     let (i, c) = (&d.index, &d.index.model);
-    println!("{}({})", i.name, c.arch);
-    println!(
+    println!("{} ({})", i.name, c.arch);
+    say!(
+        "  {} layers, embedding {}, FFN {}, heads {} / KV {}, vocabulary {}, up to {} tokens",
         "  {} 層、埋め込み {}、FFN {}、ヘッド {} / KV {}、語彙 {}、最大 {} トークン",
         c.n_layer(),
         c.d_model,
@@ -120,14 +124,24 @@ pub fn inspect(a: Inspect) -> Result<()> {
     let linear = c.layers.iter().filter(|l| l.linear).count();
     let mut kinds = Vec::new();
     if local > 0 {
-        kinds.push(format!("ローカル {local} 層(直近 {window} トークン)"));
+        kinds.push(tr!(
+            "{local} local layers (last {window} tokens)",
+            "ローカル {local} 層(直近 {window} トークン)"
+        ));
     }
     if linear > 0 {
-        kinds.push(format!("線形 Attention {linear} 層"));
+        kinds.push(tr!(
+            "{linear} linear attention layers",
+            "線形 Attention {linear} 層"
+        ));
     }
-    kinds.push(format!("グローバル {} 層", c.layers.len() - local - linear));
-    println!("  {}", kinds.join("、"));
-    println!("本体");
+    kinds.push(tr!(
+        "{} global layers",
+        "グローバル {} 層",
+        c.layers.len() - local - linear
+    ));
+    println!("  {}", kinds.join(pick(", ", "、")));
+    say!("Main model", "本体");
     let mut groups: BTreeMap<Option<u32>, Vec<&Entry>> = BTreeMap::new();
     for t in &i.tensors {
         let layer = densil_core::TensorRole::parse(&t.name).and_then(|r| r.layer);
@@ -138,18 +152,26 @@ pub fn inspect(a: Inspect) -> Result<()> {
             None => tensors
                 .iter()
                 .for_each(|t| line(t.name.trim_end_matches(".weight"), &[t])),
-            Some(l) => line(&format!("層 {l}"), tensors),
+            Some(l) => line(&tr!("layer {l}", "層 {l}"), tensors),
         }
     }
-    line("合計", &i.tensors.iter().collect::<Vec<_>>());
+    line(pick("total", "合計"), &i.tensors.iter().collect::<Vec<_>>());
     if let Some(dr) = &i.draft {
-        println!(
+        say!(
+            "Drafter (DFlash-2, {} layers, block length {})",
             "ドラフター(DFlash-2、{} 層、ブロック長 {})",
-            dr.config.n_layer, dr.config.block
+            dr.config.n_layer,
+            dr.config.block
         );
-        line("合計", &dr.tensors.iter().collect::<Vec<_>>());
+        line(
+            pick("total", "合計"),
+            &dr.tensors.iter().collect::<Vec<_>>(),
+        );
         if let Err(e) = dr.check(c) {
-            println!("  このドラフターは使えません({e})");
+            say!(
+                "  This drafter cannot be used ({e})",
+                "  このドラフターは使えません({e})"
+            );
         }
     }
     if a.verify {
@@ -158,7 +180,7 @@ pub fn inspect(a: Inspect) -> Result<()> {
             d.read(&t.name, &t.blob)?;
         }
         d.tokenizer()?;
-        println!("すべてのチェックサムが一致しました");
+        say!("All checksums match", "すべてのチェックサムが一致しました");
     }
     Ok(())
 }

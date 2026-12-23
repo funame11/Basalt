@@ -256,7 +256,7 @@ impl Ngram {
 }
 
 fn key(t: &[u32]) -> [u32; N] {
-    t[t.len() - N..].try_into().expect("N 個ある")
+    t[t.len() - N..].try_into().expect("there are N")
 }
 
 #[cfg(test)]

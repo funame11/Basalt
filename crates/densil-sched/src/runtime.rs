@@ -4,7 +4,7 @@ use crate::pressure::{Level, Memory, Pressure};
 use crate::sched::{Config, Event, Request, Scheduler, Summary};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
-use densil_core::{Error, ModelConfig, Result};
+use densil_core::{Error, ModelConfig, Result, pick, tr};
 use densil_engine::{
     Backend, LayerTime, NONE, Native, NativeConfig, Output, Pick, Sampling, SeqView, Stats, Step,
     Token,
@@ -76,7 +76,10 @@ impl Prepared {
     pub fn on(machine: Machine, path: &Path, o: &Options) -> Result<Self> {
         let file = Dnst::open(path)?;
         if machine.gpu.is_none() {
-            return Err(Error::unsupported("NVIDIA の GPU が見つかりません"));
+            return Err(Error::unsupported(pick(
+                "no NVIDIA GPU was found",
+                "NVIDIA の GPU が見つかりません",
+            )));
         }
         let model = &file.index.model;
         let context = match o.context {
@@ -89,18 +92,27 @@ impl Prepared {
         let draft = draft.filter(|d| match d.check(model) {
             Ok(()) => true,
             Err(e) => {
-                notes.push(format!("ドラフターを使わずに動かします({e})"));
+                notes.push(tr!(
+                    "Running without the drafter ({e})",
+                    "ドラフターを使わずに動かします({e})"
+                ));
                 false
             }
         });
         let draft = draft.filter(|_| file.index.encodings().is_some());
         if draft.is_none() && file.index.draft.is_some() && o.draft && notes.is_empty() {
             notes.push(
-                "行列の形式がそろっていないモデルなので、ドラフターを使わずに動かします".into(),
+                pick("The matrices of this model have different formats, so it runs without the drafter", "行列の形式がそろっていないモデルなので、ドラフターを使わずに動かします").into(),
             );
         }
         if o.draft && file.index.draft.is_none() {
-            notes.push("このモデルにはドラフターがないため、使わずに動かします".into());
+            notes.push(
+                pick(
+                    "This model has no drafter, so it runs without one",
+                    "このモデルにはドラフターがないため、使わずに動かします",
+                )
+                .into(),
+            );
         }
         let config = draft.map(|d| &d.config);
         let shape = Shape::new(model, config, context, o.parallel, o.kv_tokens)?;
@@ -353,7 +365,8 @@ impl Runtime {
         let level = self.adapt.pressure.level();
         if let Some(l) = changed {
             self.sched.set_level(l);
-            self.adapt.log.push(format!(
+            self.adapt.log.push(tr!(
+                "Free memory is now {} MiB of VRAM and {} MiB of RAM; pressure level changed to {l:?}",
                 "メモリの空きが VRAM {} MiB、RAM {} MiB になり、縮退の段階を {l:?} に変更",
                 vram / MIB,
                 ram / MIB
@@ -373,9 +386,13 @@ impl Runtime {
             if let Err(e) = self.evict(want) {
                 // 戻せるだけの空きがなかった。減らしたまま続ける
                 self.evict(evicted)?;
-                self.adapt.log.push(format!("VRAM の層を戻せません({e})"));
+                self.adapt.log.push(tr!(
+                    "Cannot bring layers back to VRAM ({e})",
+                    "VRAM の層を戻せません({e})"
+                ));
             } else {
-                self.adapt.log.push(format!(
+                self.adapt.log.push(tr!(
+                    "Layers kept in VRAM changed from {} to {}",
                     "VRAM に常駐する層を {} から {} に変更",
                     resident - evicted,
                     resident - want

@@ -1,7 +1,7 @@
 //! 推論を進めるスレッド。HTTP からの依頼を受け取り、生成したトークンを依頼ごとに送り返す。
 
 use crate::metrics::{Metrics, Snapshot};
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick};
 use densil_engine::Output;
 use densil_sched::{Canceller, Constraint, Event, Id, Request, Runtime, Stop, Summary};
 use std::collections::HashMap;
@@ -99,7 +99,9 @@ impl Ticket {
     /// 推論のスレッドが止まっていれば `Failed`。
     pub async fn next(&mut self) -> Reply {
         let r = self.from.recv().await;
-        r.unwrap_or_else(|| Reply::Failed("推論が止まっています".into()))
+        r.unwrap_or_else(|| {
+            Reply::Failed(pick("inference has stopped", "推論が止まっています").into())
+        })
     }
 }
 

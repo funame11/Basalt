@@ -8,7 +8,7 @@ use crate::{
     Backend, Commit, Draft, DraftLimits, Interrupt, KV_BLOCK, Lattice, Limits, NONE, Output,
     SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_states,
 };
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, tr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -103,7 +103,12 @@ impl MockBackend {
         self.pending
             .as_mut()
             .filter(|p| p.ticket == t)
-            .ok_or_else(|| Error::invalid("投入していないステップの番号"))
+            .ok_or_else(|| {
+                Error::invalid(pick(
+                    "number of a step that was not submitted",
+                    "投入していないステップの番号",
+                ))
+            })
     }
 
     /// 表をたどって、確定した列を読み戻す。
@@ -116,14 +121,19 @@ impl MockBackend {
                 let same = b < first || self.local[s.local[b] as usize][at] == g;
                 match g {
                     Some((q, t)) if q == p && same => Ok(t),
-                    _ => Err(Error::Engine(format!("位置 {p} の KV が壊れています"))),
+                    _ => Err(Error::Engine(tr!(
+                        "the KV cache at position {p} is damaged",
+                        "位置 {p} の KV が壊れています"
+                    ))),
                 }
             })
             .collect::<Result<_>>()?;
         if !self.states.is_empty() && self.states[s.state as usize].as_ref() != Some(&tokens) {
-            return Err(Error::Engine(format!(
+            return Err(Error::Engine(tr!(
+                "state {} does not match the sequence of length {}",
                 "状態 {} が、長さ {} の列と一致しません",
-                s.state, s.length
+                s.state,
+                s.length
             )));
         }
         Ok(tokens)
@@ -147,7 +157,10 @@ impl Backend for MockBackend {
 
     fn submit(&mut self, step: &Step) -> Result<Ticket> {
         if self.pending.is_some() {
-            return Err(Error::invalid("前のステップが終わっていません"));
+            return Err(Error::invalid(pick(
+                "the previous step has not finished",
+                "前のステップが終わっていません",
+            )));
         }
         check(step, self.limits)?;
         let base = step
@@ -200,7 +213,10 @@ impl Backend for MockBackend {
         let words = self.limits.vocab.div_ceil(32) as usize;
         let p = self.pending(ticket)?;
         if p.masks == 0 || p.bits.is_some() || bits.len() != words * p.masks as usize {
-            return Err(Error::invalid("マスクの長さか、渡す順序"));
+            return Err(Error::invalid(pick(
+                "the mask length, or the order of passing masks",
+                "マスクの長さか、渡す順序",
+            )));
         }
         p.bits = Some(bits.to_vec());
         Ok(())
@@ -210,9 +226,12 @@ impl Backend for MockBackend {
         let (vocab, words) = (self.limits.vocab, self.limits.vocab.div_ceil(32) as usize);
         let p = self.pending(ticket)?;
         if p.masks > 0 && p.bits.is_none() {
-            return Err(Error::invalid("マスクを渡す前に完了を待っています"));
+            return Err(Error::invalid(pick(
+                "waiting for the step before passing its masks",
+                "マスクを渡す前に完了を待っています",
+            )));
         }
-        let p = self.pending.take().expect("直前に確かめた");
+        let p = self.pending.take().expect("just checked");
         if self.interrupted.0.swap(false, Ordering::AcqRel) {
             return Err(Error::Cancelled);
         }
@@ -226,7 +245,12 @@ impl Backend for MockBackend {
             let token = (0..vocab)
                 .map(|i| (c + i) % vocab)
                 .find(|&t| allowed(t))
-                .ok_or_else(|| Error::invalid("選べるトークンがないマスク"))?;
+                .ok_or_else(|| {
+                    Error::invalid(pick(
+                        "a mask that allows no token",
+                        "選べるトークンがないマスク",
+                    ))
+                })?;
             r.outputs.push(Output {
                 token,
                 logprob: 0.0,
@@ -242,7 +266,10 @@ impl Backend for MockBackend {
 
     fn commit(&mut self, ticket: Ticket, commits: &[Commit]) -> Result<()> {
         let Some((_, tokens)) = self.done.take().filter(|d| d.0 == ticket) else {
-            return Err(Error::invalid("記録できるステップではありません"));
+            return Err(Error::invalid(pick(
+                "this step cannot be committed",
+                "記録できるステップではありません",
+            )));
         };
         for c in commits {
             check_commit(c, self.limits)?;
@@ -255,13 +282,23 @@ impl Backend for MockBackend {
                         self.global[c.seq.global[b] as usize][at] = Some((p, id));
                         self.local[c.seq.local[b] as usize][at] = Some((p, id));
                     }
-                    _ => return Err(Error::invalid("採用するトークンが 1 本の枝ではありません")),
+                    _ => {
+                        return Err(Error::invalid(pick(
+                            "the accepted tokens are not a single branch",
+                            "採用するトークンが 1 本の枝ではありません",
+                        )));
+                    }
                 }
                 parent = t;
                 if !self.states.is_empty() {
                     let id = tokens[t as usize][1];
                     let state = self.states[c.seq.state as usize].as_mut();
-                    let state = state.ok_or_else(|| Error::invalid("初期化していない状態"))?;
+                    let state = state.ok_or_else(|| {
+                        Error::invalid(pick(
+                            "a state that was not initialized",
+                            "初期化していない状態",
+                        ))
+                    })?;
                     state.push(id);
                     if let Some(s) = c.save.filter(|s| s.at as usize == i + 1) {
                         self.states[s.to as usize] = Some(state.clone());
@@ -275,7 +312,10 @@ impl Backend for MockBackend {
     /// 正しい続きを `accuracy` の割合で先頭の候補にし、外れた位置では 2 番目に置くか、候補から外す。
     fn draft(&mut self, drafts: &[Draft]) -> Result<Vec<Lattice>> {
         let Some(DraftLimits { depth, top_k }) = self.limits.draft else {
-            return Err(Error::invalid("ドラフターを読み込んでいません"));
+            return Err(Error::invalid(pick(
+                "no drafter is loaded",
+                "ドラフターを読み込んでいません",
+            )));
         };
         let mut out = Vec::new();
         for d in drafts {
@@ -315,7 +355,10 @@ impl Backend for MockBackend {
         for (pool, pairs) in [(&mut self.global, global), (&mut self.local, local)] {
             for &[from, to] in pairs {
                 if from.max(to) as usize >= pool.len() {
-                    return Err(Error::invalid("写すブロックの番号"));
+                    return Err(Error::invalid(pick(
+                        "number of the block to copy",
+                        "写すブロックの番号",
+                    )));
                 }
                 pool[to as usize] = pool[from as usize].clone();
             }

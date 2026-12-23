@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 4u
+#define DENSIL_ABI_VERSION 5u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -231,6 +231,10 @@ static_assert(sizeof(densil_stats) == 128, "densil_stats");
 static_assert(sizeof(densil_layer_time) == 40, "densil_layer_time");
 
 DENSIL_API uint32_t densil_abi_version(void);
+// 説明の文の言語。すべてのエンジンに効く。いつ、どのスレッドから呼んでもよい。既定は英語。
+#define DENSIL_LANG_EN 0u
+#define DENSIL_LANG_JA 1u
+DENSIL_API void densil_set_language(uint32_t language);
 // 直前に失敗した呼び出しの説明(UTF-8)。同じスレッドで次に呼ぶまで有効。
 DENSIL_API const char* densil_last_error(void);
 

@@ -4,7 +4,7 @@
 
 use crate::App;
 use crate::output::Assembler;
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, tr};
 use densil_engine::Sampling;
 use densil_sched::{Constraint, Params, Request};
 use densil_text::Style;
@@ -75,18 +75,21 @@ fn no<T>(m: impl Into<String>) -> Result<T> {
 
 fn read(body: Value) -> Result<Common> {
     if !body.is_object() {
-        return no("本文は JSON のオブジェクトにしてください");
+        return no(pick(
+            "the body must be a JSON object",
+            "本文は JSON のオブジェクトにしてください",
+        ));
     }
     let c: Common = serde_json::from_value(body).map_err(|e| Error::invalid(e.to_string()))?;
     if c.n.is_some_and(|n| n != 1) {
-        return no("n は 1 だけに対応しています");
+        return no(pick("n can only be 1", "n は 1 だけに対応しています"));
     }
     for (k, v) in NEUTRAL {
         if c.rest
             .get(k)
             .is_some_and(|x| !x.is_null() && x.as_f64() != Some(v))
         {
-            return no(format!("{k} には対応していません"));
+            return no(tr!("{k} is not supported", "{k} には対応していません"));
         }
     }
     for k in REFUSED {
@@ -97,13 +100,16 @@ fn read(body: Value) -> Result<Common> {
             _ => false,
         };
         if c.rest.get(k).is_some_and(|v| !empty(v)) {
-            return no(format!("{k} には対応していません"));
+            return no(tr!("{k} is not supported", "{k} には対応していません"));
         }
     }
     if let Some(Value::Array(m)) = c.rest.get("modalities")
         && m.iter().any(|m| m != "text")
     {
-        return no("modalities は text だけに対応しています");
+        return no(pick(
+            "modalities can only be text",
+            "modalities は text だけに対応しています",
+        ));
     }
     Ok(c)
 }
@@ -113,8 +119,11 @@ impl Common {
     fn warnings(&self) -> Result<Vec<String>> {
         match self.mode.as_deref() {
             None | Some("strict") => Ok(Vec::new()),
-            Some("fast") => Ok(vec![FAST.into()]),
-            Some(m) => no(format!("mode {m} はありません(strict か fast)")),
+            Some("fast") => Ok(vec![fast_warning().into()]),
+            Some(m) => no(tr!(
+                "there is no mode {m} (use strict or fast)",
+                "mode {m} はありません(strict か fast)"
+            )),
         }
     }
 
@@ -125,7 +134,10 @@ impl Common {
             Some(OneOrMany::Many(v)) => v.clone(),
         };
         if v.len() > 16 || v.iter().any(String::is_empty) {
-            return no("stop は、空でない文字列を 16 個まで指定できます");
+            return no(pick(
+                "stop takes up to 16 non-empty strings",
+                "stop は、空でない文字列を 16 個まで指定できます",
+            ));
         }
         Ok(v)
     }
@@ -134,7 +146,8 @@ impl Common {
         let (h, n) = (&app.defaults, prompt.len());
         let context = app.context as usize;
         if n >= context {
-            return no(format!(
+            return no(tr!(
+                "the input of {n} tokens does not fit in the context of {context}",
                 "入力 {n} トークンが、コンテキスト長 {context} に収まりません"
             ));
         }
@@ -158,18 +171,33 @@ impl Common {
     }
 }
 
-pub const FAST: &str = "高速モードは品質を保てないため用意していません。厳密モードで実行しました";
+/// `mode: "fast"` への警告。
+pub fn fast_warning() -> &'static str {
+    pick(
+        "There is no fast mode because it cannot keep the quality. This ran in strict mode",
+        "高速モードは品質を保てないため用意していません。厳密モードで実行しました",
+    )
+}
 
 fn checked(r: Request) -> Result<Request> {
     let s = &r.params.sampling;
     if !(0.0..=10.0).contains(&s.temperature) {
-        return no("temperature は 0〜10 で指定してください");
+        return no(pick(
+            "temperature must be from 0 to 10",
+            "temperature は 0〜10 で指定してください",
+        ));
     }
     if !(s.top_p > 0.0 && s.top_p <= 1.0) || !(0.0..=1.0).contains(&s.min_p) {
-        return no("top_p は 0 より大きく 1 以下、min_p は 0〜1 で指定してください");
+        return no(pick(
+            "top_p must be above 0 and at most 1, and min_p from 0 to 1",
+            "top_p は 0 より大きく 1 以下、min_p は 0〜1 で指定してください",
+        ));
     }
     if r.params.max_tokens == 0 {
-        return no("max_tokens は 1 以上にしてください");
+        return no(pick(
+            "max_tokens must be 1 or more",
+            "max_tokens は 1 以上にしてください",
+        ));
     }
     Ok(r)
 }
@@ -177,15 +205,16 @@ fn checked(r: Request) -> Result<Request> {
 /// 会話の形を確かめる。テンプレートは知らない役割や種類を黙って捨てるため、先に断る。
 fn messages(v: Option<Value>) -> Result<Value> {
     let Some(Value::Array(a)) = v else {
-        return no("messages がありません");
+        return no(pick("messages is missing", "messages がありません"));
     };
     if a.is_empty() {
-        return no("messages が空です");
+        return no(pick("messages is empty", "messages が空です"));
     }
     for (i, m) in a.iter().enumerate() {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         if !["system", "developer", "user", "assistant", "tool"].contains(&role) {
-            return no(format!(
+            return no(tr!(
+                "messages[{i}]: role {role:?} is not supported",
                 "messages[{i}] の role {role:?} には対応していません"
             ));
         }
@@ -197,13 +226,19 @@ fn messages(v: Option<Value>) -> Result<Value> {
                     let t = p.get("type").and_then(Value::as_str).unwrap_or("");
                     let text = p.get("text").is_some_and(Value::is_string);
                     if !["text", "input_text", "output_text"].contains(&t) || !text {
-                        return no(format!(
+                        return no(tr!(
+                            "messages[{i}]: {t:?} is not supported (text only)",
                             "messages[{i}] の {t:?} には対応していません(文章だけを扱えます)"
                         ));
                     }
                 }
             }
-            _ => return no(format!("messages[{i}] の content がありません")),
+            _ => {
+                return no(tr!(
+                    "messages[{i}] has no content",
+                    "messages[{i}] の content がありません"
+                ));
+            }
         }
     }
     Ok(Value::Array(a))
@@ -218,9 +253,13 @@ fn format(v: Option<&Value>) -> Result<Format> {
         Some("json_object") => Ok(Format::JsonObject),
         Some("json_schema") => match v.pointer("/json_schema/schema") {
             Some(s) => Ok(Format::JsonSchema(s.clone())),
-            None => no("response_format に json_schema.schema がありません"),
+            None => no(pick(
+                "response_format has no json_schema.schema",
+                "response_format に json_schema.schema がありません",
+            )),
         },
-        t => no(format!(
+        t => no(tr!(
+            "response_format type {t:?} is not supported",
             "response_format の type {t:?} には対応していません"
         )),
     }
@@ -231,19 +270,28 @@ fn functions(v: Option<&Value>) -> Result<Vec<Function>> {
         return Ok(Vec::new());
     };
     let Value::Array(a) = v else {
-        return no("tools は配列にしてください");
+        return no(pick("tools must be an array", "tools は配列にしてください"));
     };
     let mut all: Vec<Function> = Vec::new();
     for t in a {
         if t.get("type").and_then(Value::as_str) != Some("function") {
-            return no("tools は function だけに対応しています");
+            return no(pick(
+                "tools can only contain functions",
+                "tools は function だけに対応しています",
+            ));
         }
         let Some(name) = t.pointer("/function/name").and_then(Value::as_str) else {
-            return no("tools の関数に name がありません");
+            return no(pick(
+                "a function in tools has no name",
+                "tools の関数に name がありません",
+            ));
         };
         // モデルは宛先の名前で呼び分けるので、メッセージの宛先と同じ名前は使えない
         if ["self", "commentary", "user"].contains(&name) || all.iter().any(|f| f.name == name) {
-            return no(format!("関数の名前 {name} は使えないか、重複しています"));
+            return no(tr!(
+                "the function name {name} cannot be used, or appears twice",
+                "関数の名前 {name} は使えないか、重複しています"
+            ));
         }
         all.push(Function {
             name: name.into(),
@@ -264,7 +312,10 @@ fn choice(v: Option<&Value>) -> Result<Choice> {
         Some(Value::String(s)) if s == "required" => Ok(Choice::Required),
         Some(v) => match v.pointer("/function/name").and_then(Value::as_str) {
             Some(name) if v["type"] == "function" => Ok(Choice::Function(name.into())),
-            _ => no(format!("tool_choice {v} には対応していません")),
+            _ => no(tr!(
+                "tool_choice {v} is not supported",
+                "tool_choice {v} には対応していません"
+            )),
         },
     }
 }
@@ -280,10 +331,12 @@ pub fn chat(app: &App, body: Value) -> Result<Order> {
         parallel: c.rest.get("parallel_tool_calls") != Some(&Value::Bool(false)),
         style: Style::default(),
     };
-    let chat = app
-        .chat
-        .as_ref()
-        .ok_or_else(|| Error::unsupported("チャットテンプレートのないモデル"))?;
+    let chat = app.chat.as_ref().ok_or_else(|| {
+        Error::unsupported(pick(
+            "a model without a chat template",
+            "チャットテンプレートのないモデル",
+        ))
+    })?;
     let mut extra = Map::new();
     if let Some(Value::Object(m)) = c.rest.remove("chat_template_kwargs") {
         extra = m;
@@ -325,7 +378,7 @@ pub fn chat(app: &App, body: Value) -> Result<Order> {
 pub fn completion(app: &App, body: Value) -> Result<Order> {
     let mut c = read(body)?;
     if c.rest.get("echo") == Some(&Value::Bool(true)) {
-        return no("echo には対応していません");
+        return no(pick("echo is not supported", "echo には対応していません"));
     }
     let ids = |v: &Value| -> Option<Vec<u32>> { serde_json::from_value(v.clone()).ok() };
     let prompt = match c.rest.remove("prompt") {
@@ -342,9 +395,14 @@ pub fn completion(app: &App, body: Value) -> Result<Order> {
         }
         Some(v) => match ids(&v) {
             Some(v) => v,
-            None => return no("prompt は、文字列かトークンの配列を 1 つだけ指定してください"),
+            None => {
+                return no(pick(
+                    "prompt must be a single string or a single array of tokens",
+                    "prompt は、文字列かトークンの配列を 1 つだけ指定してください",
+                ));
+            }
         },
-        None => return no("prompt がありません"),
+        None => return no(pick("prompt is missing", "prompt がありません")),
     };
     Ok(Order {
         assembler: Assembler::plain(&app.tokenizer, c.stops()?),

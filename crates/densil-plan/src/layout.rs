@@ -2,7 +2,7 @@
 
 use densil_core::{
     DraftConfig, DraftKind, Encoding, Error, LinearConfig, ModelConfig, Result, TensorKind,
-    tensor::GROUP,
+    tensor::GROUP, tr,
 };
 use densil_format::dnst::{Draft, Entry, Index};
 
@@ -38,13 +38,15 @@ impl Shape {
         kv_tokens: u32,
     ) -> Result<Self> {
         if context == 0 || context > c.context {
-            return Err(Error::invalid(format!(
+            return Err(Error::invalid(tr!(
+                "context of {context} tokens (must be 1 to {})",
                 "コンテキスト長 {context}(1〜{} で指定してください)",
                 c.context
             )));
         }
         if !(1..=MAX_BATCH).contains(&sequences) {
-            return Err(Error::invalid(format!(
+            return Err(Error::invalid(tr!(
+                "{sequences} requests at once (must be 1 to {MAX_BATCH})",
                 "同時に進める数 {sequences}(1〜{MAX_BATCH} で指定してください)"
             )));
         }

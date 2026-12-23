@@ -6,7 +6,7 @@
 //! 線形 Attention のあるモデルでは、系列ごとに大きさの決まった状態も持つ。状態は途中の長さに戻せないので、
 //! 使い回せるのは、残しておいた状態の長さちょうどまでになる。次に使われやすい長さを選んで RAM に残す。
 
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick};
 use densil_engine::{Backend, KV_BLOCK, Limits, NONE, Save, SeqView};
 
 #[derive(Debug)]
@@ -35,7 +35,7 @@ impl Pool {
     fn release(&mut self, b: u32) {
         if b != NONE {
             let r = &mut self.refs[b as usize];
-            *r = r.checked_sub(1).expect("解放済みのブロック");
+            *r = r.checked_sub(1).expect("block already freed");
             if *r == 0 {
                 self.free.push(b);
             }
@@ -218,7 +218,9 @@ impl Kv {
             t.state = state.unwrap_or(NONE);
             let ready = match state {
                 Some(s) => b.copy_states(&[[from, s]]),
-                None => Err(Error::Engine("状態の領域が足りません".into())),
+                None => Err(Error::Engine(
+                    pick("not enough room for states", "状態の領域が足りません").into(),
+                )),
             };
             if let Err(e) = ready {
                 self.release(t);
@@ -294,7 +296,9 @@ impl Kv {
         while t.global.len() < n.div_ceil(BLOCK) {
             while self.global.free.is_empty() || self.local.free.is_empty() {
                 if !self.evict() {
-                    return Err(Error::Engine("KV のブロックが足りません".into()));
+                    return Err(Error::Engine(
+                        pick("not enough KV blocks", "KV のブロックが足りません").into(),
+                    ));
                 }
             }
             t.global.extend(self.global.alloc());
@@ -488,7 +492,7 @@ impl Kv {
         };
         let mut want = used(&self.states, 0);
         want.extend(used(&self.saved, self.limits.states));
-        assert_eq!(held, want, "状態の領域");
+        assert_eq!(held, want, "state slots");
         for (pool, of) in [
             (&self.global, (|t| &t.global) as fn(&Track) -> &Vec<u32>),
             (&self.local, |t| &t.local),
@@ -498,14 +502,14 @@ impl Kv {
                 let held = of(t).iter().filter(|&&b| b != NONE);
                 held.for_each(|&b| want[b as usize] += 1);
             });
-            assert_eq!(want, pool.refs, "参照の数");
+            assert_eq!(want, pool.refs, "reference counts");
             let mut free = pool.free.clone();
             free.sort_unstable();
             free.dedup();
-            assert_eq!(free.len(), pool.free.len(), "二重の解放");
+            assert_eq!(free.len(), pool.free.len(), "freed twice");
             assert!(free.iter().all(|&b| pool.refs[b as usize] == 0));
             let zero = pool.refs.iter().filter(|&&r| r == 0).count();
-            assert_eq!(zero, free.len(), "漏れ");
+            assert_eq!(zero, free.len(), "leak");
         }
     }
 }

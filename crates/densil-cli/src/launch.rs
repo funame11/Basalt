@@ -1,7 +1,7 @@
 //! `densil launch`。モデルの取得、変換、起動までを、案内しながら行う。
 
 use crate::model;
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, say, tr};
 use densil_format::convert::Quant;
 use densil_format::dnst::Dnst;
 use densil_plan::machine::{Machine, free_space};
@@ -14,27 +14,27 @@ use std::process::Command;
 
 #[derive(clap::Args)]
 pub struct Launch {
-    /// モデルの名前(muse か qwen3.8)か、.dnst ファイル。省略すると一覧から選ぶ
+    /// Model name (muse or qwen3.8) or a .dnst file. If left out, choose from a list
     model: Option<String>,
-    /// モデルを置くフォルダ。省略すると、環境変数 DENSIL_MODELS か、利用者ごとの決まった場所
+    /// Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder
     #[arg(short, long)]
     dir: Option<PathBuf>,
-    /// 対話せずに始める。取得の確認も省く
+    /// Start without asking anything, including before the download
     #[arg(short, long)]
     yes: bool,
-    /// 選ばずに、すぐ対話を始める
+    /// Start chatting right away
     #[arg(long, conflicts_with = "serve")]
     chat: bool,
-    /// 選ばずに、すぐ API サーバーを動かす
+    /// Start the API server right away
     #[arg(long)]
     serve: bool,
-    /// API サーバーのポート
+    /// Port for the API server
     #[arg(long, default_value_t = 8080)]
     port: u16,
-    /// 取得と変換だけを行い、起動しない
+    /// Only download and convert; don't start
     #[arg(long)]
     prepare: bool,
-    /// 変換した後も、取得した GGUF を残す
+    /// Keep the downloaded GGUF after converting it
     #[arg(long)]
     keep: bool,
 }
@@ -51,7 +51,8 @@ struct Source {
 struct Item {
     id: &'static str,
     name: &'static str,
-    about: &'static str,
+    /// 英語と日本語。
+    about: [&'static str; 2],
     /// 本体とドラフター。
     main: Source,
     draft: Source,
@@ -68,7 +69,10 @@ static CATALOG: [Item; 2] = [
     Item {
         id: "qwen3.8",
         name: "Qwen3.8 27B",
-        about: "推論の強さを選べる。推論なしも可",
+        about: [
+            "adjustable reasoning, or none at all",
+            "推論の強さを選べる。推論なしも可",
+        ],
         main: Source {
             repo: QWEN,
             revision: QWEN_REVISION,
@@ -88,7 +92,7 @@ static CATALOG: [Item; 2] = [
     Item {
         id: "muse",
         name: "Muse Glimmer 1.5 30B",
-        about: "速さを優先するならこちら",
+        about: ["the faster of the two", "速さを優先するならこちら"],
         main: Source {
             repo: MUSE,
             revision: MUSE_REVISION,
@@ -130,22 +134,28 @@ fn folder(a: &Launch) -> Result<PathBuf> {
         .clone()
         .or_else(|| var("DENSIL_MODELS"))
         .or_else(|| Some(base()?.join("densil").join("models")))
-        .ok_or_else(|| Error::invalid("モデルを置く場所が分かりません。--dir で指定してください"))
+        .ok_or_else(|| {
+            Error::invalid(pick(
+                "cannot tell where to put models. Use --dir to choose a folder",
+                "モデルを置く場所が分かりません。--dir で指定してください",
+            ))
+        })
 }
 
 /// 1 行読む。対話できない場合と、入力が終わった場合は、取りやめる。
 fn ask(question: &str) -> Result<String> {
     if !std::io::stdin().is_terminal() {
-        return Err(Error::invalid(
+        return Err(Error::invalid(pick(
+            "cannot ask you to choose here. Give a model name and --yes",
             "対話できないため、選べません。モデルの名前と --yes を付けてください",
-        ));
+        )));
     }
     print!("{question}");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     let n = std::io::stdin()
         .read_line(&mut line)
-        .map_err(|e| Error::io("標準入力", e))?;
+        .map_err(|e| Error::io(pick("standard input", "標準入力"), e))?;
     if n == 0 {
         return Err(Error::Cancelled);
     }
@@ -159,10 +169,14 @@ fn choose(title: &str, choices: &[String]) -> Result<usize> {
         println!("  {}. {c}", i + 1);
     }
     loop {
-        if let Some(i) = picked(&ask("番号 [1]: ")?, choices.len()) {
+        if let Some(i) = picked(&ask(pick("Number [1]: ", "番号 [1]: "))?, choices.len()) {
             return Ok(i);
         }
-        println!("1〜{} の番号を入力してください", choices.len());
+        say!(
+            "Enter a number from 1 to {}",
+            "1〜{} の番号を入力してください",
+            choices.len()
+        );
     }
 }
 
@@ -210,7 +224,12 @@ fn fetch(url: &str, s: &Source, to: &Path) -> Result<()> {
         fs::remove_file(&part).map_err(|e| Error::io(part.display(), e))?;
     }
     if size(&part) < s.size {
-        println!("\n{}({})を取得しています", s.file, gb(s.size));
+        say!(
+            "\nDownloading {} ({})",
+            "\n{}({})を取得しています",
+            s.file,
+            gb(s.size)
+        );
         let status = Command::new("curl")
             .args([
                 "-fL",
@@ -233,17 +252,21 @@ fn fetch(url: &str, s: &Source, to: &Path) -> Result<()> {
             .status()
             .map_err(|e| Error::io("curl", e))?;
         if !status.success() {
-            return Err(Error::Engine(format!(
-                "{} を取得できませんでした({status})。もう一度実行すると、途中から続けます",
-                s.file
-            )));
+            return Err(Error::io(
+                s.file,
+                std::io::Error::other(tr!(
+                    "could not finish the download ({status}). Run this again to continue where it stopped",
+                    "取得できませんでした({status})。もう一度実行すると、途中から続けます"
+                )),
+            ));
         }
     }
-    println!("{} の中身を確かめています", s.file);
+    say!("Checking {}", "{} の中身を確かめています", s.file);
     if size(&part) != s.size || sha256(&part)? != s.sha256 {
         // 残しておくと、次も同じところで失敗する
         fs::remove_file(&part).map_err(|e| Error::io(part.display(), e))?;
-        return Err(Error::format(format!(
+        return Err(Error::format(tr!(
+            "{} was damaged during the download, so it was deleted. Run this again",
             "取得した {} が壊れていたため、消しました。もう一度実行してください",
             s.file
         )));
@@ -264,8 +287,14 @@ fn prepare(i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
     let need = left + i.size + (1 << 30);
     fs::create_dir_all(dir).map_err(|e| Error::io(dir.display(), e))?;
     let free = free_space(dir)?;
-    println!("\n{} を {} に用意します", i.name, dir.display());
-    println!(
+    say!(
+        "\n{} will be set up in {}",
+        "\n{} を {} に用意します",
+        i.name,
+        dir.display()
+    );
+    say!(
+        "Download {}, {} after conversion (needs {} free along the way; {} free now)",
         "取得 {}、変換後 {}(途中で必要な空き {}、今の空き {})",
         gb(left),
         gb(i.size),
@@ -280,12 +309,20 @@ fn prepare(i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
     }
     if free < need {
         return Err(Error::Shortage(vec![densil_core::Shortage {
-            what: "ディスクの空き(--dir で、別のドライブも選べます)",
+            what: pick(
+                "disk space (use --dir to choose another drive)",
+                "ディスクの空き(--dir で、別のドライブも選べます)",
+            ),
             required: need,
             available: free,
         }]));
     }
-    if !a.yes && !matches!(ask("始めますか? [Y/n]: ")?.as_str(), "" | "y" | "Y" | "yes") {
+    if !a.yes
+        && !matches!(
+            ask(pick("Start? [Y/n]: ", "始めますか? [Y/n]: "))?.as_str(),
+            "" | "y" | "Y" | "yes"
+        )
+    {
         return Err(Error::Cancelled);
     }
     for s in sources {
@@ -295,7 +332,7 @@ fn prepare(i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
         );
         fetch(&url, s, &dir.join(s.file))?;
     }
-    println!("\n変換しています");
+    say!("\nConverting", "\n変換しています");
     let [main, draft] = sources.map(|s| dir.join(s.file));
     model::run(&main, Some(&draft), &out, Quant::default())?;
     if !a.keep {
@@ -310,18 +347,21 @@ fn prepare(i: &Item, dir: &Path, a: &Launch) -> Result<PathBuf> {
 pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
     let m = Machine::detect()?;
     let Some(g) = &m.gpu else {
-        return Err(Error::unsupported(
+        return Err(Error::unsupported(pick(
+            "no NVIDIA GPU was found. Check that its driver is installed",
             "NVIDIA の GPU が見つかりません。ドライバが入っているかを確かめてください",
-        ));
+        )));
     };
-    println!(
+    say!(
+        "{} (VRAM {}), RAM {}",
         "{}(VRAM {})、RAM {}",
         g.name,
         gb(g.vram_total),
         gb(m.ram_total)
     );
     if g.vram_total < VRAM || m.ram_total < RAM {
-        println!(
+        say!(
+            "Note: Densil has been tested with 8 GB of VRAM and 32 GB of RAM. It may not start with less",
             "注意: 動作を確かめたのは、VRAM 8 GB と RAM 32 GB の PC です。足りずに起動できないことがあります"
         );
     }
@@ -331,25 +371,31 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
         given => {
             let i = match given {
                 Some(s) => CATALOG.iter().position(|i| i.id == s).ok_or_else(|| {
-                    let all = CATALOG.each_ref().map(|i| i.id).join("、");
-                    Error::invalid(format!("モデル {s} は一覧にありません(選べるのは {all})"))
+                    let all = CATALOG.each_ref().map(|i| i.id).join(pick(", ", "、"));
+                    Error::invalid(tr!(
+                        "model {s} is not in the list (choose from {all})",
+                        "モデル {s} は一覧にありません(選べるのは {all})"
+                    ))
                 })?,
                 None => {
                     let line = |i: &Item| {
                         let ready = dir.join(format!("{}.dnst", i.id)).exists();
                         let state = match ready {
-                            true => "用意済み".into(),
-                            false => format!("取得 {}", gb(i.main.size + i.draft.size)),
+                            true => pick("ready", "用意済み").into(),
+                            false => tr!("download {}", "取得 {}", gb(i.main.size + i.draft.size)),
                         };
-                        format!("{}({state}): {}", i.name, i.about)
+                        format!("{} ({state}): {}", i.name, pick(i.about[0], i.about[1]))
                     };
-                    choose("モデルを選んでください", &CATALOG.each_ref().map(line))?
+                    choose(
+                        pick("Choose a model", "モデルを選んでください"),
+                        &CATALOG.each_ref().map(line),
+                    )?
                 }
             };
             prepare(&CATALOG[i], &dir, &a)?
         }
     };
-    println!("\nモデル {}", path.display());
+    say!("\nModel {}", "\nモデル {}", path.display());
     if a.prepare {
         return Ok(None);
     }
@@ -358,13 +404,21 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
         (_, true) => true,
         _ if a.yes => true,
         _ => {
-            let c = ["このターミナルで対話する", "API サーバーを動かす"].map(String::from);
-            choose("どう使いますか?", &c)? == 1
+            let c = [
+                pick("Chat in this terminal", "このターミナルで対話する"),
+                pick("Start the API server", "API サーバーを動かす"),
+            ]
+            .map(String::from);
+            choose(pick("How do you want to use it?", "どう使いますか?"), &c)? == 1
         }
     };
     let mut v: Vec<OsString> = vec!["densil".into()];
     if serve {
-        println!("\nOpenAI 互換の API: http://127.0.0.1:{}/v1", a.port);
+        say!(
+            "\nOpenAI-compatible API: http://127.0.0.1:{}/v1",
+            "\nOpenAI 互換の API: http://127.0.0.1:{}/v1",
+            a.port
+        );
         v.extend([
             "serve".into(),
             path.into(),

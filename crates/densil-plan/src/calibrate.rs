@@ -193,18 +193,12 @@ impl Calibration {
             .points
             .iter()
             .min_by(|a, b| far(a).total_cmp(&far(b)))
-            .expect("測定点は 1 つ以上ある")
+            .expect("there is at least one measurement")
     }
 
-    /// 保存先。`DENSIL_CACHE` で変えられる。
     /// 測った値を置くファイル。モデルごとに分ける。
     pub fn path(model: &str) -> Option<PathBuf> {
-        let dir = |k| std::env::var_os(k).map(PathBuf::from);
-        let base = dir("DENSIL_CACHE")
-            .or_else(|| Some(dir("LOCALAPPDATA")?.join("densil")))
-            .or_else(|| Some(dir("XDG_CACHE_HOME")?.join("densil")))
-            .or_else(|| Some(dir("HOME")?.join(".cache").join("densil")))?;
-        Some(base.join(format!("calibration-{model}.json")))
+        Some(folder()?.join(format!("calibration-{model}.json")))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -220,6 +214,15 @@ impl Calibration {
         let c: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         (c.key == key && c.check().is_ok()).then_some(c)
     }
+}
+
+/// 測った値と設定の保存先。`DENSIL_CACHE` で変えられる。
+pub fn folder() -> Option<PathBuf> {
+    let dir = |k| std::env::var_os(k).map(PathBuf::from);
+    dir("DENSIL_CACHE")
+        .or_else(|| Some(dir("LOCALAPPDATA")?.join("densil")))
+        .or_else(|| Some(dir("XDG_CACHE_HOME")?.join("densil")))
+        .or_else(|| Some(dir("HOME")?.join(".cache").join("densil")))
 }
 
 #[cfg(test)]

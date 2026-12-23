@@ -1,7 +1,7 @@
 //! 環境と配置計画の表示。
 
 use crate::open::{Open, start};
-use densil_core::Result;
+use densil_core::{Result, pick, say, tr};
 use densil_plan::{Place, Region, Reserve};
 use densil_sched::{Config, Prepared, Timing};
 
@@ -9,10 +9,10 @@ use densil_sched::{Config, Prepared, Timing};
 pub struct Doctor {
     #[command(flatten)]
     open: Open,
-    /// 同時に進めるリクエストの数
+    /// Requests to run at once
     #[arg(short, long, default_value_t = 1)]
     parallel: u32,
-    /// 実際に読み込んで時間を測り、この PC の係数を保存する
+    /// Load the model, measure this PC's speed and save the result
     #[arg(long)]
     calibrate: bool,
 }
@@ -24,57 +24,82 @@ fn mib(b: u64) -> String {
 pub fn doctor(a: Doctor) -> Result<()> {
     let machine = densil_plan::Machine::detect()?;
     match &machine.gpu {
-        Some(g) => println!(
+        Some(g) => say!(
+            "GPU       {}, VRAM {} ({} available now)",
             "GPU       {}、VRAM {}(いま使えるのは {})",
             g.name,
             mib(g.vram_total),
             mib(g.vram_available)
         ),
-        None => println!("GPU       NVIDIA の GPU が見つかりません"),
+        None => say!(
+            "GPU       no NVIDIA GPU found",
+            "GPU       NVIDIA の GPU が見つかりません"
+        ),
     }
-    println!(
+    say!(
+        "RAM       {} ({} available now)",
         "RAM       {}(いま使えるのは {})",
         mib(machine.ram_total),
         mib(machine.ram_available)
     );
     let r = Reserve::default();
-    println!("余裕枠    VRAM {}、RAM {}", mib(r.vram), mib(r.ram));
+    say!(
+        "Headroom  VRAM {}, RAM {}",
+        "余裕枠    VRAM {}、RAM {}",
+        mib(r.vram),
+        mib(r.ram)
+    );
     let p = Prepared::on(machine, &a.open.model, &a.open.options(a.parallel))?;
     show(&p);
     if a.calibrate {
         let mut r = start(p, Config::default())?;
         let i = r.engine.info()?;
-        println!(
+        say!(
+            "\nCPU {} threads ({}), integrated GPU {}, PCIe {:.1} GB/s",
             "\nCPU {} スレッド({})、内蔵 GPU {}、PCIe {:.1} GB/s",
             i.threads,
             if i.avx_vnni { "AVX-VNNI" } else { "AVX2" },
             if i.igpu.is_empty() {
-                format!("なし({})", i.note)
+                tr!("none ({})", "なし({})", i.note)
             } else {
                 i.igpu
             },
             i.pcie_peak / 1e9
         );
-        println!(
+        say!(
+            "VRAM allocated: {} (planned {})",
             "VRAM の確保 {}(計画 {})",
             mib(i.vram_used),
             mib(r.prepared.plan.vram.total())
         );
-        println!("保存済みの係数による予測:");
+        say!(
+            "Prediction from the saved values:",
+            "保存済みの係数による予測:"
+        );
         timings(&r.verify(&[1, 8, 64])?);
-        println!("測り直した係数による予測:");
+        say!(
+            "Prediction from the new measurements:",
+            "測り直した係数による予測:"
+        );
         timings(&r.calibrate()?);
-        println!("次の起動から、測った係数で配置を決めます");
+        say!(
+            "From the next start, the layers are placed using the new measurements",
+            "次の起動から、測った係数で配置を決めます"
+        );
     }
     Ok(())
 }
 
 fn timings(v: &[Timing]) {
-    println!("  T    予測      実測(最小〜最大)       誤差");
+    say!(
+        "  T    Predicted  Measured (min-max)     Error",
+        "  T    予測      実測(最小〜最大)       誤差"
+    );
     for t in v {
         let [m, lo, hi] = t.measured_s.map(|s| s * 1e3);
         let p = t.predicted_s * 1e3;
-        println!(
+        say!(
+            "  {:<3} {p:6.0} ms {m:6.0} ms ({lo:.0}-{hi:.0})  {:+6.1}%",
             "  {:<3} {p:6.0} ms {m:6.0} ms({lo:.0}〜{hi:.0})  {:+6.1}%",
             t.tokens,
             (p / m - 1.0) * 100.0
@@ -84,80 +109,106 @@ fn timings(v: &[Timing]) {
 
 fn show(p: &Prepared) {
     let (plan, m) = (&p.plan, &p.file.index.model);
-    println!(
+    say!(
+        "\nModel     {} ({} layers, context of {} tokens)",
         "\nモデル    {}({} 層、コンテキスト {} トークン)",
         p.file.index.name,
         m.n_layer(),
         p.shape.context
     );
     let region = match plan.region {
-        Region::AllInVram => "すべて VRAM に常駐",
-        Region::Offload => "FFN の一部を RAM に置く",
-        Region::LowVram => "Attention の一部も RAM に置く",
+        Region::AllInVram => pick("everything stays in VRAM", "すべて VRAM に常駐"),
+        Region::Offload => pick("part of the FFN is in RAM", "FFN の一部を RAM に置く"),
+        Region::LowVram => pick(
+            "part of attention is in RAM too",
+            "Attention の一部も RAM に置く",
+        ),
     };
-    println!(
+    say!(
+        "Placement {region} (ρ = {:.2}, ρ_tier2 = {:.2})",
         "配置      {region}(ρ = {:.2}、ρ_tier2 = {:.2})",
-        plan.rho, plan.rho_tier2
+        plan.rho,
+        plan.rho_tier2
     );
     let v = &plan.vram;
     println!("VRAM      {} / {}", mib(v.total()), mib(plan.budget.vram));
-    println!(
+    say!(
+        "  Tier 0  KV cache and working memory {}, transfers {}",
         "  Tier 0  KV と作業領域 {}、転送用 {}",
         mib(v.kv_and_work),
         mib(v.ring)
     );
-    println!("  Tier 1  ドラフター {}", mib(v.draft));
-    println!("  Tier 2  Attention と出力ヘッド {}", mib(v.tier2));
-    println!(
+    say!(
+        "  Tier 1  drafter {}",
+        "  Tier 1  ドラフター {}",
+        mib(v.draft)
+    );
+    say!(
+        "  Tier 2  attention and output head {}",
+        "  Tier 2  Attention と出力ヘッド {}",
+        mib(v.tier2)
+    );
+    say!(
+        "  Tier 3  FFN layers that stay in VRAM: {} ({})",
         "  Tier 3  常駐する FFN {} 層 {}",
         plan.count(Place::Resident),
         mib(v.tier3)
     );
     let ram = &plan.ram;
     println!("RAM       {} / {}", mib(ram.total()), mib(plan.budget.ram));
-    println!(
+    say!(
+        "  FFN layers to stream: {} ({}, pinned memory)",
         "  転送する FFN {} 層 {}(固定メモリ)",
         plan.count(Place::Streamed),
         mib(ram.pinned)
     );
-    println!(
+    say!(
+        "  FFN layers for the CPU and integrated GPU: {} ({})",
         "  CPU と内蔵 GPU の FFN {} 層 {}",
         plan.count(Place::Ram),
         mib(ram.shared)
     );
     if ram.attn > 0 {
-        println!(
+        say!(
+            "  attention layers to stream: {} ({}, pinned memory)",
             "  転送する Attention {} 層 {}(固定メモリ)",
             plan.attn_in_ram(),
             mib(ram.attn)
         );
     }
     if ram.states > 0 {
-        println!(
+        say!(
+            "  saved linear attention states: {} ({})",
             "  使い回す線形 Attention の状態 {} 個 {}",
             plan.saved_states,
             mib(ram.states)
         );
     }
-    println!("  入力の埋め込みと候補選択表 {}", mib(ram.embedding));
+    say!(
+        "  input embeddings and candidate table {}",
+        "  入力の埋め込みと候補選択表 {}",
+        mib(ram.embedding)
+    );
     let s = &p.shape;
-    println!(
+    say!(
+        "KV        requests at once: {}, up to {} tokens in total ({} global and {} local blocks)",
         "KV        同時 {} 件、合計 {} トークンまで(グローバル {}、ローカル {} ブロック)",
         s.sequences,
         s.global_blocks * 256,
         s.global_blocks,
         s.local_blocks
     );
-    println!(
+    say!(
+        "Estimate  {:.0} ms for a step of one token ({})",
         "予測      1 トークンのステップ {:.0} ms({}係数)",
         plan.predicted.step_s * 1e3,
         if p.calibrated {
-            "この PC で測った"
+            pick("measured on this PC", "この PC で測った")
         } else {
-            "未較正の"
+            pick("standard values, not measured yet", "未較正の")
         }
     );
     for n in &plan.notes {
-        println!("注意      {n}");
+        say!("Note      {n}", "注意      {n}");
     }
 }
