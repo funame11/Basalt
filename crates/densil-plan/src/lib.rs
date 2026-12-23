@@ -5,8 +5,10 @@ pub mod cost;
 pub mod layout;
 pub mod machine;
 pub mod plan;
+pub mod timeline;
 
 pub use calibrate::{Calibration, Sample};
-pub use layout::{Shape, Sizes};
+pub use layout::{Ffn, Load, Shape, Sizes};
 pub use machine::{Budget, Machine, Reserve};
 pub use plan::{Place, Plan, Region, Request, plan};
+pub use timeline::Step;

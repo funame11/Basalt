@@ -290,6 +290,8 @@ The engine does not rely on measurements at startup alone. Each step updates the
 
 - The best number of streamed layers depends on T: 3–9 at T = 1, 11 at T = 8, and 16 (the pinned-memory limit) at T = 14 and above.
 - At T = 8 and below, RAM bandwidth is the limit, and since transfers also read RAM, the RAM side slows down accordingly. The cost model expresses this as a coefficient: how many GB of RAM-side work are lost per GB sent.
+- There is room for only two streamed layers at a time, so when streamed layers come in a row the GPU waits, even if all the transfers would fit in the step. The cost model follows the layers in order and counts these waits.
+- When layers differ in size, favoring those that save the most work per byte of VRAM bunches the roles together and adds waits. The planner therefore starts from mixtures of that order and even spacing, then tries 40,000 placements by simulated annealing. The random sequence is fixed, so the same conditions always give the same plan.
 - Changing roles throws away two prefetched layers. So a change is made only once the time lost by not changing adds up to more than that cost (about 40 ms).
 
 ### 6.10 Models with linear attention (Qwen3.8)

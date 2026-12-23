@@ -1,4 +1,4 @@
-//! 転送する層の数を 1 つずつ変えて測り、自動調整の結果と比べる。
+//! 転送する層の数を 1 つずつ変えて測り、自動調整の結果と比べる。括弧の中は予測。
 //!
 //! `cargo run --release -p densil-sched --example sweep -- <model.dnst> [T=1,8,16] [ctx=2048] [vram=MiB] [no-draft] [auto] [heat=秒]`
 //!
@@ -61,14 +61,16 @@ fn main() -> Result<()> {
     for &t in &sizes {
         let mut best = (0, f64::MAX);
         print!("T = {t:<3}");
-        for k in (2..=most * u32::from(manual)).step_by(if t > 16 { 2 } else { 1 }) {
+        for k in (0..=most * u32::from(manual)).step_by(if t > 16 { 2 } else { 1 }) {
             let v = r.prepared.plan.rebalanced(k);
+            let p = &r.prepared;
+            let guess = p.plan.step(&p.sizes, &p.calibration, &v, t.into()).step_s;
             place(&mut r, &v)?;
             r.time_once(t)?;
             r.time_once(t)?;
             let v = (0..5).map(|_| r.time_once(t)).collect::<Result<_>>()?;
             let m = median(v);
-            print!(" {k}:{:.0}", m * 1e3);
+            print!(" {k}:{:.0}({:.0})", m * 1e3, guess * 1e3);
             if m < best.1 {
                 best = (k, m);
             }

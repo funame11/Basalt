@@ -6,22 +6,22 @@
 use densil_core::Result;
 use densil_engine::Stats;
 use densil_plan::calibrate::gpu_ffn_s;
-use densil_plan::{Calibration, Place, Plan, Sizes};
+use densil_plan::{Calibration, Place, Plan, Sizes, Step};
 
 /// 担当を変えると、先読みした重みを捨てて送り直す。そのために失う秒数。
 const SWITCH_S: f64 = 0.04;
 /// 1 回の実測を係数に反映する割合。
 const RATE: f64 = 0.15;
+/// ステップのうち、転送していた時間がこの割合を超えたら、転送が律速と見なす。
+const BUSY: f64 = 0.85;
 
 pub struct Tuner {
     /// 実測で更新する係数。
     live: Calibration,
     plan: Plan,
-    /// 1 層の重み。送るときと、RAM 側で計算するとき。
-    ffn: f64,
-    ffn_ram: f64,
-    /// 毎ステップ必ず送る量(Attention)。
-    always: f64,
+    sizes: Sizes,
+    /// 転送する層の数ごとの担当。
+    options: Vec<Vec<Place>>,
     /// 固定する場合の、転送する層の数。
     fixed: Option<u32>,
     streamed: u32,
@@ -35,18 +35,19 @@ pub struct Tuner {
 
 impl Tuner {
     pub fn new(c: &Calibration, plan: &Plan, s: &Sizes, fixed: Option<u32>) -> Self {
-        Self {
+        let mut t = Self {
             live: c.clone(),
             plan: plan.clone(),
-            ffn: s.ffn_layer as f64,
-            ffn_ram: s.ffn_ram as f64,
-            always: plan.ram.attn as f64,
+            sizes: s.clone(),
+            options: Vec::new(),
             fixed,
             streamed: plan.count(Place::Streamed),
             evicted: 0,
             regret: 0.0,
             changes: 0,
-        }
+        };
+        t.evict(0);
+        t
     }
 
     pub fn streamed(&self) -> u32 {
@@ -58,7 +59,11 @@ impl Tuner {
 
     /// いまの担当。
     pub fn places(&self) -> Vec<Place> {
-        let mut v = self.plan.rebalanced(self.streamed);
+        self.option(self.streamed).to_vec()
+    }
+
+    fn with_streamed(&self, streamed: u32) -> Vec<Place> {
+        let mut v = self.plan.rebalanced(streamed);
         let resident = (0..v.len()).filter(|&l| self.plan.layers[l] == Place::Resident);
         let out: Vec<_> = resident.take(self.evicted as usize).collect();
         out.into_iter().for_each(|l| v[l] = Place::Ram);
@@ -68,37 +73,32 @@ impl Tuner {
     /// VRAM から外す層の数を決める。
     pub fn evict(&mut self, layers: u32) {
         self.evicted = layers;
+        let all = 0..=self.most();
+        self.options = all.map(|k| self.with_streamed(k)).collect();
+    }
+
+    /// 外している層を VRAM に戻すのに要る量。
+    pub fn evicted_bytes(&self) -> u64 {
+        let now = self.places();
+        let gone = (0..now.len())
+            .filter(|&l| self.plan.layers[l] == Place::Resident && now[l] != Place::Resident);
+        gone.map(|l| self.sizes.ffn[l].native).sum()
     }
 
     fn most(&self) -> u32 {
         self.plan.movable.iter().filter(|&&m| m).count() as u32
     }
 
-    /// GPU が FFN を計算する層の数。
-    fn gpu_layers(&self, streamed: u32) -> u32 {
-        self.plan.count(Place::Resident) - self.evicted + streamed
+    fn option(&self, streamed: u32) -> &[Place] {
+        &self.options[streamed.min(self.most()) as usize]
     }
 
-    /// (RAM 側の計算が終わるまでの秒数、転送が終わるまでの秒数)
-    fn parts(&self, streamed: u32, t: f64) -> (f64, f64) {
-        let p = self.live.at(t);
-        let layers = self.plan.layers.len() as u32;
-        let gpu = self.gpu_layers(streamed);
-        let sent = f64::from(streamed) * self.ffn + self.always;
-        let ram = f64::from(layers - gpu) * self.ffn_ram;
-        let ram = match layers - gpu {
-            0 => 0.0,
-            _ => (ram + p.drag * sent) / (p.ram_side * 1e9),
-        };
-        (
-            ram + p.serial_s + f64::from(gpu) * gpu_ffn_s(t),
-            sent / (p.pcie * 1e9),
-        )
+    fn step(&self, c: &Calibration, streamed: u32, t: f64) -> Step {
+        self.plan.step(&self.sizes, c, self.option(streamed), t)
     }
 
     fn time(&self, streamed: u32, t: f64) -> f64 {
-        let (compute, copy) = self.parts(streamed, t);
-        compute.max(copy)
+        self.step(&self.live, streamed, t).step_s
     }
 
     /// T トークンのステップで最も速い、転送する層の数。
@@ -148,28 +148,35 @@ impl Tuner {
         }
         let p = self.live.at(t);
         let gb = |b: u64, ns: u64| b as f64 / ns.max(1) as f64;
-        let (compute, copy) = self.parts(self.streamed, t);
-        let bound = copy > compute;
+        let load = self.sizes.load(self.option(self.streamed));
+        let sent = (load.sent + self.plan.ram.attn) as f64;
+        let copy_s = match s.copy_ns {
+            0 => sent / (p.pcie * 1e9),
+            ns => sec(ns),
+        };
+        let bound = copy_s > BUSY * step;
         // 他のアプリなどによる一時的な遅れに引きずられないよう、1 回の影響を抑える
         let ratio = |new: f64, old: f64| (new / old).clamp(0.5, 2.0);
-        let sent = f64::from(self.streamed) * self.ffn + self.always;
         let ram = match s.ram_bytes {
             0 => 1.0,
             b => ratio(gb(b + (p.drag * sent) as u64, s.ram_ns), p.ram_side),
         };
-        // 転送が律速なら、すき間も含めた実効の帯域が分かる
-        let pcie = if sent == 0.0 {
-            1.0
-        } else if bound {
-            ratio(sent / step / 1e9, p.pcie)
-        } else {
-            // 律速でなければ、少なくともこれだけは出ている
-            ratio(sent / step / 1e9, p.pcie).max(1.0)
+        // 転送していた時間だけで割るので、転送が律速でなくても分かる
+        let pcie = match s.copy_ns {
+            0 => 1.0,
+            ns => ratio(gb(s.copy_bytes, ns), p.pcie),
         };
-        let gpu = self.gpu_layers(self.streamed);
-        let rest = (step - sec(s.ram_ns) - f64::from(gpu) * gpu_ffn_s(t)).max(1e-3);
-        // 転送待ちが混ざっていれば、直列時間はこれより短いことしか分からない
-        let serial = match ratio(rest, p.serial_s) {
+        let known = sec(s.ram_ns) + f64::from(load.gpu) * gpu_ffn_s(t);
+        let rest = if bound {
+            // 転送待ちが長すぎて、直列時間は隠れている。GPU が計算していた時間には、待ちを含まない
+            match s.gpu_busy_ns {
+                0 => step - known,
+                busy => (sec(busy) + sec(s.ram_ns)).min(step) - known,
+            }
+        } else {
+            step - known - self.step(&self.live, self.streamed, t).wait_s
+        };
+        let serial = match ratio(rest.max(1e-3), p.serial_s) {
             r if bound => r.min(1.0),
             r => r,
         };
@@ -186,17 +193,20 @@ impl Tuner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use densil_plan::{Budget, Request, Sizes, plan};
+    use densil_plan::{Budget, Ffn, Request, Sizes, plan};
 
     const FFN: u64 = 207_000_000;
 
     fn setup(c: &Calibration) -> (Plan, Sizes) {
         let s = Sizes {
-            n_layer: 52,
-            ffn_layer: FFN,
-            ffn_ram: FFN,
-            ffn_backed: FFN,
-            ffn_total: 52 * FFN,
+            ffn: vec![
+                Ffn {
+                    native: FFN,
+                    ram: FFN,
+                    same: true
+                };
+                52
+            ],
             attn_layer: 44_000_000,
             attn_total: 52 * 44_000_000,
             head: 699_000_000,
@@ -220,15 +230,19 @@ mod tests {
 
     /// 真の係数で動く機械の、1 ステップ分の実測。
     fn run(truth: &Tuner, t: usize) -> Stats {
-        let (compute, copy) = truth.parts(truth.streamed, t as f64);
+        let time = truth.step(&truth.live, truth.streamed, t as f64);
         let p = truth.live.at(t as f64);
-        let ram = truth.places().iter().filter(|&&p| p == Place::Ram).count() as u64 * FFN;
+        let load = truth.sizes.load(&truth.places());
+        let gpu = p.serial_s + f64::from(load.gpu) * gpu_ffn_s(t as f64);
+        let ns = |s: f64| (s * 1e9) as u64;
         Stats {
             steps: 1,
-            step_ns: (compute.max(copy) * 1e9) as u64,
-            ram_ns: ((ram as f64 + p.drag * f64::from(truth.streamed) * FFN as f64) / p.ram_side)
-                as u64,
-            ram_bytes: ram,
+            step_ns: ns(time.step_s),
+            ram_ns: ns(time.step_s - time.wait_s - gpu),
+            ram_bytes: load.ram,
+            copy_ns: ns(time.copy_s),
+            copy_bytes: load.sent,
+            gpu_busy_ns: ns(gpu),
             ..Stats::default()
         }
     }
@@ -264,6 +278,31 @@ mod tests {
             assert!(mean > 0.95, "発熱後 {hot}: 最良の {mean:.3}");
         }
         assert!(tuner.changes < 80, "切り替えが多すぎる: {}", tuner.changes);
+    }
+
+    /// 転送待ちの混ざった補正値から始めても、転送しすぎる配置から抜け出す。
+    #[test]
+    fn recovers_from_a_wrong_calibration() {
+        let truth = Calibration::default();
+        let mut wrong = truth.clone();
+        for q in &mut wrong.points {
+            (q.serial_s, q.drag) = (0.4, 0.0);
+        }
+        let (p, s) = setup(&wrong);
+        let mut truth = Tuner::new(&truth, &p, &s, None);
+        for t in [1, 8] {
+            let mut tuner = Tuner::new(&wrong, &p, &s, None);
+            tuner.streamed = tuner.best(t as f64);
+            let best = truth.time(truth.best(t as f64), t as f64);
+            assert!(truth.time(tuner.streamed, t as f64) > 1.2 * best);
+            for _ in 0..60 {
+                tuner.choose(t);
+                truth.streamed = tuner.streamed;
+                tuner.observe(t, &run(&truth, t)).unwrap();
+            }
+            let now = truth.time(tuner.streamed, t as f64);
+            assert!(now < 1.05 * best, "T = {t}: {now:.3} / {best:.3}");
+        }
     }
 
     #[test]

@@ -123,7 +123,8 @@ fn finish(
                     Encoding::Q80 | Encoding::F16 | Encoding::Bf16 if kind.is_matrix() => {
                         Encoding::Q4K
                     }
-                    Encoding::Q80 | Encoding::F16 => Encoding::Bf16,
+                    // 行列積に使わない重みは、BF16 か F32 で置く
+                    e if !kind.is_matrix() && e != Encoding::F32 => Encoding::Bf16,
                     e => e,
                 };
                 let all = Rows { t, rows: 0..t.rows };

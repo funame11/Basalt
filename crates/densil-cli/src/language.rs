@@ -204,8 +204,8 @@ const HELP: &[(&str, &str)] = &[
         "一緒に入れる DFlash-2 ドラフターの GGUF ファイル",
     ),
     (
-        "Precision of SafeTensors matrices (q4_k or q6_k). 4-bit and 6-bit GGUF files keep theirs",
-        "SafeTensors の行列の精度(q4_k か q6_k)。4 bit と 6 bit の GGUF は元の精度を保つ",
+        "Precision of SafeTensors matrices (q4_k or q6_k). Quantized GGUF matrices keep theirs",
+        "SafeTensors の行列の精度(q4_k か q6_k)。量子化済みの GGUF は元の精度を保つ",
     ),
     (
         "Precision of the SafeTensors output head (q4_k or q6_k)",

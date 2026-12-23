@@ -140,7 +140,7 @@ impl Calibration {
 
     /// 転送が少ない配置と多い配置の実測から、係数を求める。実測がない分は、元の値を残す。
     ///
-    /// 転送が律速の測定では、転送待ちが直列時間に混ざる。多いほうでも、律速にならない範囲で測ること。
+    /// 転送待ちは、直列時間に混ざる。多いほうでも、転送が律速にならない範囲で測ること。
     pub fn measured(key: String, samples: &[(f64, [Sample; 2])], base: &Self) -> Result<Self> {
         let mut points = Vec::new();
         for (tokens, both) in samples {
@@ -178,7 +178,8 @@ impl Calibration {
                     t => (a.copy_bytes + b.copy_bytes) as f64 / 1e9 / t,
                 },
                 drag,
-                serial_s: ((serial[0] + serial[1]) / 2.0).max(1e-4),
+                // 転送待ちは時間を延ばすだけなので、短いほうが実際に近い
+                serial_s: serial[0].min(serial[1]).max(1e-4),
             });
         }
         points.sort_by(|a, b| a.tokens.total_cmp(&b.tokens));
