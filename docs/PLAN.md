@@ -446,12 +446,11 @@ Criteria common to all tasks:
 - [ ] **P3-16** Check stability over a long time [on hold until the owner says so]
   - Depends on: P3-02, P3-05, P3-06, P3-07, P3-09, P3-16a, P3-19
   - Done when: 8 hours on Windows mixing simultaneous load, memory pressure, disconnects and no drafter show no crashes, leaks or sudden slowdowns from WDDM moving memory. The same test runs on Linux if available
-- [ ] **P3-17** Prepare user documentation and licensing
-  - Depends on: P3-16
+- [x] **P3-17** Prepare user documentation and licensing
+  - Depends on: P3-16a
   - Done when: one command installs Densil, and `densil launch` alone goes from download to using the API. The README is short, with details in separate documents. Performance tables include unfavorable conditions. There is a list of third-party licenses
-  - Progress: the documentation (English and Japanese) and the MIT license are done. Publishing the first release remains
 - [ ] **P3-18** Final acceptance check
-  - Depends on: P3-17
+  - Depends on: P3-16, P3-17
   - Done when: every item in section 6 has a result or a reason for missing it. The final benchmarks are measured again
 
 ## 6. Acceptance criteria and the specification
@@ -502,6 +501,7 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-23 **P3-17 done.** Densil has a logo, and its messages, `--help` and API errors are in English by default. `densil lang ja` or `DENSIL_LANG=ja` switches them to Japanese. The engine follows the same setting through `densil_set_language` (ABI v5). The first release is v0.1.0. Depending on P3-16 was dropped: the 8-hour test is on hold, so P3-18 waits for it instead.
 - 2026-12-23 **Renamed from Basalt to Densil (the owner's decision).** This covers the command, crates, C ABI, environment variables, metrics and data folders. The first 8 bytes of `.dnst` changed from `BSLTDNST` to `DNSLDNST`, so files converted earlier need converting again. The license is MIT. The documentation is now in English, with a Japanese version in `docs/ja/`.
 - 2026-12-23 **P3-16a done.** For Qwen3.8 27B, KL from the original GGUF is 0.0138 (0.0131 for llama.cpp at the same precision). Token sequences matched with simultaneous requests, speculation, shared prefixes, moving layers and cancellation. Conversation, JSON Schema and tool calls passed with the official client. One request averages 13.8 tok/s, 1.95 times llama.cpp at the same precision. Only one request without speculation loses, at 0.94 times. The Llama family and Qwen3 stay marked as not tested with real models.
 - 2026-12-23 Found and fixed with the real model: control tokens with shifted numbers (empty replies), reasoning started before JSON when the input had already closed it, 2 ms per mask during reasoning, slow conversion (671 to 100 seconds), and the drafter dropping out at the server's default number of simultaneous requests.

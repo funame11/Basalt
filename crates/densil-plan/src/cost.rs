@@ -8,6 +8,7 @@
 //! 1 ステップ = max(転送量 / PCIe 帯域, RAM 側の量 / RAM 側の帯域 + 直列時間)
 //! ```
 
+use densil_core::pick;
 /// ある T(1 回にまとめて計算するトークン数)で測った帯域。単位は GB/s。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rates {
@@ -52,9 +53,9 @@ pub enum CostError {
 impl std::fmt::Display for CostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::InvalidProfile => "帯域の測定点が不正です(1 点以上、T の昇順、正の値が必要)",
+            Self::InvalidProfile => pick("invalid bandwidth measurements (needs at least one, in ascending order of T, all positive)", "帯域の測定点が不正です(1 点以上、T の昇順、正の値が必要)"),
             Self::InvalidWorkload => {
-                "予測の条件が不正です(量と時間は 0 以上、効率は 0 より大きく 1 以下)"
+                pick("invalid conditions for the prediction (amounts and times must be 0 or more, efficiency above 0 and at most 1)", "予測の条件が不正です(量と時間は 0 以上、効率は 0 より大きく 1 以下)")
             }
         })
     }

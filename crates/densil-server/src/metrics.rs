@@ -1,7 +1,7 @@
 //! 計測値。Prometheus のテキスト形式で返す。
 
 use crate::worker::stop_name;
-use densil_core::Result;
+use densil_core::{Result, pick};
 use densil_engine::{Backend, Stats};
 use densil_plan::Place;
 use densil_sched::pressure::Level;
@@ -136,11 +136,11 @@ impl Default for Metrics {
 }
 
 fn head(out: &mut String, name: &str, kind: &str, help: &str) {
-    writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}").expect("String への書き込み");
+    writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}").expect("writing to a String");
 }
 
 fn line(out: &mut String, name: &str, v: f64) {
-    writeln!(out, "{name} {v}").expect("String への書き込み");
+    writeln!(out, "{name} {v}").expect("writing to a String");
 }
 
 impl Metrics {
@@ -192,43 +192,62 @@ impl Metrics {
         for (name, help, v) in [
             (
                 "densil_generated_tokens_total",
-                "生成したトークン",
+                pick("Tokens generated", "生成したトークン"),
                 c.generated,
             ),
             (
                 "densil_prompt_tokens_total",
-                "終わったリクエストの入力トークン",
+                pick(
+                    "Input tokens of finished requests",
+                    "終わったリクエストの入力トークン",
+                ),
                 m.prompt,
             ),
             (
                 "densil_reused_tokens_total",
-                "そのうち、以前の計算を使い回した分",
+                pick(
+                    "Input tokens reused from earlier computation",
+                    "そのうち、以前の計算を使い回した分",
+                ),
                 m.reused,
             ),
             (
                 "densil_computed_tokens_total",
-                "計算したトークン。候補と入力を含む",
+                pick(
+                    "Tokens computed, including candidates and input",
+                    "計算したトークン。候補と入力を含む",
+                ),
                 c.computed,
             ),
             (
                 "densil_draft_tokens_total",
-                "投機で確かめた候補",
+                pick(
+                    "Candidates checked through speculation",
+                    "投機で確かめた候補",
+                ),
                 c.proposed,
             ),
             (
                 "densil_draft_accepted_tokens_total",
-                "そのうち当たった候補",
+                pick("Candidates that were accepted", "そのうち当たった候補"),
                 c.accepted,
             ),
             (
                 "densil_preempted_total",
-                "メモリの逼迫で中断したリクエスト",
+                pick(
+                    "Requests paused because memory was short",
+                    "メモリの逼迫で中断したリクエスト",
+                ),
                 c.preempted,
             ),
-            ("densil_steps_total", "計算したステップ", new.stats.steps),
+            (
+                "densil_steps_total",
+                pick("Steps computed", "計算したステップ"),
+                new.stats.steps,
+            ),
             (
                 "densil_refused_total",
-                "受け付けられなかったリクエスト",
+                pick("Requests refused", "受け付けられなかったリクエスト"),
                 m.refused,
             ),
         ] {
@@ -237,7 +256,10 @@ impl Metrics {
         one(
             "densil_mask_seconds_total",
             "counter",
-            "出力の制約のためのマスクの計算",
+            pick(
+                "Time spent computing masks for output constraints",
+                "出力の制約のためのマスクの計算",
+            ),
             c.mask_ns as f64 / 1e9,
         );
         // 直近の平均。止まっている間は 0
@@ -258,57 +280,81 @@ impl Metrics {
         for (name, help, v) in [
             (
                 "densil_tokens_per_second",
-                "直近 10 秒の生成速度の合計",
+                pick(
+                    "Total generation speed over the last 10 seconds",
+                    "直近 10 秒の生成速度の合計",
+                ),
                 live(ratio(made as f64, wall)),
             ),
             (
                 "densil_accepted_length",
-                "直近の、1 ステップで進んだトークン数",
+                pick(
+                    "Tokens advanced per step, recently",
+                    "直近の、1 ステップで進んだトークン数",
+                ),
                 ratio(made as f64, turns as f64),
             ),
             (
                 "densil_step_seconds",
-                "直近の、1 ステップの時間",
+                pick("Time per step, recently", "直近の、1 ステップの時間"),
                 ratio(s.step_ns as f64 / 1e9, s.steps as f64),
             ),
             (
                 "densil_pcie_utilization_ratio",
-                "PCIe の実効利用率(計算中)",
+                pick(
+                    "Effective PCIe utilization while computing",
+                    "PCIe の実効利用率(計算中)",
+                ),
                 s.pcie_utilization(new.pcie_peak),
             ),
             (
                 "densil_gpu_utilization_ratio",
-                "GPU が計算していた時間の割合(計算中)",
+                pick(
+                    "Share of time the GPU was busy while computing",
+                    "GPU が計算していた時間の割合(計算中)",
+                ),
                 s.gpu_utilization(),
             ),
             (
                 "densil_tier3_hit_ratio",
-                "FFN のうち、VRAM に常駐する層で済んだ割合",
+                pick(
+                    "Share of FFN work done by layers that stay in VRAM",
+                    "FFN のうち、VRAM に常駐する層で済んだ割合",
+                ),
                 s.tier3_hit_rate(),
             ),
             (
                 "densil_busy_ratio",
-                "直近の、計算していた時間の割合",
+                pick(
+                    "Share of time spent computing, recently",
+                    "直近の、計算していた時間の割合",
+                ),
                 live(ratio(ran, wall).min(1.0)),
             ),
             (
                 "densil_rho",
-                "毎ステップ読む重みのうち、VRAM に置いた割合",
+                pick(
+                    "Share of the weights read every step that is in VRAM",
+                    "毎ステップ読む重みのうち、VRAM に置いた割合",
+                ),
                 new.rho,
             ),
             (
                 "densil_requests_active",
-                "進行中のリクエスト",
+                pick("Requests running", "進行中のリクエスト"),
                 new.active as f64,
             ),
             (
                 "densil_requests_waiting",
-                "待っているリクエスト",
+                pick("Requests waiting", "待っているリクエスト"),
                 new.waiting as f64,
             ),
             (
                 "densil_pressure_level",
-                "メモリの逼迫による縮退の段階(0〜4)",
+                pick(
+                    "How far Densil has scaled back because memory is short (0-4)",
+                    "メモリの逼迫による縮退の段階(0〜4)",
+                ),
                 f64::from(new.level as u8),
             ),
         ] {
@@ -327,7 +373,7 @@ impl Metrics {
         many(
             "densil_tier_bytes",
             "gauge",
-            "Tier ごとの VRAM",
+            pick("VRAM per tier", "Tier ごとの VRAM"),
             "tier",
             &tiers,
         );
@@ -338,7 +384,7 @@ impl Metrics {
         many(
             "densil_ffn_layers",
             "gauge",
-            "FFN の担当ごとの層の数",
+            pick("FFN layers by where they run", "FFN の担当ごとの層の数"),
             "place",
             &layers,
         );
@@ -351,14 +397,14 @@ impl Metrics {
         many(
             "densil_kv_blocks_used",
             "gauge",
-            "使用中の KV のブロック",
+            pick("KV blocks in use", "使用中の KV のブロック"),
             "kind",
             &kv(|k| k.0),
         );
         many(
             "densil_kv_blocks",
             "gauge",
-            "KV のブロックの総数",
+            pick("KV blocks in total", "KV のブロックの総数"),
             "kind",
             &kv(|k| k.1),
         );
@@ -372,16 +418,23 @@ impl Metrics {
         many(
             "densil_requests_total",
             "counter",
-            "終わったリクエスト",
+            pick("Finished requests", "終わったリクエスト"),
             "outcome",
             &done,
         );
         m.ttft.write(
             "densil_ttft_seconds",
-            "受け付けてから最初のトークンまで",
+            pick(
+                "Time from accepting a request to its first token",
+                "受け付けてから最初のトークンまで",
+            ),
             out,
         );
-        m.itl.write("densil_itl_seconds", "トークンの間隔", out);
+        m.itl.write(
+            "densil_itl_seconds",
+            pick("Time between tokens", "トークンの間隔"),
+            out,
+        );
         o
     }
 }

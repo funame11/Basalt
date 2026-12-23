@@ -5,8 +5,9 @@ use crate::{
     Backend, Commit, Draft, DraftLimits, Interrupt, Lattice, LayerTime, Limits, NONE, Output,
     SeqView, Stats, Step, StepResult, Ticket, check, check_commit, check_states,
 };
+use densil_core::lang::{self, Lang};
 use densil_core::{
-    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, Structure, TensorRole,
+    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, Structure, TensorRole, pick, tr,
 };
 use densil_format::dnst::{Dnst, Entry};
 use std::ffi::{CStr, c_char, c_void};
@@ -124,8 +125,9 @@ fn find() -> Result<PathBuf> {
         .chain([dev])
         .find(|p| p.is_file())
         .ok_or_else(|| {
-            Error::unsupported(format!(
-                "計算エンジン {LIB} が見つかりません。tools\\engine.ps1 でビルドするか、環境変数 DENSIL_ENGINE で場所を指定してください"
+            Error::unsupported(tr!(
+                "compute engine {LIB} not found. Install Densil again. If you built it yourself, run tools\\engine.ps1, or set DENSIL_ENGINE to its location",
+                "計算エンジン {LIB} が見つかりません。tools\\engine.ps1 でビルドするか、環境変数 DENSIL_ENGINE で場所を指定してください",
             ))
         })
 }
@@ -163,7 +165,8 @@ fn text(s: &[c_char]) -> String {
 fn open() -> Result<(libloading::Library, Api)> {
     let path = find()?;
     let err = |e: libloading::Error| {
-        Error::unsupported(format!(
+        Error::unsupported(tr!(
+            "could not load the compute engine {} ({e}). Check your NVIDIA driver",
             "計算エンジン {} を読み込めません({e})。NVIDIA のドライバを確認してください",
             path.display()
         ))
@@ -176,13 +179,15 @@ fn open() -> Result<(libloading::Library, Api)> {
             .map_err(err)?;
         let got = version();
         if got != ffi::ABI_VERSION {
-            return Err(Error::unsupported(format!(
+            return Err(Error::unsupported(tr!(
+                "the compute engine has a different ABI version ({} needed, but {} has {got}). Build it again",
                 "計算エンジンの ABI の版が違います(必要 {}、{} は {got})。ビルドし直してください",
                 ffi::ABI_VERSION,
                 path.display()
             )));
         }
         let api = Api::load(&lib).map_err(err)?;
+        (api.set_language)((lang::get() == Lang::Japanese).into());
         Ok((lib, api))
     }
 }
@@ -193,24 +198,27 @@ impl Native {
         let m = &d.index.model;
         let draft = d.index.draft.as_ref().filter(|_| c.draft);
         let draft_encoding = match draft {
-            Some(d) => Some(
-                d.encoding()
-                    .ok_or_else(|| Error::unsupported("行列の形式がそろっていないドラフター"))?,
-            ),
+            Some(d) => Some(d.encoding().ok_or_else(|| {
+                Error::unsupported(pick(
+                    "a drafter whose matrices have different formats",
+                    "行列の形式がそろっていないドラフター",
+                ))
+            })?),
             None => None,
         };
         let drafter = draft.map(|d| &d.config).zip(draft_encoding);
         let mut n = Self::create(m, drafter, c, d.index.encodings())?;
         for t in &d.index.tensors {
             let role = TensorRole::parse(&t.name)
-                .ok_or_else(|| Error::unsupported(format!("テンソル {}", t.name)))?;
+                .ok_or_else(|| Error::unsupported(tr!("tensor {}", "テンソル {}", t.name)))?;
             let id = (role.kind as u32, role.layer, false);
             n.tensor(id, t, |b| d.read_into(&t.name, &t.blob, b))?;
             progress(t.blob.len);
         }
         for t in draft.iter().flat_map(|d| &d.tensors) {
-            let (kind, layer) = DraftKind::parse(&t.name)
-                .ok_or_else(|| Error::unsupported(format!("ドラフターのテンソル {}", t.name)))?;
+            let (kind, layer) = DraftKind::parse(&t.name).ok_or_else(|| {
+                Error::unsupported(tr!("drafter tensor {}", "ドラフターのテンソル {}", t.name))
+            })?;
             let id = (kind as u32, layer, true);
             n.tensor(id, t, |b| d.read_into(&t.name, &t.blob, b))?;
             progress(t.blob.len);
@@ -228,7 +236,10 @@ impl Native {
     ) -> Result<Self> {
         let n = m.layers.len();
         if [c.places.len(), c.copies.len(), c.attn_streamed.len()] != [n; 3] {
-            return Err(Error::invalid("担当の数が層数と一致しません"));
+            return Err(Error::invalid(pick(
+                "the number of placements does not match the number of layers",
+                "担当の数が層数と一致しません",
+            )));
         }
         let (lib, api) = open()?;
         let (states, saved_states) = match m.linear {
@@ -351,7 +362,10 @@ impl Native {
         Err(match s {
             ffi::UNSUPPORTED => Error::Unsupported(m),
             ffi::CANCELLED => Error::Cancelled,
-            ffi::NO_MEMORY => Error::Engine(format!("メモリを確保できません: {m}")),
+            ffi::NO_MEMORY => Error::Engine(tr!(
+                "could not allocate memory: {m}",
+                "メモリを確保できません: {m}"
+            )),
             _ => Error::Engine(m),
         })
     }
@@ -363,7 +377,8 @@ impl Native {
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<()> {
         let encoding = abi_encoding(t.encoding).ok_or_else(|| {
-            Error::unsupported(format!(
+            Error::unsupported(tr!(
+                "{} in format {} (only {}, Q4_K and Q6_K can be computed)",
                 "{} の形式 {}(計算できるのは {}、Q4_K、Q6_K だけです)",
                 t.name,
                 t.encoding.name(),
@@ -445,7 +460,10 @@ impl Backend for Native {
 
     fn submit(&mut self, step: &Step) -> Result<Ticket> {
         if self.pending.is_some() {
-            return Err(Error::invalid("前のステップが終わっていません"));
+            return Err(Error::invalid(pick(
+                "the previous step has not finished",
+                "前のステップが終わっていません",
+            )));
         }
         check(step, self.limits)?;
         let seqs: Vec<_> = step.seqs.iter().map(seq).collect();
@@ -486,10 +504,16 @@ impl Backend for Native {
 
     fn wait(&mut self, ticket: Ticket) -> Result<StepResult> {
         let Some(p) = self.pending.filter(|p| p.ticket == ticket) else {
-            return Err(Error::invalid("投入していないステップの番号"));
+            return Err(Error::invalid(pick(
+                "number of a step that was not submitted",
+                "投入していないステップの番号",
+            )));
         };
         if p.needs_mask {
-            return Err(Error::invalid("マスクを渡す前に完了を待っています"));
+            return Err(Error::invalid(pick(
+                "waiting for the step before passing its masks",
+                "マスクを渡す前に完了を待っています",
+            )));
         }
         let logits = if p.logits { p.picks } else { 0 };
         let mut r = StepResult {
@@ -529,7 +553,10 @@ impl Backend for Native {
 
     fn draft(&mut self, drafts: &[Draft]) -> Result<Vec<Lattice>> {
         let Some(l) = self.limits.draft else {
-            return Err(Error::invalid("ドラフターを読み込んでいません"));
+            return Err(Error::invalid(pick(
+                "no drafter is loaded",
+                "ドラフターを読み込んでいません",
+            )));
         };
         let (d, k) = (l.depth as usize, l.top_k as usize);
         let v: Vec<_> = drafts

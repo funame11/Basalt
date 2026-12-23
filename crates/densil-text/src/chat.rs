@@ -1,6 +1,6 @@
 //! チャットテンプレート(Hugging Face の Jinja)の展開。
 
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, tr};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, ErrorKind};
@@ -111,7 +111,9 @@ impl ChatTemplate {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, m))
         });
         env.add_template_owned("chat", drop_generation_tags(source))
-            .map_err(|e| Error::unsupported(format!("チャットテンプレート: {e:#}")))?;
+            .map_err(|e| {
+                Error::unsupported(tr!("chat template: {e:#}", "チャットテンプレート: {e:#}"))
+            })?;
         Ok(Self {
             env,
             bos,
@@ -161,7 +163,12 @@ impl ChatTemplate {
         self.env
             .get_template("chat")
             .and_then(|t| t.render(Serde(&ctx)))
-            .map_err(|e| Error::invalid(format!("チャットテンプレートを展開できません: {e:#}")))
+            .map_err(|e| {
+                Error::invalid(tr!(
+                    "could not apply the chat template: {e:#}",
+                    "チャットテンプレートを展開できません: {e:#}"
+                ))
+            })
     }
 }
 

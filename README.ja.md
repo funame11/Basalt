@@ -1,4 +1,9 @@
-<h1 align="center">Densil</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/brand/densil-lockup-dark.svg">
+    <img src="docs/media/brand/densil-lockup-light.svg" alt="Densil" width="340">
+  </picture>
+</p>
 
 <h3 align="center">VRAM に収まらない大きな AI を、ノート PC 1 台で動かす。</h3>
 <p align="center">27B〜30B のモデルと、手元で会話し、API から使えます。</p>
@@ -10,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/funame11/Densil/releases/latest"><img src="https://img.shields.io/github/v/release/funame11/Densil?label=download&color=0b7a86" alt="最新の Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT ライセンス"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078d4" alt="Windows 11">
   <img src="https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900" alt="NVIDIA RTX">
@@ -42,8 +48,8 @@ irm https://raw.githubusercontent.com/funame11/Densil/main/install.ps1 | iex
 densil launch
 ```
 
-> [!IMPORTANT]
-> **最初の Release はまだ公開していません。** 公開するまで、上のコマンドは使えません。それまでは [ソースからビルド](docs/ja/SETUP.md) してください。
+> [!TIP]
+> 画面の表示は、はじめは英語です。`densil lang ja` を 1 回実行すると、日本語になります。
 
 [詳しい導入の説明](docs/ja/INSTALL.md) · [ソースからのビルド](docs/ja/SETUP.md) · [困ったとき](docs/ja/TROUBLESHOOTING.md)
 
@@ -66,6 +72,7 @@ densil launch
 | API サーバーを動かす | `densil launch qwen3.8 --serve` |
 | 速さと配置を見る | `densil top`(サーバーを動かしている間、別のウィンドウで) |
 | この PC に合わせて調整する | `densil doctor <モデル.dnst> --calibrate` |
+| 表示を日本語にする | `densil lang ja`(英語に戻すには `densil lang en`) |
 
 API は OpenAI 互換です。接続先を `http://127.0.0.1:8080/v1` にすれば、OpenAI に対応したツールから使えます。
 

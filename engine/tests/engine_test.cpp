@@ -355,6 +355,14 @@ bool equal(const ref::Vec& a, const ref::Vec& b) { return a.size() == b.size() &
 }  // namespace
 
 TEST(Abi, LibraryReportsHeaderVersion) { EXPECT_EQ(densil_abi_version(), DENSIL_ABI_VERSION); }
+TEST(Abi, MessagesFollowTheLanguage) {
+  EXPECT_NE(densil_engine_ready(nullptr), DENSIL_OK);
+  EXPECT_EQ(std::string(densil_last_error()), "the engine is NULL");
+  densil_set_language(DENSIL_LANG_JA);
+  EXPECT_NE(densil_engine_ready(nullptr), DENSIL_OK);
+  EXPECT_EQ(std::string(densil_last_error()), "エンジンが NULL です");
+  densil_set_language(DENSIL_LANG_EN);
+}
 
 // 丸めの差は、INT8 化の段階で 1 目盛りの差に広がる。その大きさは、参照実装に単精度の丸めと同じ程度の
 // 揺らぎを入れて測り、エンジンの差がそれと同程度に収まることを確かめる。
@@ -647,9 +655,9 @@ TEST(Engine, StatsAccountForEveryLayer) {
 
 TEST(Engine, RefusesWhatDoesNotFit) {
   EXPECT_EQ(Handle("GGGG", {.vram = 1 << 20}).e, nullptr);
-  EXPECT_NE(std::string(densil_last_error()).find("予算"), std::string::npos);
+  EXPECT_NE(std::string(densil_last_error()).find("budget"), std::string::npos);
   EXPECT_EQ(Handle("GSSG", {.pinned = 1 << 20}).e, nullptr);
-  EXPECT_NE(std::string(densil_last_error()).find("固定メモリ"), std::string::npos);
+  EXPECT_NE(std::string(densil_last_error()).find("pinned memory"), std::string::npos);
   Handle h("GGGG");
   const uint32_t ok[] = {0, 1}, bad[] = {Handle::BLOCKS, 1}, gone[] = {DENSIL_NONE, 1};
   uint64_t k = 0;

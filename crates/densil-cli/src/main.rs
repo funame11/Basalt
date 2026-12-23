@@ -2,18 +2,24 @@
 
 mod chat;
 mod doctor;
+mod language;
 mod launch;
 mod model;
 mod open;
 mod serve;
 mod top;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use densil_core::{Error, Result};
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "densil", version, about = "Dense LLM 専用の推論エンジン")]
+#[command(
+    name = "densil",
+    version,
+    about = "Run dense language models bigger than your graphics card"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -21,26 +27,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// モデルの取得から起動までを、案内に沿って行う
+    /// Download, set up and start a model, step by step
     Launch(launch::Launch),
-    /// GGUF または SafeTensors のモデルを .dnst に変換する
+    /// Convert a GGUF or SafeTensors model to .dnst
     Convert(model::Convert),
-    /// .dnst の構造、精度、容量を表示する
+    /// Show the structure, precision and size of a .dnst file
     Inspect(model::Inspect),
-    /// モデルと対話する。--prompt を付けると 1 回だけ答える
+    /// Chat with a model, or answer once with --prompt
     Run(chat::Run),
-    /// OpenAI 互換の API サーバーを動かす
+    /// Start an OpenAI-compatible API server
     Serve(serve::Serve),
-    /// 動いている API サーバーの状態を表示し続ける
+    /// Watch a running API server
     Top(top::Top),
-    /// 決まった 8 つの質問で速度を測る(docs/BASELINE.md と同じ条件)
+    /// Measure speed with 8 fixed prompts (as in docs/BASELINE.md)
     Bench(chat::Bench),
-    /// この PC の環境と、モデルの配置計画を表示する
+    /// Show this PC's hardware and where the model will be placed
     Doctor(doctor::Doctor),
+    /// Show or change the language of messages (en or ja)
+    Lang(language::Language),
 }
 
 fn main() -> ExitCode {
-    let r = run(Cli::parse().command);
+    language::start();
+    let r = run(parse(std::env::args_os()));
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -55,10 +64,19 @@ fn main() -> ExitCode {
     }
 }
 
+/// 引数を読む。`--help` の説明も、いまの言語にする。
+fn parse(args: impl IntoIterator<Item = OsString>) -> Command {
+    let m = language::localized(Cli::command()).get_matches_from(args);
+    match Cli::from_arg_matches(&m) {
+        Ok(c) => c.command,
+        Err(e) => e.exit(),
+    }
+}
+
 fn run(c: Command) -> Result<()> {
     match c {
         Command::Launch(a) => match launch::launch(a)? {
-            Some(args) => run(Cli::parse_from(args).command),
+            Some(args) => run(parse(args)),
             None => Ok(()),
         },
         Command::Convert(a) => model::convert(a),
@@ -68,5 +86,6 @@ fn run(c: Command) -> Result<()> {
         Command::Top(a) => top::top(a),
         Command::Bench(a) => chat::bench(a),
         Command::Doctor(a) => doctor::doctor(a),
+        Command::Lang(a) => language::language(a),
     }
 }

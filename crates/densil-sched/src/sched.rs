@@ -9,7 +9,7 @@ use crate::pressure::Level;
 use crate::spec::{Confidence, Grower, Ngram, Node, Repeat, path};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, tr};
 use densil_engine::{
     Backend, Commit, Draft, Interrupt, Limits, NONE, Output, Pick, Sampling, SeqView, Step, Token,
 };
@@ -288,22 +288,30 @@ impl Scheduler {
     ) -> Result<Id> {
         let context = self.limits.context as usize;
         if r.prompt.is_empty() {
-            return Err(Error::invalid("空の入力"));
+            return Err(Error::invalid(pick("the input is empty", "空の入力")));
         }
         if r.params.max_tokens == 0 {
-            return Err(Error::invalid("生成するトークン数が 0 です"));
+            return Err(Error::invalid(pick(
+                "the number of tokens to generate is 0",
+                "生成するトークン数が 0 です",
+            )));
         }
         if r.prompt.len() >= context {
-            return Err(Error::invalid(format!(
+            return Err(Error::invalid(tr!(
+                "the input of {} tokens does not fit in the context of {context}",
                 "入力 {} トークンが、コンテキスト長 {context} に収まりません",
                 r.prompt.len(),
             )));
         }
         if let Some(t) = r.prompt.iter().find(|&&t| t >= self.limits.vocab) {
-            return Err(Error::invalid(format!("トークン {t} は語彙の範囲外です")));
+            return Err(Error::invalid(tr!(
+                "token {t} is outside the vocabulary",
+                "トークン {t} は語彙の範囲外です"
+            )));
         }
         if self.is_full() {
-            return Err(Error::invalid(format!(
+            return Err(Error::invalid(tr!(
+                "the limit of {} waiting requests has been reached",
                 "待っているリクエストが上限 {} に達しています",
                 self.config.max_waiting
             )));
@@ -323,7 +331,8 @@ impl Scheduler {
         let (g, l) = self.reserve(&job);
         let (all_g, all_l) = self.kv.capacity();
         if g > all_g || l > all_l {
-            return Err(Error::invalid(format!(
+            return Err(Error::invalid(tr!(
+                "a request that does not fit in {all_g} KV blocks (needs {g})",
                 "KV の {all_g} ブロックに収まらないリクエスト({g} ブロック必要)"
             )));
         }
@@ -400,7 +409,7 @@ impl Scheduler {
     /// 同時数の上限が下がったら、新しく始めたものから順に待ち行列の先頭へ戻す。
     fn preempt(&mut self, b: &mut dyn Backend) -> Result<()> {
         while self.active.len() > self.max_active() {
-            let a = self.active.pop().expect("1 つ以上ある");
+            let a = self.active.pop().expect("there is at least one");
             self.waiting.push_front(a.job);
             self.counters.preempted += 1;
             self.kv.close(a.track, true, b)?;
@@ -423,7 +432,7 @@ impl Scheduler {
             if sum.0 > capacity.0 || sum.1 > capacity.1 || self.worth_waiting() {
                 break;
             }
-            let mut job = self.waiting.pop_front().expect("直前に確かめた");
+            let mut job = self.waiting.pop_front().expect("just checked");
             let tracks = self.active.iter().map(|a| &a.track);
             // 使い回さない設定では、一致する部分のない入力として扱う
             let known = if self.config.reuse {

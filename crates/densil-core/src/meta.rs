@@ -1,6 +1,7 @@
 //! モデルファイルに付いているメタデータ。形式(GGUF など)によらない形で持つ。
 
 use crate::error::{Error, Result};
+use crate::{pick, tr};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,34 +23,49 @@ impl Meta {
     }
 
     fn need<T>(&self, key: &str, want: &str, f: impl Fn(&Value) -> Option<T>) -> Result<T> {
-        self.opt(key, want, f)?
-            .ok_or_else(|| Error::format(format!("メタデータ {key} がありません")))
+        self.opt(key, want, f)?.ok_or_else(|| {
+            Error::format(tr!(
+                "metadata {key} is missing",
+                "メタデータ {key} がありません"
+            ))
+        })
     }
 
     fn opt<T>(&self, key: &str, want: &str, f: impl Fn(&Value) -> Option<T>) -> Result<Option<T>> {
         self.get(key)
             .map(|v| {
                 f(v).ok_or_else(|| {
-                    Error::format(format!("メタデータ {key} は{want}である必要があります"))
+                    Error::format(tr!(
+                        "metadata {key} must be {want}",
+                        "メタデータ {key} は{want}である必要があります"
+                    ))
                 })
             })
             .transpose()
     }
 
     pub fn u32(&self, key: &str) -> Result<u32> {
-        self.need(key, "32 bit の非負整数", as_u32)
+        self.need(
+            key,
+            pick("a 32-bit unsigned integer", "32 bit の非負整数"),
+            as_u32,
+        )
     }
     pub fn u32_opt(&self, key: &str) -> Result<Option<u32>> {
-        self.opt(key, "32 bit の非負整数", as_u32)
+        self.opt(
+            key,
+            pick("a 32-bit unsigned integer", "32 bit の非負整数"),
+            as_u32,
+        )
     }
     pub fn f32(&self, key: &str) -> Result<f32> {
-        self.need(key, "有限の数値", as_f32)
+        self.need(key, pick("a finite number", "有限の数値"), as_f32)
     }
     pub fn f32_opt(&self, key: &str) -> Result<Option<f32>> {
-        self.opt(key, "有限の数値", as_f32)
+        self.opt(key, pick("a finite number", "有限の数値"), as_f32)
     }
     pub fn bool_opt(&self, key: &str) -> Result<Option<bool>> {
-        self.opt(key, "真偽値", |v| match v {
+        self.opt(key, pick("true or false", "真偽値"), |v| match v {
             Value::Bool(b) => Some(*b),
             _ => None,
         })
@@ -57,27 +73,36 @@ impl Meta {
     pub fn str(&self, key: &str) -> Result<&str> {
         match self.get(key) {
             Some(Value::Str(s)) => Ok(s),
-            Some(_) => Err(Error::format(format!(
+            Some(_) => Err(Error::format(tr!(
+                "metadata {key} must be a string",
                 "メタデータ {key} は文字列である必要があります"
             ))),
-            None => Err(Error::format(format!("メタデータ {key} がありません"))),
+            None => Err(Error::format(tr!(
+                "metadata {key} is missing",
+                "メタデータ {key} がありません"
+            ))),
         }
     }
     /// 層ごとの真偽値。1 つの値なら全層に同じ値を使う。
     pub fn bools(&self, key: &str, n: usize) -> Result<Vec<bool>> {
-        let v = self.need(key, "真偽値の配列", |v| match v {
-            Value::Bool(b) => Some(vec![*b; n]),
-            Value::Array(a) => a
-                .iter()
-                .map(|v| match v {
-                    Value::Bool(b) => Some(*b),
-                    _ => None,
-                })
-                .collect(),
-            _ => None,
-        })?;
+        let v = self.need(
+            key,
+            pick("an array of true or false", "真偽値の配列"),
+            |v| match v {
+                Value::Bool(b) => Some(vec![*b; n]),
+                Value::Array(a) => a
+                    .iter()
+                    .map(|v| match v {
+                        Value::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => None,
+            },
+        )?;
         if v.len() != n {
-            return Err(Error::format(format!(
+            return Err(Error::format(tr!(
+                "metadata {key} has length {}, which does not match the {n} layers",
                 "メタデータ {key} の長さが {} で、層数 {n} と一致しません",
                 v.len()
             )));
@@ -85,22 +110,30 @@ impl Meta {
         Ok(v)
     }
     pub fn u32s(&self, key: &str) -> Result<Vec<u32>> {
-        self.need(key, "整数の配列", |v| match v {
-            Value::Array(a) => a.iter().map(as_u32).collect(),
-            _ => None,
-        })
+        self.need(
+            key,
+            pick("an array of integers", "整数の配列"),
+            |v| match v {
+                Value::Array(a) => a.iter().map(as_u32).collect(),
+                _ => None,
+            },
+        )
     }
     pub fn strings(&self, key: &str) -> Result<Vec<String>> {
-        self.need(key, "文字列の配列", |v| match v {
-            Value::Array(a) => a
-                .iter()
-                .map(|v| match v {
-                    Value::Str(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => None,
-        })
+        self.need(
+            key,
+            pick("an array of strings", "文字列の配列"),
+            |v| match v {
+                Value::Array(a) => a
+                    .iter()
+                    .map(|v| match v {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => None,
+            },
+        )
     }
 }
 

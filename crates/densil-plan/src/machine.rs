@@ -1,6 +1,6 @@
 //! 使える VRAM と RAM の検出。
 
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, tr};
 use serde::Serialize;
 use std::path::Path;
 
@@ -88,8 +88,12 @@ mod os {
             ..Default::default()
         };
         // SAFETY: 大きさを設定した有効な構造体を渡している。
-        unsafe { GlobalMemoryStatusEx(&mut m) }
-            .map_err(|e| Error::Engine(format!("RAM の量を取得できません: {e}")))?;
+        unsafe { GlobalMemoryStatusEx(&mut m) }.map_err(|e| {
+            Error::Engine(tr!(
+                "cannot read the amount of RAM: {e}",
+                "RAM の量を取得できません: {e}"
+            ))
+        })?;
         Ok((m.ullTotalPhys, m.ullAvailPhys))
     }
 
@@ -102,7 +106,12 @@ mod os {
     }
 
     pub fn gpu() -> Result<Option<Gpu>> {
-        let err = |e| Error::Engine(format!("DXGI で GPU を調べられません: {e}"));
+        let err = |e| {
+            Error::Engine(tr!(
+                "cannot check the GPU through DXGI: {e}",
+                "DXGI で GPU を調べられません: {e}"
+            ))
+        };
         // SAFETY: COM の戻り値は windows クレートが検査し、解放も行う。
         unsafe {
             let f: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
@@ -131,11 +140,17 @@ mod os {
 #[cfg(target_os = "linux")]
 mod os {
     use super::*;
+    use densil_core::pick;
 
     pub fn ram() -> Result<(u64, u64)> {
         let s =
             std::fs::read_to_string("/proc/meminfo").map_err(|e| Error::io("/proc/meminfo", e))?;
-        super::meminfo(&s).ok_or_else(|| Error::format("/proc/meminfo を読めません"))
+        super::meminfo(&s).ok_or_else(|| {
+            Error::format(pick(
+                "cannot read /proc/meminfo",
+                "/proc/meminfo を読めません",
+            ))
+        })
     }
 
     pub fn free_space(dir: &Path) -> Result<u64> {
@@ -149,8 +164,12 @@ mod os {
             .lines()
             .nth(1)
             .and_then(|l| l.split_whitespace().nth(3));
-        free.and_then(|s| s.parse().ok())
-            .ok_or_else(|| Error::format("df の結果を読めません"))
+        free.and_then(|s| s.parse().ok()).ok_or_else(|| {
+            Error::format(pick(
+                "cannot read the output of df",
+                "df の結果を読めません",
+            ))
+        })
     }
 
     pub fn gpu() -> Result<Option<Gpu>> {
@@ -158,7 +177,12 @@ mod os {
         let Ok(nvml) = nvml_wrapper::Nvml::init() else {
             return Ok(None);
         };
-        let err = |e| Error::Engine(format!("NVML で GPU を調べられません: {e}"));
+        let err = |e| {
+            Error::Engine(tr!(
+                "cannot check the GPU through NVML: {e}",
+                "NVML で GPU を調べられません: {e}"
+            ))
+        };
         if nvml.device_count().map_err(err)? == 0 {
             return Ok(None);
         }

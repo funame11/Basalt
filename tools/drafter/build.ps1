@@ -19,7 +19,7 @@ try {
         $names = & dumpbin /nologo /exports "$Bin\$d.dll" | ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]{8}\s+(\S+)') { $matches[1] } }
         (@('EXPORTS') + $names) | Set-Content -Encoding ascii "$d.def"
         & lib /nologo "/def:$d.def" "/out:$d.lib" /machine:x64 | Out-Null
-        if ($LASTEXITCODE) { throw "$d.lib を作れませんでした" }
+        if ($LASTEXITCODE) { throw "could not create $d.lib" }
     }
     & cl /nologo /utf-8 /O2 /EHsc /std:c++20 /DLLAMA_SHARED /DGGML_SHARED /DGGML_BACKEND_SHARED /Iinc $Source /link llama.lib ggml.lib ggml-base.lib /out:$exe
     exit $LASTEXITCODE

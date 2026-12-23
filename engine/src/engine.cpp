@@ -18,42 +18,42 @@ std::vector<uint64_t> choose_cores(uint32_t n) {
 
 const densil_config& checked(const densil_config& c) {
   const auto need = [](bool ok, const char* what) {
-    if (!ok) fail(DENSIL_UNSUPPORTED, std::string("対応していないモデルか設定です: ") + what);
+    if (!ok) fail(DENSIL_UNSUPPORTED, std::string(tr("unsupported model or setting: ", "対応していないモデルか設定です: ")) + what);
   };
-  if (c.struct_size != sizeof(densil_config)) fail(DENSIL_INVALID, "densil_config の大きさが違います");
-  if (!cpu_supported()) fail(DENSIL_UNSUPPORTED, "この CPU は AVX2、FMA、F16C に対応していません");
-  need(c.n_layer && c.layers, "層数");
-  need(c.d_model && c.d_model % 512 == 0 && c.d_ff && c.d_ff % 512 == 0, "隠れ層と FFN の大きさは 512 の倍数");
-  need((c.head_dim == 128 || c.head_dim == 256) && c.n_kv_head && c.n_head % c.n_kv_head == 0, "ヘッドの大きさは 128 か 256");
-  need(c.n_head * c.head_dim % 512 == 0, "Attention の幅は 512 の倍数");
-  need(c.rope_dims <= c.head_dim && c.rope_dims % 2 == 0, "RoPE で回す要素の数");
+  if (c.struct_size != sizeof(densil_config)) fail(DENSIL_INVALID, tr("densil_config has a different size", "densil_config の大きさが違います"));
+  if (!cpu_supported()) fail(DENSIL_UNSUPPORTED, tr("this CPU does not support AVX2, FMA and F16C", "この CPU は AVX2、FMA、F16C に対応していません"));
+  need(c.n_layer && c.layers, tr("number of layers", "層数"));
+  need(c.d_model && c.d_model % 512 == 0 && c.d_ff && c.d_ff % 512 == 0, tr("the hidden and FFN sizes must be multiples of 512", "隠れ層と FFN の大きさは 512 の倍数"));
+  need((c.head_dim == 128 || c.head_dim == 256) && c.n_kv_head && c.n_head % c.n_kv_head == 0, tr("the head size must be 128 or 256", "ヘッドの大きさは 128 か 256"));
+  need(c.n_head * c.head_dim % 512 == 0, tr("the attention width must be a multiple of 512", "Attention の幅は 512 の倍数"));
+  need(c.rope_dims <= c.head_dim && c.rope_dims % 2 == 0, tr("number of elements RoPE rotates", "RoPE で回す要素の数"));
   const bool blocks = c.features & DENSIL_MODEL_BLOCK_WEIGHTS;
-  need(!blocks || !c.draft, "行列ごとに形式が違う重みは、ドラフターと組み合わせられません");
-  need(blocks || c.matrix_encoding == DENSIL_ENC_INT4_GROUP || c.matrix_encoding == DENSIL_ENC_Q4_K, "層の行列の形式");
-  need(blocks || c.head_encoding == DENSIL_ENC_INT4_GROUP || c.head_encoding == DENSIL_ENC_Q4_K || c.head_encoding == DENSIL_ENC_Q6_K, "出力ヘッドの形式");
+  need(!blocks || !c.draft, tr("weights whose format differs between matrices cannot be combined with a drafter", "行列ごとに形式が違う重みは、ドラフターと組み合わせられません"));
+  need(blocks || c.matrix_encoding == DENSIL_ENC_INT4_GROUP || c.matrix_encoding == DENSIL_ENC_Q4_K, tr("format of the layer matrices", "層の行列の形式"));
+  need(blocks || c.head_encoding == DENSIL_ENC_INT4_GROUP || c.head_encoding == DENSIL_ENC_Q4_K || c.head_encoding == DENSIL_ENC_Q6_K, tr("format of the output head", "出力ヘッドの形式"));
   const bool linear = std::any_of(c.layers, c.layers + c.n_layer, [](const densil_layer& l) { return l.linear != 0; });
   if (linear) {
-    need(!blocks, "行列ごとに形式が違う重みと、線形 Attention の組み合わせ");
-    need(c.linear_key_heads && c.linear_heads && c.linear_heads % c.linear_key_heads == 0 && c.linear_heads % 16 == 0, "線形 Attention のヘッド数");
-    need(c.linear_kernel >= 2 && c.linear_kernel <= 16 && c.states && c.states <= MAX_BATCH, "線形 Attention の設定");
+    need(!blocks, tr("linear attention with weights whose format differs between matrices", "行列ごとに形式が違う重みと、線形 Attention の組み合わせ"));
+    need(c.linear_key_heads && c.linear_heads && c.linear_heads % c.linear_key_heads == 0 && c.linear_heads % 16 == 0, tr("number of linear attention heads", "線形 Attention のヘッド数"));
+    need(c.linear_kernel >= 2 && c.linear_kernel <= 16 && c.states && c.states <= MAX_BATCH, tr("linear attention settings", "線形 Attention の設定"));
   }
-  need(c.vocab && c.vocab % 32 == 0, "語彙の大きさは 32 の倍数");
-  need(c.context && c.max_batch && c.max_batch <= MAX_BATCH && c.max_picks && c.max_picks <= c.max_batch && c.max_seqs && c.max_seqs <= MAX_BATCH, "ステップの大きさ");
-  need(c.global_blocks && c.local_blocks, "KV のブロック数");
+  need(c.vocab && c.vocab % 32 == 0, tr("the vocabulary size must be a multiple of 32", "語彙の大きさは 32 の倍数"));
+  need(c.context && c.max_batch && c.max_batch <= MAX_BATCH && c.max_picks && c.max_picks <= c.max_batch && c.max_seqs && c.max_seqs <= MAX_BATCH, tr("step size", "ステップの大きさ"));
+  need(c.global_blocks && c.local_blocks, tr("number of KV blocks", "KV のブロック数"));
   for (uint32_t l = 0; l < c.n_layer; ++l) {
     const densil_layer& y = c.layers[l];
-    need(y.ffn_place <= DENSIL_PLACE_RAM && (y.ffn_copies & ~7u) == 0 && (y.ffn_copies >> y.ffn_place & 1), "FFN の担当");
-    need(y.attn_place <= DENSIL_PLACE_STREAMED, "Attention の担当");
-    need(!blocks || (y.ffn_place == DENSIL_PLACE_RESIDENT && y.ffn_copies == 1 && y.attn_place == DENSIL_PLACE_RESIDENT), "行列ごとに形式が違う重みは、すべて VRAM に置く必要があります");
+    need(y.ffn_place <= DENSIL_PLACE_RAM && (y.ffn_copies & ~7u) == 0 && (y.ffn_copies >> y.ffn_place & 1), tr("FFN placement", "FFN の担当"));
+    need(y.attn_place <= DENSIL_PLACE_STREAMED, tr("attention placement", "Attention の担当"));
+    need(!blocks || (y.ffn_place == DENSIL_PLACE_RESIDENT && y.ffn_copies == 1 && y.attn_place == DENSIL_PLACE_RESIDENT), tr("weights whose format differs between matrices must all be in VRAM", "行列ごとに形式が違う重みは、すべて VRAM に置く必要があります"));
   }
   if (const densil_draft_config* d = c.draft) {
-    need(d->n_layer && d->d_ff && d->d_ff % 512 == 0, "ドラフターの寸法");
-    need(d->n_kv_head && d->n_head % d->n_kv_head == 0 && d->n_head / d->n_kv_head % 4 == 0 && d->n_head * HEAD_DIM % 512 == 0, "ドラフターのヘッド数");
-    need(d->block >= 2 && d->block <= c.max_batch && d->block - 1 <= c.max_picks && d->top_k && d->top_k <= 64, "ドラフターのブロック");
-    need(d->matrix_encoding == DENSIL_ENC_INT4_GROUP || d->matrix_encoding == DENSIL_ENC_Q4_K, "ドラフターの行列の形式");
-    need(d->rank && d->rank % 8 == 0 && d->conv_kernel && d->conv_group && c.d_model % d->conv_group == 0, "ドラフターの候補選択と畳み込み");
-    need(d->window && d->mask_token < c.vocab && d->n_targets && d->targets, "ドラフターの設定");
-    for (uint32_t i = 0; i < d->n_targets; ++i) need(d->targets[i] < c.n_layer && (!i || d->targets[i] > d->targets[i - 1]), "ドラフターが参照する層");
+    need(d->n_layer && d->d_ff && d->d_ff % 512 == 0, tr("drafter dimensions", "ドラフターの寸法"));
+    need(d->n_kv_head && d->n_head % d->n_kv_head == 0 && d->n_head / d->n_kv_head % 4 == 0 && d->n_head * HEAD_DIM % 512 == 0, tr("number of drafter heads", "ドラフターのヘッド数"));
+    need(d->block >= 2 && d->block <= c.max_batch && d->block - 1 <= c.max_picks && d->top_k && d->top_k <= 64, tr("drafter block", "ドラフターのブロック"));
+    need(d->matrix_encoding == DENSIL_ENC_INT4_GROUP || d->matrix_encoding == DENSIL_ENC_Q4_K, tr("format of the drafter matrices", "ドラフターの行列の形式"));
+    need(d->rank && d->rank % 8 == 0 && d->conv_kernel && d->conv_group && c.d_model % d->conv_group == 0, tr("drafter candidate selection and convolution", "ドラフターの候補選択と畳み込み"));
+    need(d->window && d->mask_token < c.vocab && d->n_targets && d->targets, tr("drafter settings", "ドラフターの設定"));
+    for (uint32_t i = 0; i < d->n_targets; ++i) need(d->targets[i] < c.n_layer && (!i || d->targets[i] > d->targets[i - 1]), tr("layers the drafter refers to", "ドラフターが参照する層"));
   }
   return c;
 }
@@ -171,7 +171,7 @@ Engine::Engine(const densil_config& c)
   RefBuf* const refs[] = {&step_refs_, &commit_refs_, &draft_refs_};
   for (RefBuf* r : refs) gpu_.reserve(&r->dev, ref_words * 4);
   const size_t separate = resident + 2 * ring_bytes_;
-  if (separate > c.vram_budget) fail(DENSIL_NO_MEMORY, "VRAM の予算を超えます(FFN だけで " + std::to_string(separate >> 20) + " MiB)");
+  if (separate > c.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (the FFN alone needs ", "VRAM の予算を超えます(FFN だけで ") + std::to_string(separate >> 20) + " MiB)");
   vram_used_ = gpu_.commit(c.vram_budget - separate) + separate;
   for (Layer& l : layers_)
     if (l.place == DENSIL_PLACE_RESIDENT && !blocks) l.vram = gpu_.alloc(ffn_bytes());
@@ -222,8 +222,8 @@ Engine::Engine(const densil_config& c)
   }
 
   // 3. 内蔵 GPU。使えなければ CPU だけで続ける
-  if (!c.use_igpu) igpu_note_ = "設定で無効";
-  else if (!any_ram) igpu_note_ = "RAM 側の層がない";
+  if (!c.use_igpu) igpu_note_ = tr("disabled in the settings", "設定で無効");
+  else if (!any_ram) igpu_note_ = tr("no layers on the RAM side", "RAM 側の層がない");
   else igpu_ = Igpu::open(size_t(std::max(D_, FF_)), igpu_note_);
   if (igpu_) {
     try {
@@ -278,7 +278,7 @@ std::pair<int, int> Engine::shape(const densil_tensor& t) const {
       case FeatureNorm:
       case AttnNorm:
       case FfnNorm: return {1, D_};
-      default: fail(DENSIL_INVALID, "ドラフターにないテンソルの種類");
+      default: fail(DENSIL_INVALID, tr("the drafter has no such kind of tensor", "ドラフターにないテンソルの種類"));
     }
   }
   switch (t.kind) {
@@ -323,14 +323,14 @@ bool Engine::has_kind(uint32_t kind, bool linear) const {
 }
 
 void* Engine::tensor_begin(const densil_tensor& t) {
-  if (ready_ || open_) fail(DENSIL_INVALID, "重みを渡す順序が違います");
+  if (ready_ || open_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
   const bool linear = !t.draft && t.layer < layers_.size() && layers_[t.layer].linear;
-  if (t.draft > 1 || (t.draft && (t.kind >= DraftKindCount || draft_.empty())) || (!t.draft && !has_kind(t.kind, linear))) fail(DENSIL_INVALID, "テンソルの種類");
+  if (t.draft > 1 || (t.draft && (t.kind >= DraftKindCount || draft_.empty())) || (!t.draft && !has_kind(t.kind, linear))) fail(DENSIL_INVALID, tr("kind of tensor", "テンソルの種類"));
   const bool per_layer = t.kind >= AttnNorm && !(t.kind >= FeatureProj && t.kind <= SelectorNext);
-  if (per_layer ? t.layer >= (t.draft ? dc_.n_layer : c_.n_layer) : t.layer != DENSIL_NO_LAYER) fail(DENSIL_INVALID, "テンソルの層番号");
+  if (per_layer ? t.layer >= (t.draft ? dc_.n_layer : c_.n_layer) : t.layer != DENSIL_NO_LAYER) fail(DENSIL_INVALID, tr("layer number of the tensor", "テンソルの層番号"));
   const auto [rows, cols] = shape(t);
-  const std::string who = (t.draft ? "ドラフターのテンソル " : "テンソル ") + std::to_string(t.kind);
-  if (int(t.rows) != rows || int(t.cols) != cols) fail(DENSIL_INVALID, who + " の寸法");
+  const std::string who = (t.draft ? tr("drafter tensor ", "ドラフターのテンソル ") : tr("tensor ", "テンソル ")) + std::to_string(t.kind);
+  if (int(t.rows) != rows || int(t.cols) != cols) fail(DENSIL_INVALID, who + tr(": wrong size", " の寸法"));
   const bool base = t.kind == AttnConvBase || t.kind == FfnConvBase;
   const bool wide = t.kind == SelectorHidden || t.kind == SelectorPrev || t.kind == SelectorNext || t.kind == AttnConvProj || t.kind == FfnConvProj;
   uint32_t want = rows == 1 || base || t.kind == LinearConv ? DENSIL_ENC_F32 : wide ? DENSIL_ENC_BF16 : t.draft ? uint32_t(denc_) : uint32_t(enc_);
@@ -338,10 +338,10 @@ void* Engine::tensor_begin(const densil_tensor& t) {
   if (!t.draft && t.kind == Output) want = c_.head_encoding;
   const bool any = has(DENSIL_MODEL_BLOCK_WEIGHTS) || (!t.draft && t.kind == TokenEmbd);
   if (rows > 1 && any && (t.encoding == DENSIL_ENC_INT4_GROUP || t.encoding == DENSIL_ENC_Q4_K || t.encoding == DENSIL_ENC_Q6_K)) want = t.encoding;
-  if (t.encoding != want) fail(DENSIL_UNSUPPORTED, who + " の形式");
+  if (t.encoding != want) fail(DENSIL_UNSUPPORTED, who + tr(": wrong format", " の形式"));
   const size_t n = size_t(rows) * cols;
-  if (t.bytes != (want == DENSIL_ENC_F32 ? n * 4 : want == DENSIL_ENC_BF16 ? n * 2 : Mat::bytes(rows, cols, Enc(want)))) fail(DENSIL_INVALID, "テンソルの大きさ");
-  if (loaded_.contains({t.draft, t.layer, t.kind})) fail(DENSIL_INVALID, "同じテンソルを 2 度渡しています");
+  if (t.bytes != (want == DENSIL_ENC_F32 ? n * 4 : want == DENSIL_ENC_BF16 ? n * 2 : Mat::bytes(rows, cols, Enc(want)))) fail(DENSIL_INVALID, tr("length of the tensor data", "テンソルの大きさ"));
+  if (loaded_.contains({t.draft, t.layer, t.kind})) fail(DENSIL_INVALID, tr("the same tensor was passed twice", "同じテンソルを 2 度渡しています"));
   const bool ffn = t.kind == FfnGate || t.kind == FfnUp || t.kind == FfnDown;
   if (t.kind == TokenEmbd) {
     embed_ = HostMem(t.bytes), ram_used_ += t.bytes;
@@ -360,7 +360,7 @@ void* Engine::tensor_begin(const densil_tensor& t) {
 }
 
 void Engine::tensor_commit() {
-  if (!open_) fail(DENSIL_INVALID, "書き込み中のテンソルがありません");
+  if (!open_) fail(DENSIL_INVALID, tr("no tensor is being written", "書き込み中のテンソルがありません"));
   const densil_tensor t = *open_;
   open_.reset();
   loaded_.insert({t.draft, t.layer, t.kind});
@@ -398,7 +398,7 @@ void Engine::tensor_commit() {
     }
   }
   if (has(DENSIL_MODEL_BLOCK_WEIGHTS) && t.rows > 1) {
-    if (vram_used_ + pages(t.bytes) > c_.vram_budget) fail(DENSIL_NO_MEMORY, "VRAM の予算を超えます(重みの途中で " + std::to_string((vram_used_ + t.bytes) >> 20) + " MiB、予算 " + std::to_string(c_.vram_budget >> 20) + " MiB)");
+    if (vram_used_ + pages(t.bytes) > c_.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (partway through the weights: ", "VRAM の予算を超えます(重みの途中で ") + std::to_string((vram_used_ + t.bytes) >> 20) + tr(" MiB, budget ", " MiB、予算 ") + std::to_string(c_.vram_budget >> 20) + " MiB)");
     Mat& m = t.kind == Output ? head_ : layers_[t.layer].weights[t.kind];
     m = Mat::at(gpu_.alloc(t.bytes), int(t.rows), int(t.cols), Enc(t.encoding));
     vram_used_ += pages(t.bytes);
@@ -446,12 +446,12 @@ void Engine::tensor_commit() {
 }
 
 void Engine::ready() {
-  if (ready_ || open_) fail(DENSIL_INVALID, "重みを渡す順序が違います");
+  if (ready_ || open_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
   size_t each = 0;
   for (const Layer& l : layers_)
     for (uint32_t k = AttnNorm; k < AllKinds; ++k) each += has_kind(k, l.linear);
   const size_t need = 3 + each + (draft_.empty() ? 0 : 6 + draft_.size() * 15);
-  if (loaded_.size() != need) fail(DENSIL_INVALID, "重みがそろっていません(" + std::to_string(loaded_.size()) + " / " + std::to_string(need) + ")");
+  if (loaded_.size() != need) fail(DENSIL_INVALID, tr("weights are missing (", "重みがそろっていません(") + std::to_string(loaded_.size()) + " / " + std::to_string(need) + ")");
   staging_ = HostMem();
   pcie_peak_ = gpu_.measure_pcie(gu_, size_t(2 * FF_) * c_.max_batch * 4);
   start_stream();
@@ -471,9 +471,9 @@ void Engine::start_stream() {
 void Engine::set_places(const uint32_t* places, uint32_t n) {
   std::lock_guard g(m_);
   check_idle();
-  if (!places || n != c_.n_layer) fail(DENSIL_INVALID, "担当の数");
+  if (!places || n != c_.n_layer) fail(DENSIL_INVALID, tr("number of placements", "担当の数"));
   if (has(DENSIL_MODEL_BLOCK_WEIGHTS)) {
-    if (std::any_of(places, places + n, [](uint32_t p) { return p != DENSIL_PLACE_RESIDENT; })) fail(DENSIL_UNSUPPORTED, "行列ごとに形式が違う重みは、VRAM から動かせません");
+    if (std::any_of(places, places + n, [](uint32_t p) { return p != DENSIL_PLACE_RESIDENT; })) fail(DENSIL_UNSUPPORTED, tr("weights whose format differs between matrices cannot leave VRAM", "行列ごとに形式が違う重みは、VRAM から動かせません"));
     return;
   }
   size_t used = vram_used_;
@@ -481,10 +481,10 @@ void Engine::set_places(const uint32_t* places, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) {
     const Layer& l = layers_[i];
     const uint32_t p = places[i];
-    if (p > DENSIL_PLACE_RAM) fail(DENSIL_INVALID, "層の担当");
+    if (p > DENSIL_PLACE_RAM) fail(DENSIL_INVALID, tr("layer placement", "層の担当"));
     if (p == DENSIL_PLACE_STREAMED ? !l.pinned : p == DENSIL_PLACE_RAM ? !l.ram.size() : !l.vram && !l.pinned && !l.ram.size())
-      fail(DENSIL_INVALID, "層 " + std::to_string(i) + " の重みは、移す先にありません");
-    if (p != DENSIL_PLACE_RESIDENT && l.vram && !l.pinned && !l.ram.size()) fail(DENSIL_INVALID, "重みの写しがない層は、VRAM から外せません");
+      fail(DENSIL_INVALID, tr("layer ", "層 ") + std::to_string(i) + tr(": the weights are not in the new place", " の重みは、移す先にありません"));
+    if (p != DENSIL_PLACE_RESIDENT && l.vram && !l.pinned && !l.ram.size()) fail(DENSIL_INVALID, tr("a layer without another copy of its weights cannot leave VRAM", "重みの写しがない層は、VRAM から外せません"));
     if (p == DENSIL_PLACE_RESIDENT && !l.vram) used += ffn_bytes();
     if (p != DENSIL_PLACE_RESIDENT && l.vram) used -= ffn_bytes();
     streams |= p == DENSIL_PLACE_STREAMED;
@@ -493,7 +493,7 @@ void Engine::set_places(const uint32_t* places, uint32_t n) {
   if (!changed) return;
   const size_t ring = streams && ring_bytes_ < ffn_bytes() ? ffn_bytes() : ring_bytes_;
   used += 2 * (ring - ring_bytes_);
-  if (used > c_.vram_budget) fail(DENSIL_NO_MEMORY, "VRAM の予算を超えます(必要 " + std::to_string(used >> 20) + " MiB、予算 " + std::to_string(c_.vram_budget >> 20) + " MiB)");
+  if (used > c_.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (needs ", "VRAM の予算を超えます(必要 ") + std::to_string(used >> 20) + tr(" MiB, budget ", " MiB、予算 ") + std::to_string(c_.vram_budget >> 20) + " MiB)");
   gpu_.stream_start({}, ring_);  // 転送中の重みを使い終えてから動かす
   for (uint32_t i = 0; i < n; ++i)
     if (Layer& l = layers_[i]; places[i] != DENSIL_PLACE_RESIDENT && l.vram) gpu_.free(l.vram), l.vram = nullptr, l.place = places[i], vram_used_ -= ffn_bytes();
@@ -532,11 +532,11 @@ void Engine::set_places(const uint32_t* places, uint32_t n) {
 void Engine::kv_copy(const uint32_t* gp, uint32_t ng, const uint32_t* lp, uint32_t nl) {
   std::lock_guard g(m_);
   check_idle();
-  if ((ng && !gp) || (nl && !lp)) fail(DENSIL_INVALID, "写すブロック");
+  if ((ng && !gp) || (nl && !lp)) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
   for (uint32_t i = 0; i < 2 * ng; ++i)
-    if (gp[i] >= c_.global_blocks) fail(DENSIL_INVALID, "写すブロック");
+    if (gp[i] >= c_.global_blocks) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
   for (uint32_t i = 0; i < 2 * nl; ++i)
-    if (lp[i] >= c_.local_blocks) fail(DENSIL_INVALID, "写すブロック");
+    if (lp[i] >= c_.local_blocks) fail(DENSIL_INVALID, tr("block to copy", "写すブロック"));
   for (uint32_t i = 0; i < ng; ++i) gpu_.kv_copy(global_, gp[2 * i], gp[2 * i + 1]);
   for (uint32_t i = 0; i < nl; ++i) gpu_.kv_copy(local_, lp[2 * i], lp[2 * i + 1]), gpu_.kv_copy(draft_kv_, lp[2 * i], lp[2 * i + 1]);
   gpu_.flush();
@@ -558,9 +558,9 @@ void Engine::state_copy(const uint32_t* pairs, uint32_t n) {
   std::lock_guard g(m_);
   check_idle();
   const uint32_t all = states_.layers ? c_.states + c_.saved_states : 0;
-  if (n && !pairs) fail(DENSIL_INVALID, "写す状態");
+  if (n && !pairs) fail(DENSIL_INVALID, tr("state to copy", "写す状態"));
   for (uint32_t i = 0; i < n; ++i)
-    if ((pairs[2 * i] >= all && pairs[2 * i] != DENSIL_NONE) || pairs[2 * i + 1] >= all) fail(DENSIL_INVALID, "写す状態の番号");
+    if ((pairs[2 * i] >= all && pairs[2 * i] != DENSIL_NONE) || pairs[2 * i + 1] >= all) fail(DENSIL_INVALID, tr("number of the state to copy", "写す状態の番号"));
   for (uint32_t i = 0; i < n; ++i) move_state(pairs[2 * i], pairs[2 * i + 1]);
   gpu_.flush();
 }
@@ -569,24 +569,24 @@ void Engine::state_copy(const uint32_t* pairs, uint32_t n) {
 
 void Engine::check_alive() const {
   if (dead_) throw *dead_;
-  if (!ready_) fail(DENSIL_INVALID, "重みを読み込んでいません");
+  if (!ready_) fail(DENSIL_INVALID, tr("the weights are not loaded", "重みを読み込んでいません"));
 }
 void Engine::check_idle() const {
   check_alive();
-  if (running_) fail(DENSIL_INVALID, "前のステップが終わっていません");
+  if (running_) fail(DENSIL_INVALID, tr("the previous step has not finished", "前のステップが終わっていません"));
 }
 
 // 位置 [0, length) を計算済みとして読み書きできる表か。
 void Engine::check_seq(const densil_seq& s, uint32_t length) const {
   const uint32_t n = uint32_t(ceil_div(int(length), KV_BLOCK));
-  if (length > c_.context || s.n_blocks < n || s.n_blocks > uint32_t(stride_) || (s.n_blocks && (!s.global_blocks || !s.local_blocks))) fail(DENSIL_INVALID, "系列の長さか、ブロックの表");
-  if (states_.layers && s.state >= c_.states) fail(DENSIL_INVALID, "系列の状態の番号");
+  if (length > c_.context || s.n_blocks < n || s.n_blocks > uint32_t(stride_) || (s.n_blocks && (!s.global_blocks || !s.local_blocks))) fail(DENSIL_INVALID, tr("sequence length or block table", "系列の長さか、ブロックの表"));
+  if (states_.layers && s.state >= c_.states) fail(DENSIL_INVALID, tr("state number of the sequence", "系列の状態の番号"));
   int window = int(dc_.window);
   for (const Layer& l : layers_) window = std::max(window, l.window);
   const uint32_t lo = s.length + 1 > uint32_t(window) ? s.length + 1 - uint32_t(window) : 0;  // 次のトークンから見える、最も古い位置
   for (uint32_t i = 0; i < n; ++i) {
-    if (s.global_blocks[i] >= c_.global_blocks) fail(DENSIL_INVALID, "グローバル層のブロックの番号");
-    if (i >= lo / KV_BLOCK ? s.local_blocks[i] >= c_.local_blocks : s.local_blocks[i] >= c_.local_blocks && s.local_blocks[i] != DENSIL_NONE) fail(DENSIL_INVALID, "ローカル層のブロックの番号");
+    if (s.global_blocks[i] >= c_.global_blocks) fail(DENSIL_INVALID, tr("block number in a global layer", "グローバル層のブロックの番号"));
+    if (i >= lo / KV_BLOCK ? s.local_blocks[i] >= c_.local_blocks : s.local_blocks[i] >= c_.local_blocks && s.local_blocks[i] != DENSIL_NONE) fail(DENSIL_INVALID, tr("block number in a local layer", "ローカル層のブロックの番号"));
   }
 }
 void Engine::put_seq(const RefBuf& b, uint32_t i, const densil_seq& s, uint32_t length) const {
@@ -611,35 +611,35 @@ void Engine::fill_rope(float* out, int t, uint32_t position, double theta, int d
 uint64_t Engine::submit(const densil_step& s) {
   std::lock_guard g(m_);
   check_idle();
-  if (!s.n_tokens || s.n_tokens > c_.max_batch || !s.tokens) fail(DENSIL_INVALID, "トークン数");
-  if (!s.n_seqs || s.n_seqs > c_.max_seqs || !s.seqs) fail(DENSIL_INVALID, "系列の数");
-  if (s.n_picks > c_.max_picks || (s.n_picks && !s.picks)) fail(DENSIL_INVALID, "選ぶ位置の数");
-  if (s.n_masks > s.n_picks) fail(DENSIL_INVALID, "マスクの数");
+  if (!s.n_tokens || s.n_tokens > c_.max_batch || !s.tokens) fail(DENSIL_INVALID, tr("number of tokens", "トークン数"));
+  if (!s.n_seqs || s.n_seqs > c_.max_seqs || !s.seqs) fail(DENSIL_INVALID, tr("number of sequences", "系列の数"));
+  if (s.n_picks > c_.max_picks || (s.n_picks && !s.picks)) fail(DENSIL_INVALID, tr("number of positions to choose", "選ぶ位置の数"));
+  if (s.n_masks > s.n_picks) fail(DENSIL_INVALID, tr("number of masks", "マスクの数"));
   Job j;
   Batch& b = step_refs_.batch();
   for (uint32_t i = 0; i < s.n_seqs; ++i) check_seq(s.seqs[i], s.seqs[i].length), put_seq(step_refs_, i, s.seqs[i], s.seqs[i].length);
   for (uint32_t t = 0; t < s.n_tokens; ++t) {
     const densil_token& k = s.tokens[t];
-    if (k.id >= c_.vocab) fail(DENSIL_INVALID, "語彙の範囲外のトークン");
-    if (k.seq >= s.n_seqs) fail(DENSIL_INVALID, "系列の番号");
+    if (k.id >= c_.vocab) fail(DENSIL_INVALID, tr("a token outside the vocabulary", "語彙の範囲外のトークン"));
+    if (k.seq >= s.n_seqs) fail(DENSIL_INVALID, tr("sequence number", "系列の番号"));
     int depth = 0;
     if (k.parent != DENSIL_NONE) {
-      if (k.parent >= t || s.tokens[k.parent].seq != k.seq) fail(DENSIL_INVALID, "親のトークン");
+      if (k.parent >= t || s.tokens[k.parent].seq != k.seq) fail(DENSIL_INVALID, tr("parent token", "親のトークン"));
       depth = b.token[k.parent].visible;
       std::memcpy(b.path[t], b.path[k.parent], size_t(depth));
     }
     b.path[t][depth] = uint8_t(t);
     const uint32_t length = s.seqs[k.seq].length, p = length + uint32_t(depth);
-    if (p >= c_.context) fail(DENSIL_INVALID, "コンテキスト長を超える位置");
+    if (p >= c_.context) fail(DENSIL_INVALID, tr("a position beyond the context length", "コンテキスト長を超える位置"));
     b.token[t] = {int(k.seq), int(p), int(length), depth + 1};
     j.tokens.push_back(k.id), j.seqs.push_back(k.seq), j.parents.push_back(k.parent), j.positions.push_back(p);
   }
   for (uint32_t i = 0; i < s.n_picks; ++i) {
     const densil_pick& k = s.picks[i];
     const auto& p = k.sampling;
-    if (k.token >= s.n_tokens || (i && k.token <= s.picks[i - 1].token)) fail(DENSIL_INVALID, "選ぶ位置");
-    if (k.mask != DENSIL_NONE && k.mask >= s.n_masks) fail(DENSIL_INVALID, "マスクの番号");
-    if (!(p.temperature >= 0 && std::isfinite(p.temperature) && p.top_p > 0 && p.top_p <= 1 && p.min_p >= 0 && p.min_p <= 1)) fail(DENSIL_INVALID, "サンプリング設定");
+    if (k.token >= s.n_tokens || (i && k.token <= s.picks[i - 1].token)) fail(DENSIL_INVALID, tr("position to choose", "選ぶ位置"));
+    if (k.mask != DENSIL_NONE && k.mask >= s.n_masks) fail(DENSIL_INVALID, tr("mask number", "マスクの番号"));
+    if (!(p.temperature >= 0 && std::isfinite(p.temperature) && p.top_p > 0 && p.top_p <= 1 && p.min_p >= 0 && p.min_p <= 1)) fail(DENSIL_INVALID, tr("sampling settings", "サンプリング設定"));
     j.picks.push_back(k.token);
     map_.host[i] = k.token;
     draws_.host[i] = {p, k.mask, j.positions[k.token] + 1};
@@ -657,9 +657,9 @@ uint64_t Engine::submit(const densil_step& s) {
 void Engine::mask(uint64_t ticket, const uint32_t* bits, uint32_t words) {
   std::lock_guard g(m_);
   check_alive();
-  if (!running_ || ticket != ticket_ || masked_) fail(DENSIL_INVALID, "マスクを渡す順序が違います");
+  if (!running_ || ticket != ticket_ || masked_) fail(DENSIL_INVALID, tr("masks were passed in the wrong order", "マスクを渡す順序が違います"));
   if (!job_) return;  // 渡す前に、取り消しか失敗で終わっている。結果は wait が返す
-  if (!bits || words != job_->masks * (c_.vocab / 32)) fail(DENSIL_INVALID, "マスクの長さ");
+  if (!bits || words != job_->masks * (c_.vocab / 32)) fail(DENSIL_INVALID, tr("mask length", "マスクの長さ"));
   std::memcpy(mask_.host, bits, size_t(words) * 4);
   masked_ = true;
   cv_.notify_all();
@@ -668,7 +668,7 @@ void Engine::mask(uint64_t ticket, const uint32_t* bits, uint32_t words) {
 void Engine::cancel(uint64_t ticket) {
   std::lock_guard g(m_);
   check_alive();
-  if (!running_ || ticket != ticket_) fail(DENSIL_INVALID, "投入していないステップです");
+  if (!running_ || ticket != ticket_) fail(DENSIL_INVALID, tr("this step was not submitted", "投入していないステップです"));
   cancel_ = true;
   cv_.notify_all();
 }
@@ -677,7 +677,7 @@ void Engine::wait(uint64_t ticket, densil_output* out, float* logits) {
   std::unique_lock g(m_);
   if (!running_ || ticket != ticket_) {
     check_alive();
-    fail(DENSIL_INVALID, "投入していないステップです");
+    fail(DENSIL_INVALID, tr("this step was not submitted", "投入していないステップです"));
   }
   cv_.wait(g, [&] { return !job_; });
   running_ = false;
@@ -686,7 +686,7 @@ void Engine::wait(uint64_t ticket, densil_output* out, float* logits) {
   const size_t n = last_.picks.size();
   if (n && out) std::memcpy(out, out_.host, n * sizeof *out);
   if (logits) {
-    if (host_logits_.size() < n * V_) fail(DENSIL_INVALID, "ロジットを求めていません");
+    if (host_logits_.size() < n * V_) fail(DENSIL_INVALID, tr("logits were not requested", "ロジットを求めていません"));
     std::memcpy(logits, host_logits_.data(), n * V_ * 4);
   }
 }
@@ -753,7 +753,7 @@ void Engine::step(const Job& j) {
   };
   size_t target = 0;
   for (uint32_t i = 0; i < c_.n_layer; ++i) {
-    if (cancel_) fail(DENSIL_CANCELLED, "ステップを取り消しました");
+    if (cancel_) fail(DENSIL_CANCELLED, tr("the step was cancelled", "ステップを取り消しました"));
     Layer& l = layers_[i];
     v.norm = l.attn_norm;
     gpu_.vec(v, x_, tmp_);
@@ -922,8 +922,8 @@ void Engine::finish(const Job& j, const Gpu::Vec& last) {
       gpu_.signal();  // マスクを待つ間に、ここまでの計算を進める
       std::unique_lock g(m_);
       cv_.wait(g, [&] { return masked_ || stop_ || cancel_; });
-      if (cancel_) fail(DENSIL_CANCELLED, "ステップを取り消しました");
-      if (!masked_) fail(DENSIL_INVALID, "マスクが渡されないまま終了しました");
+      if (cancel_) fail(DENSIL_CANCELLED, tr("the step was cancelled", "ステップを取り消しました"));
+      if (!masked_) fail(DENSIL_INVALID, tr("the step ended without its masks", "マスクが渡されないまま終了しました"));
     }
     gpu_.sample(h, logits_, sampler_, out_.dev);
   }
@@ -931,7 +931,7 @@ void Engine::finish(const Job& j, const Gpu::Vec& last) {
   gpu_.signal();
   gpu_.wait();
   for (int o = 0; o < O; ++o)
-    if (out_.host[o].token == ~0u) fail(DENSIL_INVALID, "選べるトークンがないマスクです");
+    if (out_.host[o].token == ~0u) fail(DENSIL_INVALID, tr("a mask that allows no token", "選べるトークンがないマスクです"));
   host_logits_.clear();
   if (O && j.flags & DENSIL_STEP_LOGITS) {
     host_logits_.resize(size_t(O) * V_);
@@ -944,20 +944,20 @@ void Engine::finish(const Job& j, const Gpu::Vec& last) {
 void Engine::commit(uint64_t ticket, const densil_commit* commits, uint32_t n) {
   std::lock_guard g(m_);
   check_idle();
-  if (ticket != ticket_ || !committable_) fail(DENSIL_INVALID, "記録できるステップではありません");
-  if (n > c_.max_seqs || (n && !commits)) fail(DENSIL_INVALID, "系列の数");
+  if (ticket != ticket_ || !committable_) fail(DENSIL_INVALID, tr("this step cannot be committed", "記録できるステップではありません"));
+  if (n > c_.max_seqs || (n && !commits)) fail(DENSIL_INVALID, tr("number of sequences", "系列の数"));
   Batch& b = commit_refs_.batch();
   int count = 0;
   for (uint32_t i = 0; i < n; ++i) {
     const densil_commit& c = commits[i];
     check_seq(c.seq, c.seq.length + c.n_tokens);
-    if (c.n_tokens && !c.tokens) fail(DENSIL_INVALID, "採用するトークン");
-    if (c.save_to != DENSIL_NONE && (!states_.layers || c.save_to < c_.states || c.save_to >= c_.states + c_.saved_states || c.save_at > c.n_tokens)) fail(DENSIL_INVALID, "状態の写し先");
+    if (c.n_tokens && !c.tokens) fail(DENSIL_INVALID, tr("accepted tokens", "採用するトークン"));
+    if (c.save_to != DENSIL_NONE && (!states_.layers || c.save_to < c_.states || c.save_to >= c_.states + c_.saved_states || c.save_at > c.n_tokens)) fail(DENSIL_INVALID, tr("state to copy to", "状態の写し先"));
     put_seq(commit_refs_, i, c.seq, c.seq.length + c.n_tokens);
     for (uint32_t k = 0; k < c.n_tokens; ++k) {
       const uint32_t t = c.tokens[k];
       if (t >= last_.tokens.size() || count == MAX_BATCH || last_.parents[t] != (k ? c.tokens[k - 1] : DENSIL_NONE) || last_.positions[t] != c.seq.length + k)
-        fail(DENSIL_INVALID, "採用するトークンは、確定した列から続く 1 本の枝にしてください");
+        fail(DENSIL_INVALID, tr("the accepted tokens must be a single branch that continues the confirmed sequence", "採用するトークンは、確定した列から続く 1 本の枝にしてください"));
       commit_src_.host[count] = t;
       b.token[count++] = {int(i), int(last_.positions[t]), 0, 0};
     }
@@ -1004,11 +1004,11 @@ void Engine::commit_draft(const Refs& r, const uint32_t* src, int n) {
 void Engine::draft(const densil_draft* d, uint32_t n, uint32_t* ids, float* scores) {
   std::lock_guard g(m_);
   check_idle();
-  if (draft_.empty()) fail(DENSIL_INVALID, "ドラフターがありません");
-  if (n && (!d || !ids || !scores)) fail(DENSIL_INVALID, "ドラフトの引数");
+  if (draft_.empty()) fail(DENSIL_INVALID, tr("there is no drafter", "ドラフターがありません"));
+  if (n && (!d || !ids || !scores)) fail(DENSIL_INVALID, tr("draft arguments", "ドラフトの引数"));
   for (uint32_t i = 0; i < n; ++i) {
     check_seq(d[i].seq, d[i].seq.length);
-    if (d[i].token >= c_.vocab) fail(DENSIL_INVALID, "語彙の範囲外のトークン");
+    if (d[i].token >= c_.vocab) fail(DENSIL_INVALID, tr("a token outside the vocabulary", "語彙の範囲外のトークン"));
   }
   const auto start = Clock::now();
   const uint32_t most = std::min(c_.max_batch / dc_.block, c_.max_seqs), rows = dc_.block - 1, K = dc_.top_k;
@@ -1097,7 +1097,7 @@ void Engine::draft_some(const densil_draft* d, int n, uint32_t* ids, float* scor
 
 void Engine::set_igpu_share(float a, float b) {
   std::lock_guard g(m_);
-  if (running_) fail(DENSIL_INVALID, "ステップの途中では変えられません");
+  if (running_) fail(DENSIL_INVALID, tr("this cannot be changed during a step", "ステップの途中では変えられません"));
   if (a < 0 || b < 0) fixed_share_.reset();
   else fixed_share_ = {std::min(a, 1.f), std::min(b, 1.f)};
 }

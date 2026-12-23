@@ -12,7 +12,7 @@ use axum::middleware::{Next, from_fn};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, tr};
 use densil_sched::Summary;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -33,7 +33,10 @@ pub fn router(app: Arc<App>, local: bool) -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completion))
         .fallback(|| async {
-            error(StatusCode::NOT_FOUND, "そのような入口はありません")
+            error(
+                StatusCode::NOT_FOUND,
+                pick("there is no such endpoint", "そのような入口はありません"),
+            )
         })
         .layer(DefaultBodyLimit::max(BODY))
         .with_state(app);
@@ -51,7 +54,13 @@ async fn only_local(r: Request, next: Next) -> Response {
     });
     match name {
         None | Some("localhost" | "127.0.0.1" | "[::1]") => next.run(r).await,
-        _ => error(StatusCode::FORBIDDEN, "localhost 以外の名前では使えません"),
+        _ => error(
+            StatusCode::FORBIDDEN,
+            pick(
+                "only localhost names are accepted",
+                "localhost 以外の名前では使えません",
+            ),
+        ),
     }
 }
 
@@ -112,7 +121,10 @@ async fn serve(app: Arc<App>, headers: HeaderMap, body: Bytes, chat: bool) -> Re
             .to_ascii_lowercase()
             .starts_with("application/json")
     }) {
-        let m = "Content-Type は application/json にしてください";
+        let m = pick(
+            "Content-Type must be application/json",
+            "Content-Type は application/json にしてください",
+        );
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, m);
     }
     let body: Value = match serde_json::from_slice(&body) {
@@ -120,7 +132,10 @@ async fn serve(app: Arc<App>, headers: HeaderMap, body: Bytes, chat: bool) -> Re
         Err(e) => {
             return error(
                 StatusCode::BAD_REQUEST,
-                &format!("JSON として読めません: {e}"),
+                &tr!(
+                    "cannot read the body as JSON: {e}",
+                    "JSON として読めません: {e}"
+                ),
             );
         }
     };
@@ -135,7 +150,7 @@ async fn serve(app: Arc<App>, headers: HeaderMap, body: Bytes, chat: bool) -> Re
         Err(_) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "リクエストの処理に失敗しました",
+                pick("the request failed", "リクエストの処理に失敗しました"),
             );
         }
     };
@@ -153,7 +168,10 @@ async fn serve(app: Arc<App>, headers: HeaderMap, body: Bytes, chat: bool) -> Re
         Reply::Accepted => {}
         Reply::Refused(e) => return refused(&e),
         Reply::Busy => {
-            let m = "待っているリクエストが上限に達しています";
+            let m = pick(
+                "too many requests are waiting",
+                "待っているリクエストが上限に達しています",
+            );
             let r = error(StatusCode::SERVICE_UNAVAILABLE, m);
             return ([(header::RETRY_AFTER, "5")], r).into_response();
         }
@@ -228,7 +246,13 @@ impl Work {
                 Reply::Done(s) => {
                     let mut why = stop_name(s.stop);
                     if why == "error" {
-                        return Err(Error::Engine("出力の制約を続けられませんでした".into()));
+                        return Err(Error::Engine(
+                            pick(
+                                "the output constraint could not continue",
+                                "出力の制約を続けられませんでした",
+                            )
+                            .into(),
+                        ));
                     }
                     if why == "stop" && self.assembler.calls > 0 {
                         why = "tool_calls";
@@ -236,7 +260,12 @@ impl Work {
                     return Ok(Next1::End(self.assembler.finish()?, why, Some(s)));
                 }
                 Reply::Failed(m) => return Err(Error::Engine(m)),
-                r => return Err(Error::Engine(format!("予想外の返事 {r:?}"))),
+                r => {
+                    return Err(Error::Engine(tr!(
+                        "unexpected reply {r:?}",
+                        "予想外の返事 {r:?}"
+                    )));
+                }
             }
         }
     }

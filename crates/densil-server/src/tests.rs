@@ -232,7 +232,7 @@ fn answers_whole_and_streamed_alike() {
     let [.., end, usage] = &v[..] else { panic!() };
     assert_eq!(end["choices"][0]["finish_reason"], "stop");
     assert!(usage["usage"]["completion_tokens"].as_u64() < Some(n as u64));
-    assert_eq!(end["warnings"], json!([FAST]));
+    assert_eq!(end["warnings"], json!([fast_warning()]));
 
     let (code, v) = s.chat(TALK, json!({"max_tokens": 3}));
     assert_eq!(

@@ -6,7 +6,7 @@
 use crate::calls::Syntax;
 use crate::channel::{CALL, END_THINK, Style, THINK};
 use crate::tokenizer::Tokenizer;
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, tr};
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::{SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenizerEnv};
 use llguidance::{Matcher, ParserFactory};
@@ -43,7 +43,10 @@ impl Grammars {
     /// `vocab` はモデルが出すロジットの数。
     pub fn new(t: &Tokenizer, vocab: u32) -> Result<Self> {
         let Some(&eos) = t.stops().first() else {
-            return Err(Error::unsupported("終わりを示すトークンのないモデル"));
+            return Err(Error::unsupported(pick(
+                "a model without an end token",
+                "終わりを示すトークンのないモデル",
+            )));
         };
         let info = TokRxInfo::new(vocab, eos);
         let trie = TokTrie::from(&info, &t.pieces(vocab as usize)).with_eos_tokens(t.stops());
@@ -84,7 +87,10 @@ impl Grammars {
         // 2 行目からは、内部で組み立てた文法の全文
         let bad = |e: String| {
             let first = e.lines().next().unwrap_or_default();
-            Error::invalid(format!("文法にできない定義です: {first}"))
+            Error::invalid(tr!(
+                "this definition cannot be turned into a grammar: {first}",
+                "文法にできない定義です: {first}"
+            ))
         };
         let parser = self
             .factory
@@ -121,7 +127,10 @@ pub struct Grammar {
 }
 
 fn broken(e: impl std::fmt::Display) -> Error {
-    Error::invalid(format!("文法の処理に失敗しました: {e:#}"))
+    Error::invalid(tr!(
+        "could not process the grammar: {e:#}",
+        "文法の処理に失敗しました: {e:#}"
+    ))
 }
 
 impl Grammar {
@@ -182,7 +191,10 @@ impl Grammar {
         let v: SimpleVob = self.m.compute_mask_or_eos().map_err(broken)?;
         let v = &v.as_slice()[..self.words];
         if v.iter().all(|&w| w == 0) {
-            return Err(broken("続けられるトークンがありません"));
+            return Err(broken(pick(
+                "no token can follow",
+                "続けられるトークンがありません",
+            )));
         }
         out.copy_from_slice(v);
         Ok(())
@@ -308,9 +320,10 @@ fn schema(s: &Value, defs: Option<&Value>) -> Result<String> {
         Value::Object(m) => m.clone(),
         Value::Bool(true) => Map::new(),
         _ => {
-            return Err(Error::invalid(
+            return Err(Error::invalid(pick(
+                "the JSON Schema must be an object",
                 "JSON Schema はオブジェクトで指定してください",
-            ));
+            )));
         }
     };
     // 引数の 1 つだけを取り出しても、共通の定義を参照できるようにする
@@ -356,22 +369,29 @@ impl Rules {
             Choice::Auto | Choice::Required => (0..self.functions.len()).collect(),
             Choice::Function(name) => {
                 let at = self.functions.iter().position(|f| &f.name == name);
-                vec![
-                    at.ok_or_else(|| Error::invalid(format!("関数 {name} は tools にありません")))?,
-                ]
+                vec![at.ok_or_else(|| {
+                    Error::invalid(tr!(
+                        "function {name} is not in tools",
+                        "関数 {name} は tools にありません"
+                    ))
+                })?]
             }
         };
         let forced = matches!(self.choice, Choice::Required | Choice::Function(_));
         if forced && calls.is_empty() {
-            return Err(Error::invalid("呼び出せる関数がありません"));
+            return Err(Error::invalid(pick(
+                "there is no function to call",
+                "呼び出せる関数がありません",
+            )));
         }
         let syntax = match self.style.syntax() {
             Some(s) => Some(s),
             None if self.functions.is_empty() => None,
             None => {
-                return Err(Error::unsupported(
+                return Err(Error::unsupported(pick(
+                    "tool calls for this model (only the formats of Muse Glimmer and Qwen3.5 or later work)",
                     "このモデルのツール呼び出し(対応しているのは、Muse Glimmer と Qwen3.5 以降の書式です)",
-                ));
+                )));
             }
         };
         let again =
@@ -463,32 +483,48 @@ impl Rules {
 impl Function {
     /// 関数 `i` を呼ぶメッセージの規則。引数は、どの順に書いてもよいが、同じものは 1 度だけ。
     fn rules(&self, i: usize, head: &str, syntax: &Syntax, g: &mut String) -> Result<()> {
-        let bad = |m: &str| Err(Error::invalid(format!("関数 {} の{m}", self.name)));
+        let bad = |m: &str| {
+            Err(Error::invalid(tr!(
+                "function {}: {m}",
+                "関数 {} の{m}",
+                self.name
+            )))
+        };
         let named = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
         if self.name.is_empty() || self.name.len() > 128 || !self.name.chars().all(named) {
-            return bad("名前には、英数字と _ - . だけを 128 文字まで使えます");
+            return bad(pick(
+                "names can only use letters, digits and _ - . and be up to 128 characters long",
+                "名前には、英数字と _ - . だけを 128 文字まで使えます",
+            ));
         }
         let whole = &self.parameters;
         if !whole.is_null() && !whole.is_object() {
-            return bad(" parameters はオブジェクトで指定してください");
+            return bad(pick(
+                "parameters must be an object",
+                " parameters はオブジェクトで指定してください",
+            ));
         }
         let empty = Map::new();
         let props = self.properties().unwrap_or(&empty);
         if props.len() > 64 {
-            return bad("引数が 64 個を超えています");
+            return bad(pick("more than 64 arguments", "引数が 64 個を超えています"));
         }
         let must: Vec<&str> = whole
             .get("required")
             .and_then(Value::as_array)
             .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect());
         if let Some(m) = must.iter().find(|m| !props.contains_key(**m)) {
-            return bad(&format!("必須の引数 {m} が properties にありません"));
+            return bad(&tr!(
+                "the required argument {m} is not in properties",
+                "必須の引数 {m} が properties にありません"
+            ));
         }
         // 名前を閉じる記号を含むと、書かれた呼び出しを読み取れない
         if !syntax.escaped
             && let Some(p) = props.keys().find(|p| p.contains(['>', '\n']))
         {
-            return bad(&format!(
+            return bad(&tr!(
+                "the argument name {p:?} contains characters this model cannot use",
                 "引数の名前 {p:?} には、このモデルでは使えない文字があります"
             ));
         }
@@ -505,7 +541,7 @@ impl Function {
             syntax.named
         );
         let end = format!("{}{}", syntax.end, syntax.after);
-        let mut line = |s: String| writeln!(g, "{s}").expect("String への書き込みは失敗しない");
+        let mut line = |s: String| writeln!(g, "{s}").expect("writing to a String cannot fail");
         let (open, end) = (quoted(&open), quoted(&end));
         if props.is_empty() {
             line(format!("call{i}: {head}{open} {end}"));
@@ -524,7 +560,7 @@ impl Function {
                 rule,
                 "\n  | arg{i}_{k} args{i}::set_bit({k}) %if bit_clear({k})"
             )
-            .expect("String への書き込みは失敗しない");
+            .expect("writing to a String cannot fail");
         }
         line(rule);
         for (k, (name, s)) in props.iter().enumerate() {

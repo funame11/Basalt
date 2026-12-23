@@ -1,12 +1,17 @@
 #pragma once
 #include "densil_abi.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace densil {
+
+// 表示する言語(densil_set_language)。文は 2 つの言語を並べて書く。
+inline std::atomic<uint32_t> language{DENSIL_LANG_EN};
+inline const char* tr(const char* en, const char* ja) { return language.load(std::memory_order_relaxed) == DENSIL_LANG_JA ? ja : en; }
 
 struct Error {
   densil_status status;

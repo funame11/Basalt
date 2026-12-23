@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 pub const ENC_F32: u32 = 0;
@@ -337,6 +337,7 @@ macro_rules! api {
 }
 
 api! {
+    set_language = b"densil_set_language\0": fn(u32);
     last_error = b"densil_last_error\0": fn() -> *const c_char;
     create = b"densil_engine_create\0": fn(*const Config, *mut E) -> Status;
     destroy = b"densil_engine_destroy\0": fn(E);

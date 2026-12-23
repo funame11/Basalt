@@ -1028,10 +1028,10 @@ constexpr size_t STAGE = 16 << 20;
 Gpu::Gpu() : d(new Impl) {
   int n = 0;
   if (const auto e = cudaGetDeviceCount(&n); e != cudaSuccess || !n)
-    fail(DENSIL_UNSUPPORTED, std::string("CUDA に対応した NVIDIA GPU が見つかりません(") + cudaGetErrorString(e) + ")");
+    fail(DENSIL_UNSUPPORTED, std::string(tr("no NVIDIA GPU that supports CUDA was found (", "CUDA に対応した NVIDIA GPU が見つかりません(")) + cudaGetErrorString(e) + ")");
   cudaDeviceProp p;
   CK(cudaGetDeviceProperties(&p, 0));
-  if (p.major < 7) fail(DENSIL_UNSUPPORTED, std::string(p.name) + " は対応していません(RTX 20 シリーズ以降が必要です)");
+  if (p.major < 7) fail(DENSIL_UNSUPPORTED, std::string(p.name) + tr(" is not supported (RTX 20 series or newer is required)", " は対応していません(RTX 20 シリーズ以降が必要です)"));
   d->dev = {p.name, p.totalGlobalMem};
   CK(cudaSetDevice(0));
   CK(cudaStreamCreate(&d->s));
@@ -1069,9 +1069,9 @@ size_t Gpu::commit(size_t budget) {
   size_t total = 0;
   for (const Want& w : wants_) total += pages(w.n);
   if (total > budget)
-    fail(DENSIL_NO_MEMORY, "VRAM の予算を超えます(必要 " + std::to_string(total >> 20) + " MiB、予算 " + std::to_string(budget >> 20) + " MiB)");
+    fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (needs ", "VRAM の予算を超えます(必要 ") + std::to_string(total >> 20) + tr(" MiB, budget ", " MiB、予算 ") + std::to_string(budget >> 20) + " MiB)");
   if (const auto e = cudaMalloc(&d->arena, total); e != cudaSuccess)
-    fail(DENSIL_NO_MEMORY, "VRAM を " + std::to_string(total >> 20) + " MiB 確保できません(" + cudaGetErrorString(e) + ")");
+    fail(DENSIL_NO_MEMORY, tr("could not allocate VRAM: ", "VRAM を ") + std::to_string(total >> 20) + tr(" MiB (", " MiB 確保できません(") + cudaGetErrorString(e) + ")");
   uint8_t* p = d->arena;
   for (const Want& w : wants_) *w.p = p, p += pages(w.n);
   wants_.clear();
@@ -1079,7 +1079,7 @@ size_t Gpu::commit(size_t budget) {
 }
 uint8_t* Gpu::alloc(size_t n) {
   uint8_t* p;
-  if (const auto e = cudaMalloc(&p, pages(n)); e != cudaSuccess) fail(DENSIL_NO_MEMORY, "VRAM を " + std::to_string(n >> 20) + " MiB 確保できません(" + cudaGetErrorString(e) + ")");
+  if (const auto e = cudaMalloc(&p, pages(n)); e != cudaSuccess) fail(DENSIL_NO_MEMORY, tr("could not allocate VRAM: ", "VRAM を ") + std::to_string(n >> 20) + tr(" MiB (", " MiB 確保できません(") + cudaGetErrorString(e) + ")");
   d->single.push_back(p);
   return p;
 }
@@ -1090,9 +1090,9 @@ void Gpu::free(uint8_t* p) {
 }
 uint8_t* Gpu::pinned(size_t n, size_t budget) {
   if (pinned_used_ + n > budget)
-    fail(DENSIL_NO_MEMORY, "固定メモリの上限を超えます(必要 " + std::to_string((pinned_used_ + n) >> 20) + " MiB、上限 " + std::to_string(budget >> 20) + " MiB)");
+    fail(DENSIL_NO_MEMORY, tr("over the pinned memory limit (needs ", "固定メモリの上限を超えます(必要 ") + std::to_string((pinned_used_ + n) >> 20) + tr(" MiB, limit ", " MiB、上限 ") + std::to_string(budget >> 20) + " MiB)");
   uint8_t* p;
-  if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) fail(DENSIL_NO_MEMORY, "固定メモリを " + std::to_string(n >> 20) + " MiB 確保できません");
+  if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) fail(DENSIL_NO_MEMORY, tr("could not allocate pinned memory: ", "固定メモリを ") + std::to_string(n >> 20) + tr(" MiB", " MiB 確保できません"));
   d->pinned.push_back(p);
   pinned_used_ += n;
   return p;
@@ -1296,7 +1296,7 @@ void Gpu::convolve(const float* x, const float* dynamic, const float* base, int 
 size_t Gpu::top_k_bytes(int O, int k) { return size_t(O) * (TOP_SEG + k) * sizeof(Key); }
 void Gpu::top_k(const float* logits, int V, int O, int k, uint8_t* work, uint32_t* ids, float* values) {
   const int S = top_segments(V);
-  if (k > TOP_MAX || S * k > TOP_SEG) fail(DENSIL_UNSUPPORTED, "候補の数");
+  if (k > TOP_MAX || S * k > TOP_SEG) fail(DENSIL_UNSUPPORTED, tr("number of candidates", "候補の数"));
   auto* keys = reinterpret_cast<Key*>(work);
   auto* top = keys + size_t(O) * TOP_SEG;
   k_top_segment<<<O * S, 256, 0, d->s>>>(logits, V, k, nullptr, nullptr, keys);
@@ -1401,7 +1401,7 @@ void Gpu::wait() {
     if (n % (1 << 20)) continue;  // 応答がなければ、GPU 側のエラーを確かめる
     const auto e = cudaStreamQuery(d->s);
     if (e != cudaErrorNotReady) CK(e);
-    if (ns(t, Clock::now()) > 30'000'000'000ull) fail(DENSIL_DEVICE, "GPU が 30 秒間応答しません");
+    if (ns(t, Clock::now()) > 30'000'000'000ull) fail(DENSIL_DEVICE, tr("the GPU has not responded for 30 seconds", "GPU が 30 秒間応答しません"));
   }
   std::atomic_thread_fence(std::memory_order_acquire);
 }

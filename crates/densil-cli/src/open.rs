@@ -1,6 +1,6 @@
 //! モデルを開くときの共通の指定と、読み込みの表示。
 
-use densil_core::Result;
+use densil_core::{Result, tr};
 use densil_plan::Place;
 use densil_sched::{Config, Options, Prepared, Runtime};
 use std::io::{IsTerminal, Write};
@@ -9,34 +9,39 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Open {
-    /// .dnst ファイル
+    /// .dnst file
     pub model: PathBuf,
-    /// コンテキスト長(トークン)。省略すると 8192 かモデルの上限
-    #[arg(short, long, default_value_t = 0)]
+    /// Context length in tokens. Defaults to 8192 or the model's limit
+    #[arg(short, long, default_value_t = 0, hide_default_value = true)]
     context: u32,
-    /// すべてのリクエストを合わせて KV に置くトークン数。省略すると自動
-    #[arg(long, default_value_t = 0, value_name = "トークン数")]
+    /// Tokens to keep in the KV cache across all requests. Automatic if left out
+    #[arg(
+        long,
+        default_value_t = 0,
+        hide_default_value = true,
+        value_name = "TOKENS"
+    )]
     kv_tokens: u32,
-    /// 使ってよい VRAM の上限(MiB)
+    /// Most VRAM to use, in MiB
     #[arg(long, value_name = "MiB")]
     vram: Option<u64>,
-    /// 使ってよい RAM の上限(MiB)
+    /// Most RAM to use, in MiB
     #[arg(long, value_name = "MiB")]
     ram: Option<u64>,
-    /// 毎ステップ PCIe で転送する層の数。省略すると自動
-    #[arg(long, value_name = "層数")]
+    /// Layers to send over PCIe every step. Automatic if left out
+    #[arg(long, value_name = "LAYERS")]
     stream: Option<u32>,
-    /// 内蔵 GPU を使わない
+    /// Don't use the integrated GPU
     #[arg(long)]
     no_igpu: bool,
-    /// ドラフターを読み込まない。空いた VRAM には FFN を置く
+    /// Don't load the drafter; use the VRAM for FFN layers instead
     #[arg(long)]
     no_draft: bool,
-    /// 実行中に、層の担当とメモリの使い方を見直さない
+    /// Don't move layers or change memory use while running
     #[arg(long)]
     fixed: bool,
-    /// CPU のスレッド数。省略すると物理コアの数
-    #[arg(long, default_value_t = 0)]
+    /// CPU threads. Defaults to the number of physical cores
+    #[arg(long, default_value_t = 0, hide_default_value = true)]
     threads: u32,
 }
 
@@ -70,7 +75,7 @@ impl Open {
     pub fn start(&self, parallel: u32, c: Config) -> Result<Runtime> {
         let p = Prepared::new(&self.model, &self.options(parallel))?;
         for n in &p.plan.notes {
-            eprintln!("注意: {n}");
+            eprintln!("{}", tr!("Note: {n}", "注意: {n}"));
         }
         start(p, c)
     }
@@ -83,14 +88,25 @@ pub fn start(p: Prepared, c: Config) -> Result<Runtime> {
     let r = p.start(c, &mut |n| {
         done += n;
         if live {
-            eprint!("\r読み込み中 {:3.0}%", done as f64 / total as f64 * 100.0);
+            eprint!(
+                "{}",
+                tr!(
+                    "\rLoading {:3.0}%",
+                    "\r読み込み中 {:3.0}%",
+                    done as f64 / total as f64 * 100.0
+                )
+            );
             let _ = std::io::stderr().flush();
         }
     })?;
     eprintln!(
-        "\r{:.1} GB を {:.0} 秒で読み込みました",
-        total as f64 / 1e9,
-        t0.elapsed().as_secs_f64()
+        "{}",
+        tr!(
+            "\rLoaded {:.1} GB in {:.0} s",
+            "\r{:.1} GB を {:.0} 秒で読み込みました",
+            total as f64 / 1e9,
+            t0.elapsed().as_secs_f64()
+        )
     );
     Ok(r)
 }

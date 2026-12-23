@@ -8,11 +8,11 @@ mod metrics;
 mod output;
 mod worker;
 
-pub use api::FAST;
+pub use api::fast_warning;
 pub use metrics::{Metrics, Snapshot};
 pub use worker::{Client, Core};
 
-use densil_core::{Error, Result};
+use densil_core::{Error, Result, pick, tr};
 use densil_engine::{Backend, Sampling};
 use densil_sched::Runtime;
 use densil_text::{ChatTemplate, Grammars, Tokenizer};
@@ -118,9 +118,22 @@ pub fn serve(mut r: Runtime, o: Options) -> Result<()> {
     let metrics = app.metrics.clone();
     let app = Arc::new(app);
     let http = Http::start(app.clone(), o.address)?;
-    eprintln!("http://{} で待ち受けています(Ctrl+C で終了)", http.address);
+    eprintln!(
+        "{}",
+        tr!(
+            "Listening on http://{} (Ctrl+C to stop)",
+            "http://{} で待ち受けています(Ctrl+C で終了)",
+            http.address
+        )
+    );
     if !o.address.ip().is_loopback() {
-        eprintln!("注意: 認証がないため、このアドレスに届く人は誰でも使えます");
+        eprintln!(
+            "{}",
+            pick(
+                "Note: there is no authentication, so anyone who can reach this address can use it",
+                "注意: 認証がないため、このアドレスに届く人は誰でも使えます"
+            )
+        );
     }
     std::thread::spawn(move || app.grammars().map(|_| ()));
     // HTTP が止まると依頼の送り手がなくなり、戻ってくる
@@ -139,7 +152,7 @@ pub struct Http {
 
 impl Http {
     pub fn start(app: Arc<App>, address: SocketAddr) -> Result<Self> {
-        let io = |e| Error::io(format!("{address} での待ち受け"), e);
+        let io = |e| Error::io(tr!("listening on {address}", "{address} での待ち受け"), e);
         let listener = std::net::TcpListener::bind(address).map_err(io)?;
         listener.set_nonblocking(true).map_err(io)?;
         let address = listener.local_addr().map_err(io)?;

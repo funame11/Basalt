@@ -1,6 +1,6 @@
 //! GGUF リーダー。仕様: <https://github.com/ggml-org/ggml/blob/master/docs/gguf.md>
 
-use densil_core::{Encoding, Error, Meta, Result, Value};
+use densil_core::{Encoding, Error, Meta, Result, Value, pick, tr};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
@@ -55,7 +55,7 @@ struct Cursor<'a> {
 }
 
 fn eof() -> Error {
-    Error::format("途中で終わっています")
+    Error::format(pick("cut off partway", "途中で終わっています"))
 }
 
 impl<'a> Cursor<'a> {
@@ -66,7 +66,7 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
     fn arr<const N: usize>(&mut self) -> Result<[u8; N]> {
-        Ok(self.take(N)?.try_into().expect("長さは確認済み"))
+        Ok(self.take(N)?.try_into().expect("length already checked"))
     }
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.arr()?))
@@ -79,8 +79,12 @@ impl<'a> Cursor<'a> {
     }
     fn string(&mut self) -> Result<String> {
         let n = self.len()?;
-        String::from_utf8(self.take(n)?.to_vec())
-            .map_err(|_| Error::format("文字列が UTF-8 ではありません"))
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| {
+            Error::format(pick(
+                "a string is not UTF-8",
+                "文字列が UTF-8 ではありません",
+            ))
+        })
     }
     fn value(&mut self, ty: u32) -> Result<Value> {
         Ok(match ty {
@@ -96,7 +100,10 @@ impl<'a> Cursor<'a> {
             9 => {
                 let (ty, n) = (self.u32()?, self.len()?);
                 if ty == 9 {
-                    return Err(Error::format("配列の入れ子には対応していません"));
+                    return Err(Error::format(pick(
+                        "nested arrays cannot be read",
+                        "配列の入れ子には対応していません",
+                    )));
                 }
                 // 要素は 1 バイト以上なので、残りより多い件数は壊れている
                 if n > self.b.len() - self.at {
@@ -111,7 +118,12 @@ impl<'a> Cursor<'a> {
             10 => Value::U64(self.u64()?),
             11 => Value::I64(i64::from_le_bytes(self.arr()?)),
             12 => Value::F64(f64::from_le_bytes(self.arr()?)),
-            t => return Err(Error::format(format!("メタデータの型 {t} は未定義です"))),
+            t => {
+                return Err(Error::format(tr!(
+                    "unknown metadata type {t}",
+                    "メタデータの型 {t} は未定義です"
+                )));
+            }
         })
     }
 }
@@ -126,12 +138,14 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
         30 => Encoding::Bf16,
         // Q2_K, Q3_K, IQ2, IQ3, IQ1, TQ1, TQ2
         10 | 11 | 16..=19 | 21 | 22 | 26 | 29 | 34 | 35 => {
-            return Err(Error::unsupported(format!(
+            return Err(Error::unsupported(tr!(
+                "{name} is quantized below 4 bits (ggml type {ty}). Densil needs at least 4 bits",
                 "{name} は 4 bit 未満で量子化されています(ggml の型 {ty})。Densil の下限は 4 bit です"
             )));
         }
         t => {
-            return Err(Error::unsupported(format!(
+            return Err(Error::unsupported(tr!(
+                "quantization of {name} (ggml type {t})",
                 "{name} の量子化形式(ggml の型 {t})"
             )));
         }
@@ -141,11 +155,17 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
 fn parse(b: &[u8]) -> Result<(Meta, Vec<TensorInfo>)> {
     let mut c = Cursor { b, at: 0 };
     if c.take(4)? != b"GGUF" {
-        return Err(Error::format("GGUF ではありません"));
+        return Err(Error::format(pick(
+            "not a GGUF file",
+            "GGUF ではありません",
+        )));
     }
     let version = c.u32()?;
     if !(2..=3).contains(&version) {
-        return Err(Error::unsupported(format!("GGUF のバージョン {version}")));
+        return Err(Error::unsupported(tr!(
+            "GGUF version {version}",
+            "GGUF のバージョン {version}"
+        )));
     }
     let (n_tensor, n_meta) = (c.len()?, c.len()?);
     let mut meta = Meta::default();
@@ -154,40 +174,62 @@ fn parse(b: &[u8]) -> Result<(Meta, Vec<TensorInfo>)> {
         let ty = c.u32()?;
         let v = c.value(ty)?;
         if meta.0.insert(key.clone(), v).is_some() {
-            return Err(Error::format(format!("メタデータ {key} が重複しています")));
+            return Err(Error::format(tr!(
+                "metadata {key} appears twice",
+                "メタデータ {key} が重複しています"
+            )));
         }
     }
     let align = match meta.u32_opt("general.alignment")? {
         None => 32,
         Some(a) if a.is_power_of_two() => a as usize,
-        Some(a) => return Err(Error::format(format!("整列の単位 {a} が不正です"))),
+        Some(a) => {
+            return Err(Error::format(tr!(
+                "invalid alignment {a}",
+                "整列の単位 {a} が不正です"
+            )));
+        }
     };
 
     let (mut tensors, mut names) = (Vec::new(), HashSet::new());
     for _ in 0..n_tensor {
         let name = c.string()?;
         if !names.insert(name.clone()) {
-            return Err(Error::format(format!("テンソル {name} が重複しています")));
+            return Err(Error::format(tr!(
+                "tensor {name} appears twice",
+                "テンソル {name} が重複しています"
+            )));
         }
-        let bad = |what: &str| Error::format(format!("テンソル {name} の{what}が不正です"));
+        let bad = |what: &str| {
+            Error::format(tr!(
+                "tensor {name} has an invalid {what}",
+                "テンソル {name} の{what}が不正です"
+            ))
+        };
         let nd = c.u32()?;
         if !(1..=4).contains(&nd) {
-            return Err(bad("次元数"));
+            return Err(bad(pick("number of dimensions", "次元数")));
         }
         let cols = c.len()?;
         let mut rows = 1usize;
         for _ in 1..nd {
-            rows = rows.checked_mul(c.len()?).ok_or_else(|| bad("寸法"))?;
+            rows = rows
+                .checked_mul(c.len()?)
+                .ok_or_else(|| bad(pick("size", "寸法")))?;
         }
         if rows == 0 || cols == 0 {
-            return Err(bad("寸法"));
+            return Err(bad(pick("size", "寸法")));
         }
         let encoding = encoding(c.u32()?, &name)?;
         let offset = c.len()?;
-        let len = encoding.bytes(rows, cols).ok_or_else(|| bad("寸法"))?;
-        let end = offset.checked_add(len).ok_or_else(|| bad("位置"))?;
+        let len = encoding
+            .bytes(rows, cols)
+            .ok_or_else(|| bad(pick("size", "寸法")))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| bad(pick("position", "位置")))?;
         if !offset.is_multiple_of(align) {
-            return Err(bad("位置"));
+            return Err(bad(pick("position", "位置")));
         }
         tensors.push(TensorInfo {
             name,
@@ -201,7 +243,8 @@ fn parse(b: &[u8]) -> Result<(Meta, Vec<TensorInfo>)> {
     for t in &mut tensors {
         let end = base.checked_add(t.range.end).filter(|&e| e <= b.len());
         let end = end.ok_or_else(|| {
-            Error::format(format!(
+            Error::format(tr!(
+                "tensor {} extends past the end of the file",
                 "テンソル {} がファイルの末尾を超えています",
                 t.name
             ))

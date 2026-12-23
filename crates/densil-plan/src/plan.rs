@@ -11,7 +11,7 @@ use crate::calibrate::Calibration;
 use crate::cost::Prediction;
 use crate::layout::{RING_SLOTS, Sizes};
 use crate::machine::Budget;
-use densil_core::{Error, Result, Shortage};
+use densil_core::{Error, Result, Shortage, pick, tr};
 use serde::Serialize;
 
 /// FFN 1 層の担当。値は C ABI と共有する。
@@ -177,7 +177,8 @@ pub fn plan(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan>
         return first;
     }
     let mut p = solve(s, b, Request { draft: false, ..r }, cal)?;
-    p.notes.push(format!(
+    p.notes.push(tr!(
+        "There is not enough VRAM, so the plan leaves out the drafter ({} MiB)",
         "VRAM が足りないため、ドラフター({} MiB)を使わずに計画しました",
         s.draft >> 20
     ));
@@ -187,9 +188,10 @@ pub fn plan(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan>
 /// 重みを VRAM の外で計算できないモデルの計画。
 fn all_resident(s: &Sizes, ffn: u64, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     if r.streamed.is_some_and(|k| k > 0) {
-        return Err(Error::invalid(
+        return Err(Error::invalid(pick(
+            "Q4_K and Q6_K weights must all be in VRAM, so they cannot be streamed",
             "Q4_K と Q6_K の重みは、すべて VRAM に置く必要があるため、転送できません",
-        ));
+        )));
     }
     let n = s.n_layer;
     let vram = VramUse {
@@ -207,13 +209,20 @@ fn all_resident(s: &Sizes, ffn: u64, b: Budget, r: Request, cal: &Calibration) -
     };
     if vram.total() > b.vram {
         return short(
-            "VRAM(Q4_K と Q6_K の重みは、すべて VRAM に置く必要があります)",
+            pick(
+                "VRAM (Q4_K and Q6_K weights must all be in VRAM)",
+                "VRAM(Q4_K と Q6_K の重みは、すべて VRAM に置く必要があります)",
+            ),
             vram.total(),
             b.vram,
         );
     }
     if s.embedding > b.ram {
-        return short("RAM(入力埋め込み)", s.embedding, b.ram);
+        return short(
+            pick("RAM (input embeddings)", "RAM(入力埋め込み)"),
+            s.embedding,
+            b.ram,
+        );
     }
     let weights = s.weights() as f64;
     Ok(Plan {
@@ -255,7 +264,10 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     // 出力ヘッドと KV は必ず VRAM に置く
     if base > b.vram {
         return Err(Error::Shortage(vec![Shortage {
-            what: "VRAM(KV キャッシュ、作業領域、出力ヘッドの最小の枠)",
+            what: pick(
+                "VRAM (the minimum for the KV cache, working memory and output head)",
+                "VRAM(KV キャッシュ、作業領域、出力ヘッドの最小の枠)",
+            ),
             required: base,
             available: b.vram,
         }]));
@@ -280,7 +292,10 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         let need = base + ring(0, 1);
         if need > b.vram {
             return Err(Error::Shortage(vec![Shortage {
-                what: "VRAM(KV キャッシュ、作業領域、出力ヘッド、転送用の最小の枠)",
+                what: pick(
+                    "VRAM (the minimum for the KV cache, working memory, output head and transfers)",
+                    "VRAM(KV キャッシュ、作業領域、出力ヘッド、転送用の最小の枠)",
+                ),
                 required: need,
                 available: b.vram,
             }]));
@@ -352,11 +367,14 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
         })
     };
     let none = candidate(0).ok_or_else(|| {
-        Error::invalid("固定メモリの上限か、コストモデルの係数(Attention を RAM に置けません)")
+        Error::invalid(pick("the pinned memory limit, or the cost model's coefficients (attention cannot go in RAM)", "固定メモリの上限か、コストモデルの係数(Attention を RAM に置けません)"))
     })?;
     let mut best = match r.streamed {
         Some(k) => candidate(k.min(n)).ok_or_else(|| {
-            Error::invalid(format!("{k} 層の転送(VRAM か固定メモリの上限を超えます)"))
+            Error::invalid(tr!(
+                "streaming {k} layers (exceeds the VRAM or pinned memory limit)",
+                "{k} 層の転送(VRAM か固定メモリの上限を超えます)"
+            ))
         })?,
         // RAM に置く層がなければ、送る必要もない
         None if none.region == Region::AllInVram => none,
@@ -384,7 +402,10 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     };
     if best.ram.total() > b.ram {
         return Err(Error::Shortage(vec![Shortage {
-            what: "RAM(VRAM に載らない重みと入力埋め込み)",
+            what: pick(
+                "RAM (weights that do not fit in VRAM, and input embeddings)",
+                "RAM(VRAM に載らない重みと入力埋め込み)",
+            ),
             required: best.ram.total(),
             available: b.ram,
         }]));
@@ -528,7 +549,7 @@ mod tests {
         let p = run(budget(7 * GB, 20 * GB), r).unwrap();
         assert!(p.draft && p.notes.is_empty());
         let p = run(budget(4 * GB, 20 * GB), r).unwrap();
-        assert!(!p.draft && p.notes[0].contains("ドラフター"));
+        assert!(!p.draft && p.notes[0].contains("drafter"));
         assert_eq!(p.region, Region::Offload);
     }
 

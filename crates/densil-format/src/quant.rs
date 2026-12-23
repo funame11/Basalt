@@ -6,7 +6,7 @@
 //! MIT License, Copyright (c) 2023-2026 The ggml authors。全文は THIRD_PARTY.md にある。
 
 use densil_core::tensor::GROUP;
-use densil_core::{Encoding, Error, Result};
+use densil_core::{Encoding, Error, Result, pick, tr};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
@@ -46,10 +46,12 @@ pub fn parse_target(name: &str) -> Result<Encoding> {
     match name.to_ascii_lowercase().as_str() {
         "q4_k" | "q4_k_m" | "q4" => Ok(Encoding::Q4K),
         "q6_k" | "q6" => Ok(Encoding::Q6K),
-        s if s.contains(['1', '2', '3']) && s.contains('q') => Err(Error::invalid(format!(
+        s if s.contains(['1', '2', '3']) && s.contains('q') => Err(Error::invalid(tr!(
+            "{name} is below 4 bits. Densil needs at least 4 bits (use q4_k or q6_k)",
             "{name} は 4 bit 未満です。Densil の下限は 4 bit です(q4_k か q6_k を指定してください)"
         ))),
-        _ => Err(Error::invalid(format!(
+        _ => Err(Error::invalid(tr!(
+            "cannot quantize to {name} (use q4_k or q6_k)",
             "量子化 {name} は使えません(q4_k か q6_k を指定してください)"
         ))),
     }
@@ -60,16 +62,23 @@ type Block = fn(&[f32], &mut [u8]);
 
 pub fn quantize(x: &[f32], to: Encoding) -> Result<Vec<u8>> {
     if !x.len().is_multiple_of(GROUP) {
-        return Err(Error::unsupported("256 の倍数でない行の量子化"));
+        return Err(Error::unsupported(pick(
+            "quantizing rows whose length is not a multiple of 256",
+            "256 の倍数でない行の量子化",
+        )));
     }
     if x.par_iter().any(|v| !v.is_finite()) {
-        return Err(Error::format("重みに NaN または無限大が含まれています"));
+        return Err(Error::format(pick(
+            "the weights contain NaN or infinity",
+            "重みに NaN または無限大が含まれています",
+        )));
     }
     let (size, f): (usize, Block) = match to {
         Encoding::Q4K => (144, q4k),
         Encoding::Q6K => (210, q6k),
         e => {
-            return Err(Error::invalid(format!(
+            return Err(Error::invalid(tr!(
+                "quantizing to {}",
                 "{} への量子化はできません",
                 e.name()
             )));
@@ -130,11 +139,21 @@ pub fn decode(b: &[u8], from: Encoding, cols: usize, out: &mut [f32]) -> Result<
             }
         },
         e @ Encoding::Int4Group => {
-            return Err(Error::unsupported(format!("{} からの変換", e.name())));
+            return Err(Error::unsupported(tr!(
+                "converting from {}",
+                "{} からの変換",
+                e.name()
+            )));
         }
     };
     let each = from.bytes(1, cols).filter(|&n| n > 0);
-    let each = each.ok_or_else(|| Error::format(format!("{} の行の長さ {cols}", from.name())))?;
+    let each = each.ok_or_else(|| {
+        Error::format(tr!(
+            "row length {cols} in {}",
+            "{} の行の長さ {cols}",
+            from.name()
+        ))
+    })?;
     b.par_chunks_exact(each)
         .zip(out.par_chunks_exact_mut(cols))
         .for_each(|(b, o)| row(b, o));

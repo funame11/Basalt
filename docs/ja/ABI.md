@@ -1,6 +1,6 @@
 <sub><a href="../ABI.md">English</a> · <b>日本語</b></sub>
 
-# C ABI v4
+# C ABI v5
 
 Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/densil_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -97,4 +97,5 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 ## エラー
 
 - C++ の例外は境界を越えない。すべて戻り値と `last_error` に変える。
+- `densil_set_language` は、`last_error` と `densil_info.note` の言語をプロセス全体で決める。既定は英語。いつ、どのスレッドから呼んでもよい。
 - `DENSIL_DEVICE` のあとは、そのエンジンを `destroy` するしかない。ほかの関数は同じエラーを返す。
