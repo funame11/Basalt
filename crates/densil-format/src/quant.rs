@@ -138,7 +138,7 @@ pub fn decode(b: &[u8], from: Encoding, cols: usize, out: &mut [f32]) -> Result<
                 q6k_block(b, o);
             }
         },
-        e @ Encoding::Int4Group => {
+        e => {
             return Err(Error::unsupported(tr!(
                 "converting from {}",
                 "{} からの変換",

@@ -75,6 +75,21 @@ typedef struct densil_draft_config {
 #define DENSIL_ENC_BF16 2u
 #define DENSIL_ENC_Q4_K 3u
 #define DENSIL_ENC_Q6_K 4u
+#define DENSIL_ENC_F16 5u
+#define DENSIL_ENC_Q2_K 6u
+#define DENSIL_ENC_Q3_K 7u
+#define DENSIL_ENC_Q5_K 8u
+#define DENSIL_ENC_Q8_0 9u
+#define DENSIL_ENC_IQ1_S 10u
+#define DENSIL_ENC_IQ1_M 11u
+#define DENSIL_ENC_IQ2_XXS 12u
+#define DENSIL_ENC_IQ2_XS 13u
+#define DENSIL_ENC_IQ2_S 14u
+#define DENSIL_ENC_IQ3_XXS 15u
+#define DENSIL_ENC_IQ3_S 16u
+#define DENSIL_ENC_IQ4_XS 17u
+#define DENSIL_ENC_IQ4_NL 18u
+#define DENSIL_ENC_Q2_0 19u
 #define DENSIL_NO_LAYER 0xFFFFFFFFu
 // 線形 Attention のテンソルの kind。L = linear_heads、K = linear_key_heads、C = (2K + L) * 128
 #define DENSIL_KIND_LINEAR_IN 26u     // [C + L * 128][d_model] Q、K、V とゲート

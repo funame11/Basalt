@@ -3,39 +3,90 @@ use serde::{Deserialize, Serialize};
 /// 量子化の単位。1 群 = 256 要素。
 pub const GROUP: usize = 256;
 
-/// 重みの格納形式。
+/// 重みの格納形式。値は C ABI と共有する(`DENSIL_ENC_*`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u32)]
 pub enum Encoding {
-    F32,
-    F16,
-    Bf16,
+    F32 = 0,
+    F16 = 5,
+    Bf16 = 2,
     /// 群ごとに係数を 1 組だけ持つ INT4(4.156 bit)。並びは docs/FORMAT.md にある。
-    Int4Group,
-    /// ggml の Q4_K(4.5 bit)。
-    Q4K,
-    /// ggml の Q6_K(6.5625 bit)。
-    Q6K,
-    /// ggml の Q8_0(8.5 bit)。変換の入力だけに使い、`.dnst` には書かない。
-    Q80,
+    Int4Group = 1,
+    // ここから下は ggml と同じ並び
+    Q2K = 6,
+    Q3K = 7,
+    Q4K = 3,
+    Q5K = 8,
+    Q6K = 4,
+    #[serde(rename = "q8_0")]
+    Q80 = 9,
+    Iq1S = 10,
+    Iq1M = 11,
+    Iq2Xxs = 12,
+    Iq2Xs = 13,
+    Iq2S = 14,
+    Iq3Xxs = 15,
+    Iq3S = 16,
+    Iq4Xs = 17,
+    Iq4Nl = 18,
+    #[serde(rename = "q2_0")]
+    Q20 = 19,
 }
 
 impl Encoding {
+    pub const ALL: [Self; 20] = [
+        Self::F32,
+        Self::Int4Group,
+        Self::Bf16,
+        Self::Q4K,
+        Self::Q6K,
+        Self::F16,
+        Self::Q2K,
+        Self::Q3K,
+        Self::Q5K,
+        Self::Q80,
+        Self::Iq1S,
+        Self::Iq1M,
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq2S,
+        Self::Iq3Xxs,
+        Self::Iq3S,
+        Self::Iq4Xs,
+        Self::Iq4Nl,
+        Self::Q20,
+    ];
+
     /// `cols` 要素の行が `rows` 行あるときのバイト数。桁あふれか、端数が出る寸法なら `None`。
     pub fn bytes(self, rows: usize, cols: usize) -> Option<usize> {
+        let (elements, bytes) = self.block();
         let n = rows.checked_mul(cols)?;
-        let grouped = |b: usize| {
-            cols.is_multiple_of(GROUP)
-                .then(|| (n / GROUP).checked_mul(b))
-                .flatten()
-        };
+        (cols.is_multiple_of(elements)).then(|| (n / elements).checked_mul(bytes))?
+    }
+
+    /// 1 ブロックの要素数とバイト数。
+    fn block(self) -> (usize, usize) {
         match self {
-            Self::F32 => n.checked_mul(4),
-            Self::F16 | Self::Bf16 => n.checked_mul(2),
-            Self::Int4Group => grouped(133),
-            Self::Q4K => grouped(144),
-            Self::Q6K => grouped(210),
-            Self::Q80 => cols.is_multiple_of(32).then(|| (n / 32).checked_mul(34))?,
+            Self::F32 => (1, 4),
+            Self::F16 | Self::Bf16 => (1, 2),
+            Self::Int4Group => (GROUP, 133),
+            Self::Q2K => (GROUP, 84),
+            Self::Q3K => (GROUP, 110),
+            Self::Q4K => (GROUP, 144),
+            Self::Q5K => (GROUP, 176),
+            Self::Q6K => (GROUP, 210),
+            Self::Q80 => (32, 34),
+            Self::Iq1S => (GROUP, 50),
+            Self::Iq1M => (GROUP, 56),
+            Self::Iq2Xxs => (GROUP, 66),
+            Self::Iq2Xs => (GROUP, 74),
+            Self::Iq2S => (GROUP, 82),
+            Self::Iq3Xxs => (GROUP, 98),
+            Self::Iq3S => (GROUP, 110),
+            Self::Iq4Xs => (GROUP, 136),
+            Self::Iq4Nl => (32, 18),
+            Self::Q20 => (64, 18),
         }
     }
 
@@ -59,9 +110,22 @@ impl Encoding {
             Self::F16 => "F16",
             Self::Bf16 => "BF16",
             Self::Int4Group => "INT4_G256",
+            Self::Q2K => "Q2_K",
+            Self::Q3K => "Q3_K",
             Self::Q4K => "Q4_K",
+            Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
             Self::Q80 => "Q8_0",
+            Self::Iq1S => "IQ1_S",
+            Self::Iq1M => "IQ1_M",
+            Self::Iq2Xxs => "IQ2_XXS",
+            Self::Iq2Xs => "IQ2_XS",
+            Self::Iq2S => "IQ2_S",
+            Self::Iq3Xxs => "IQ3_XXS",
+            Self::Iq3S => "IQ3_S",
+            Self::Iq4Xs => "IQ4_XS",
+            Self::Iq4Nl => "IQ4_NL",
+            Self::Q20 => "Q2_0",
         }
     }
 }
@@ -364,6 +428,8 @@ mod tests {
         assert_eq!(Encoding::Q6K.ram_bytes(2, 512), Some(4 * 276));
         assert_eq!(Encoding::Q80.bytes(2, 64), Some(136));
         assert_eq!(Encoding::Q80.bytes(1, 33), None);
+        assert_eq!(Encoding::Iq3S.bytes(3, 256), Some(330));
+        assert_eq!(Encoding::Q20.bytes(1, 128), Some(36));
         assert_eq!(Encoding::F32.bytes(usize::MAX, 2), None);
     }
 }

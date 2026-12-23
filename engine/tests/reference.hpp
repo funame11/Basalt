@@ -46,9 +46,12 @@ inline float half_to_float(uint16_t h) {
 }
 // 正の正規化数だけを扱う。
 inline uint16_t float_to_half(float v) {
+  const uint16_t sign = std::signbit(v) ? 0x8000 : 0;
+  v = std::fabs(v);
+  if (v < 0x1p-14f) return sign | uint16_t(std::nearbyint(v * 0x1p24f));  // 非正規化数
   int e;
   const float m = std::frexp(v, &e);
-  return uint16_t((e + 14) * 1024 + int(std::nearbyint(m * 2048)) - 1024);
+  return sign | uint16_t((e + 14) * 1024 + int(std::nearbyint(m * 2048)) - 1024);
 }
 
 // 重みを CPU 用の並びで持つ行列。

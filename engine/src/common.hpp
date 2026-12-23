@@ -32,8 +32,24 @@ constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 //   RAM: ram_form() の形式に開く。CPU と内蔵 GPU が計算する。開く必要がなければファイルと同じ並び。
 enum class Enc : uint32_t {
   Int4 = DENSIL_ENC_INT4_GROUP,
+  Bf16 = DENSIL_ENC_BF16,
   Q4K = DENSIL_ENC_Q4_K,
   Q6K = DENSIL_ENC_Q6_K,
+  F16 = DENSIL_ENC_F16,
+  Q2K = DENSIL_ENC_Q2_K,
+  Q3K = DENSIL_ENC_Q3_K,
+  Q5K = DENSIL_ENC_Q5_K,
+  Q80 = DENSIL_ENC_Q8_0,
+  Iq1S = DENSIL_ENC_IQ1_S,
+  Iq1M = DENSIL_ENC_IQ1_M,
+  Iq2Xxs = DENSIL_ENC_IQ2_XXS,
+  Iq2Xs = DENSIL_ENC_IQ2_XS,
+  Iq2S = DENSIL_ENC_IQ2_S,
+  Iq3Xxs = DENSIL_ENC_IQ3_XXS,
+  Iq3S = DENSIL_ENC_IQ3_S,
+  Iq4Xs = DENSIL_ENC_IQ4_XS,
+  Iq4Nl = DENSIL_ENC_IQ4_NL,
+  Q20 = DENSIL_ENC_Q2_0,
   // RAM だけで使う共通形式。値 = d * scale[i / 16] * value[i]。1 群は {d 単精度, scale 符号付き 8 ビット[16], value 符号付き 8 ビット[256]}
   W8 = 256,
 };
@@ -50,6 +66,22 @@ struct Mat {
       case Enc::Int4: return {128, 4, 1};
       case Enc::Q4K: return {128, 16, 0};  // aux は {d, dmin, 6 ビットの係数 16 個}
       case Enc::Q6K: return {192, 16, 2};  // codes は下位 4 ビット 128 と上位 2 ビット 64
+      case Enc::Bf16:
+      case Enc::F16: return {512, 0, 0};
+      case Enc::Q2K: return {64, 16, 4};
+      case Enc::Q3K: return {96, 12, 2};
+      case Enc::Q5K: return {160, 16, 0};
+      case Enc::Q80: return {256, 16, 0};
+      case Enc::Iq1S: return {32, 16, 2};
+      case Enc::Iq1M: return {32, 16, 8};
+      case Enc::Iq2Xxs: return {64, 0, 2};
+      case Enc::Iq2Xs: return {64, 8, 2};
+      case Enc::Iq2S: return {64, 16, 2};
+      case Enc::Iq3Xxs: return {96, 0, 2};
+      case Enc::Iq3S: return {96, 12, 2};
+      case Enc::Iq4Xs: return {128, 8, 0};
+      case Enc::Iq4Nl: return {128, 16, 0};
+      case Enc::Q20: return {64, 8, 0};
       case Enc::W8: return {276, 0, 0};
     }
     return {};
