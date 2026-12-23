@@ -65,7 +65,7 @@ impl Open {
     ///
     /// 系列ごとの状態が大きいモデルでは、同時数を増やすと VRAM が足りなくなり、かえって遅くなる。
     pub fn most_parallel(&self) -> Result<u32> {
-        let plan = |n| Prepared::new(&self.model, &self.options(n)).map(|p| p.plan);
+        let plan = |n| Prepared::new(&self.model, &self.options(n)).map(|p| p.forecast.plan);
         let key = |p: &densil_plan::Plan| (p.draft, p.count(Place::Streamed) > 0);
         let one = key(&plan(1)?);
         let fits = |&n: &u32| plan(n).is_ok_and(|p| key(&p) == one);

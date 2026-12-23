@@ -12,7 +12,8 @@ pub struct TensorInfo {
     /// 行数。3 次元以上のテンソルは、最も内側の次元だけを列として残す。
     pub rows: usize,
     pub cols: usize,
-    range: Range<usize>,
+    /// ファイルの先頭から数えた位置。
+    pub(crate) range: Range<usize>,
 }
 
 pub struct Gguf<B = memmap2::Mmap> {
@@ -32,7 +33,13 @@ impl Gguf {
 
 impl<B: AsRef<[u8]>> Gguf<B> {
     pub fn parse(data: B) -> Result<Self> {
-        let (meta, tensors) = parse(data.as_ref())?;
+        let size = data.as_ref().len();
+        Self::head(data, size)
+    }
+
+    /// 全体が `size` バイトのファイルの、先頭だけを読む。目次がすべて入っていればよい。
+    pub fn head(data: B, size: usize) -> Result<Self> {
+        let (meta, tensors) = parse(data.as_ref(), size)?;
         Ok(Self {
             data,
             meta,
@@ -44,8 +51,14 @@ impl<B: AsRef<[u8]>> Gguf<B> {
         self.tensors.iter().find(|t| t.name == name)
     }
 
+    /// 先頭だけを読んだときは、読んだ範囲にあるテンソルだけに使える。
     pub fn bytes(&self, t: &TensorInfo) -> &[u8] {
-        &self.data.as_ref()[t.range.clone()]
+        self.loaded(t).expect("the tensor is in the part read")
+    }
+
+    /// 先頭だけを読んだときに、範囲の外なら `None`。
+    pub fn loaded(&self, t: &TensorInfo) -> Option<&[u8]> {
+        self.data.as_ref().get(t.range.clone())
     }
 }
 
@@ -158,7 +171,7 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
     })
 }
 
-fn parse(b: &[u8]) -> Result<(Meta, Vec<TensorInfo>)> {
+fn parse(b: &[u8], size: usize) -> Result<(Meta, Vec<TensorInfo>)> {
     let mut c = Cursor { b, at: 0 };
     if c.take(4)? != b"GGUF" {
         return Err(Error::format(pick(
@@ -247,7 +260,7 @@ fn parse(b: &[u8]) -> Result<(Meta, Vec<TensorInfo>)> {
     }
     let base = c.at.checked_next_multiple_of(align).ok_or_else(eof)?;
     for t in &mut tensors {
-        let end = base.checked_add(t.range.end).filter(|&e| e <= b.len());
+        let end = base.checked_add(t.range.end).filter(|&e| e <= size);
         let end = end.ok_or_else(|| {
             Error::format(tr!(
                 "tensor {} extends past the end of the file",
@@ -342,6 +355,19 @@ pub(crate) mod tests {
         let m = g.tensor("m").unwrap();
         assert_eq!((m.rows, m.cols, m.encoding), (2, 256, Encoding::Q4K));
         assert_eq!(g.bytes(m), [9; 288]);
+    }
+
+    /// 目次だけの読み取りでは、データの位置を全体の大きさと比べる。
+    #[test]
+    fn the_head_is_enough_to_list_tensors() {
+        let all = sample();
+        let end = all.len() - 288;
+        let g = Gguf::head(&all[..end], all.len()).unwrap();
+        let (v, m) = (g.tensor("v").unwrap(), g.tensor("m").unwrap());
+        assert_eq!((m.rows, m.cols), (2, 256));
+        assert_eq!((g.loaded(v), g.loaded(m)), (Some(&[1; 8][..]), None));
+        assert!(Gguf::head(&all[..end], end).is_err());
+        assert!(Gguf::head(&all[..40], all.len()).is_err());
     }
 
     #[test]

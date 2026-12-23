@@ -10,7 +10,7 @@ pub mod timing;
 pub mod tuner;
 
 pub use constraint::Constraint;
-pub use runtime::{Options, Prepared, Runtime, Timing};
+pub use runtime::{Forecast, Options, Prepared, Runtime, Timing};
 pub use sched::{
     Canceller, Config, Counters, Event, Id, Params, Request, Scheduler, Speculation, Stop, Summary,
 };

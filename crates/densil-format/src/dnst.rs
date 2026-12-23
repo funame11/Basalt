@@ -381,20 +381,22 @@ fn matches(b: &Blob, data: &[u8]) -> bool {
     got.to_hex().as_str() == b.blake3
 }
 
-fn changed(s: &Source) -> Error {
+/// `at` は、元のファイルを指している `.dnst`。
+fn changed(s: &Source, at: &Path) -> Error {
     Error::format(tr!(
-        "{} has changed since the model was set up. Set it up again",
-        "{} が、モデルを準備したあとに変わっています。準備し直してください",
-        s.path.display()
+        "{} has changed since the model was set up. Delete {} and set it up again",
+        "{} が、モデルを準備したあとに変わっています。{} を消して、準備し直してください",
+        s.path.display(),
+        at.display()
     ))
 }
 
-fn open_source(s: &Source) -> Result<File> {
+fn open_source(s: &Source, at: &Path) -> Result<File> {
     let io = |e| Error::io(s.path.display(), e);
     let f = File::open(&s.path).map_err(io)?;
     match f.metadata().map_err(io)?.len() == s.size {
         true => Ok(f),
-        false => Err(changed(s)),
+        false => Err(changed(s, at)),
     }
 }
 
@@ -454,7 +456,8 @@ impl Dnst {
         let index: Index =
             serde_json::from_slice(&b).map_err(|e| bad(&tr!("index: {e}", "目次: {e}")))?;
         index.check(off)?;
-        let source = index.source.as_ref().map(open_source).transpose()?;
+        let source = index.source.as_ref();
+        let source = source.map(|s| open_source(s, path)).transpose()?;
         Ok(Self {
             file,
             source,
@@ -479,7 +482,7 @@ impl Dnst {
             rest = b;
         }
         if !matches(&t.blob, out) {
-            return Err(changed(s));
+            return Err(changed(s, &self.path));
         }
         Ok(())
     }

@@ -199,15 +199,23 @@ fn show(p: &Prepared) {
         s.local_blocks
     );
     say!(
-        "Estimate  {:.0} ms for a step of one token ({})",
-        "予測      1 トークンのステップ {:.0} ms({}係数)",
+        "Estimate  {:.0} ms for a step of {} tokens ({})",
+        "予測      {1} トークンのステップ {0:.0} ms({2}係数)",
         plan.predicted.step_s * 1e3,
+        p.tokens,
         if p.calibrated {
             pick("measured on this PC", "この PC で測った")
         } else {
             pick("standard values, not measured yet", "未較正の")
         }
     );
+    if s.sequences == 1 {
+        say!(
+            "          about {:.0} tok/s",
+            "          約 {:.0} tok/s",
+            p.speed()
+        );
+    }
     for n in &plan.notes {
         say!("Note      {n}", "注意      {n}");
     }

@@ -347,7 +347,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-09** Add the pre-tokenizers `tekken` and `dbrx` (small)
   - Depends on: nothing
   - Done when: they match llama.cpp exactly on about 30,000 tokens of text
-- [ ] **P4-10** Run a local GGUF with `launch` (medium)
+- [x] **P4-10** Run a local GGUF with `launch` (medium)
   - Depends on: P4-01, P4-06
   - Done when: it starts without copying the weights, first shows whether the model runs, its placement and expected speed, notices when the original file changes or disappears, and judges by the actual plan instead of fixed warnings (7,500 MiB of VRAM, 30,000 MiB of RAM)
 - [ ] **P4-11** `launch hf:` (medium)

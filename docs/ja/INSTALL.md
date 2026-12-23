@@ -94,11 +94,17 @@ API サーバーは OpenAI 互換です。接続先に `http://127.0.0.1:8080/v1
 ## 手元の GGUF を使う
 
 ```powershell
-densil convert Qwen3.8-27B-Q4_K_M.gguf --draft dflash-Qwen3.8-27B-Q8_0.gguf -o qwen3.8.dnst
-densil launch qwen3.8.dnst
+densil launch C:\models\my-model.gguf
+densil launch C:\models\my-model.gguf --draft C:\models\dflash-my-model.gguf
 ```
 
+最初に、この PC で動くか、重みをどこに置くか、どのくらいの速さかを表示します。動かないモデルは、理由を示して止まります。
+
+重みは写さず、元の GGUF から読みます。初回だけ、中身を確かめるために全体を 1 度読みます。元のファイルを変えたときは、次の `densil launch` で準備し直します。移したときは、新しい場所を指定してください。
+
 `--draft` は投機に使う小さなモデル(ドラフター)で、省略できます。使える GGUF は [MODELS.md](MODELS.md) にあります。
+
+元の GGUF がなくても使える 1 つのファイルにまとめるときは、`densil convert <本体.gguf> --draft <ドラフター.gguf> -o <名前>.dnst` を使います。
 
 ## 更新
 
@@ -109,7 +115,7 @@ Densil を終わらせてから、最初と同じコマンドをもう一度実�
 | 内容 | 場所 |
 |---|---|
 | 本体 | `%LOCALAPPDATA%\Programs\Densil` |
-| モデル | `%LOCALAPPDATA%\densil\models` |
+| モデル | `%LOCALAPPDATA%\densil\models`(手元の GGUF を指すファイルは、その中の `links`) |
 | 速さの測定の結果、言語の設定 | `%LOCALAPPDATA%\densil` |
 
 ## 削除

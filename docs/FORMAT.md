@@ -71,14 +71,15 @@ The minimum is stored as the product `min_base × min_mul` because it needs up t
 
 ### What conversion changes
 
-| Model | Layer matrices | Output head | Normalization and others |
-|---|---|---|---|
-| Muse Glimmer (INT4 GGUF) | Losslessly to `int4_group` | Same | As is |
-| Qwen3.5–3.8 | `q4_k` and `q6_k` as is, others to `q4_k`, except the small one for linear attention's `α` and `β` (`q6_k`) | `q4_k` and `q6_k` as is, others to `q6_k` | `f32` |
-| Llama family, Qwen3 | `q4_k` and `q6_k` as is, others to `q4_k` | Same as above | `f32` |
-| Drafter (Q8_0, BF16 and others) | `q4_k` | — | `bf16` |
+| Original weights | Stored as |
+|---|---|
+| Quantized matrices | As is. Only Q4_K matrices that can move without changing any value become `int4_group` |
+| 16-bit matrices, in a file whose other matrices are quantized | As is |
+| 16-bit and 32-bit matrices, in a file with no quantized matrices | `q4_k`. The output head and the small matrices for linear attention's `α` and `β` become `q6_k` |
+| Normalization and other vectors | `f32` |
+| Drafter matrices (Q8_0, BF16 and others) | `q4_k`. Weights not used in matrix products become `bf16` |
 
-- In the Qwen3.5–3.8 GGUF files, some matrices are more precise than `q4_k`: attention is `Q8_0` in the published Qwen3.8 27B, for example. They are requantized to `q4_k`, because the engine cannot compute `Q8_0` yet. **This part is not lossless.** [QUALITY.md](QUALITY.md) shows the effect.
+- **`densil launch <model.gguf>` does not copy the weights.** Tensors used as they are point into the GGUF through `from`. Only the tensors that change format and the drafter are written to this file. Nothing moves to `int4_group`.
 - `attn_q` in Qwen3.5–3.8 holds Q and the gate side by side for each head, so it is split into `attn_q` and `attn_gate`. `post_attention_norm` in the GGUF is the normalization before the FFN, so it is stored as `ffn_norm`.
 - Image input and the extra lookahead layers (MTP) are not stored.
 

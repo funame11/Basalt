@@ -22,6 +22,18 @@ Downloaded to `models/gguf/` on 2026-12-23 from `ggml-org/Qwen3.8-27B-GGUF` on H
 | `Qwen3.8-27B-Q4_K_M.gguf` | 19,403,678,976 | `53c76c79094c8f908c185c12a7b341454be014f18bf43f140c4589890657c8cb` |
 | `dflash-Qwen3.8-27B-Q8_0.gguf` | 2,056,414,752 | `36217a655ca56629c8e7aa594ade5e9806bd379c9fbd8fdc63aa49d7d3d28ee0` |
 
+### GSQ-RCO
+
+Downloaded to `models/gguf/` on 2026-12-23 and 24 from `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF` and `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` on Hugging Face. The SHA-256 values match those published there.
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf` | 10,442,827,840 | `63f29a2189a6b4cc31f81e093d3856ad293a5583114439f41ae1ed7af4093262` |
+| `Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf` | 11,771,546,784 | `64b53b64c7aa39f20a7e54bd80582fe595b1d745624ee8a72e92508c0326d810` |
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` | 12,627,774,976 | `744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762` |
+
+### Qwen3.8 at the same precision
+
 For the speed comparison, llama.cpp uses files reduced to the same precision as Densil, made with these commands:
 
 ```powershell

@@ -1,7 +1,7 @@
 //! モデルファイルの変換と表示。
 
 use densil_core::{Encoding, Result, pick, say, tr};
-use densil_format::convert::{Quant, convert as run_convert};
+use densil_format::convert::{Progress, Quant, convert as run_convert, link as run_link};
 use densil_format::dnst::{Dnst, Entry};
 use densil_format::quant::parse_target;
 use std::collections::BTreeMap;
@@ -48,8 +48,31 @@ pub fn convert(a: Convert) -> Result<()> {
 
 /// 進み具合を表示しながら変換する。
 pub fn run(model: &Path, draft: Option<&Path>, out: &Path, q: Quant) -> Result<()> {
+    let (bytes, s) = show(|p| run_convert(model, draft, out, q, p))?;
+    say!(
+        "Created {} ({:.2} GB in {s:.0} s)",
+        "{} を作成しました({:.2} GB、{s:.0} 秒)",
+        out.display(),
+        bytes as f64 / GB
+    );
+    Ok(())
+}
+
+/// 進み具合を表示しながら、元の GGUF を指すファイルを作る。
+pub fn link(model: &Path, draft: Option<&Path>, out: &Path) -> Result<()> {
+    let (bytes, s) = show(|p| run_link(model, draft, out, p))?;
+    say!(
+        "Checked {:.2} GB in {s:.0} s",
+        "{:.2} GB を {s:.0} 秒で確かめました",
+        bytes as f64 / GB
+    );
+    Ok(())
+}
+
+/// 処理したバイト数と、かかった秒数を返す。
+fn show(work: impl FnOnce(Progress) -> Result<()>) -> Result<(u64, f64)> {
     let (t0, mut done, live) = (Instant::now(), 0u64, std::io::stderr().is_terminal());
-    run_convert(model, draft, out, q, &mut |n, name| {
+    work(&mut |n, name| {
         done += n;
         if live {
             eprint!("\r{:6.2} GB  {name:<40}", done as f64 / GB);
@@ -59,14 +82,7 @@ pub fn run(model: &Path, draft: Option<&Path>, out: &Path, q: Quant) -> Result<(
     if live {
         eprintln!();
     }
-    say!(
-        "Created {} ({:.2} GB in {:.0} s)",
-        "{} を作成しました({:.2} GB、{:.0} 秒)",
-        out.display(),
-        done as f64 / GB,
-        t0.elapsed().as_secs_f64()
-    );
-    Ok(())
+    Ok((done, t0.elapsed().as_secs_f64()))
 }
 
 #[derive(clap::Args)]

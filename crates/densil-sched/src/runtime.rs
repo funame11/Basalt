@@ -9,7 +9,7 @@ use densil_engine::{
     Backend, LayerTime, NONE, Native, NativeConfig, Output, Pick, Sampling, SeqView, Stats, Step,
     Token,
 };
-use densil_format::dnst::Dnst;
+use densil_format::dnst::{Dnst, Index};
 use densil_plan::layout::MAX_BATCH;
 use densil_plan::{Calibration, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, plan};
 use densil_text::chat::ChatTemplate;
@@ -55,40 +55,49 @@ impl Default for Options {
     }
 }
 
-/// 起動の前に分かること。ここまでは GPU で何も確保しない。
-pub struct Prepared {
-    pub file: Dnst,
+/// モデルの目次と PC の状態から決まること。重みがまだ手元になくても求まる。
+pub struct Forecast {
     pub machine: Machine,
     pub shape: Shape,
     pub sizes: Sizes,
     pub calibration: Calibration,
     /// 係数がこの PC で測ったものか。
     pub calibrated: bool,
+    /// `plan.predicted` が、1 ステップに計算すると見込むトークン数。
+    pub tokens: f64,
     pub plan: Plan,
     options: Options,
 }
 
-impl Prepared {
-    pub fn new(path: &Path, o: &Options) -> Result<Self> {
-        Self::on(Machine::detect()?, path, o)
-    }
+/// 起動の前に分かること。ここまでは GPU で何も確保しない。
+pub struct Prepared {
+    pub file: Dnst,
+    pub forecast: Forecast,
+}
 
-    pub fn on(machine: Machine, path: &Path, o: &Options) -> Result<Self> {
-        let file = Dnst::open(path)?;
+impl std::ops::Deref for Prepared {
+    type Target = Forecast;
+    fn deref(&self) -> &Forecast {
+        &self.forecast
+    }
+}
+
+impl Forecast {
+    pub fn new(machine: Machine, index: &Index, o: &Options) -> Result<Self> {
         if machine.gpu.is_none() {
             return Err(Error::unsupported(pick(
                 "no NVIDIA GPU was found",
                 "NVIDIA の GPU が見つかりません",
             )));
         }
-        let model = &file.index.model;
+        let model = &index.model;
         let context = match o.context {
             0 => model.context.min(8192),
             n => n,
         };
         // 使えないドラフターは外して、投機なしで続ける
         let mut notes = Vec::new();
-        let draft = file.index.draft.as_ref().filter(|_| o.draft);
+        let draft = index.draft.as_ref().filter(|_| o.draft);
         let draft = draft.filter(|d| match d.check(model) {
             Ok(()) => true,
             Err(e) => {
@@ -99,7 +108,7 @@ impl Prepared {
                 false
             }
         });
-        if o.draft && file.index.draft.is_none() {
+        if o.draft && index.draft.is_none() {
             notes.push(
                 pick(
                     "This model has no drafter, so it runs without one",
@@ -110,16 +119,17 @@ impl Prepared {
         }
         let config = draft.map(|d| &d.config);
         let shape = Shape::new(model, config, context, o.parallel, o.kv_tokens)?;
-        let sizes = Sizes::new(&file.index, draft, shape);
+        let sizes = Sizes::new(index, draft, shape);
         let saved = Calibration::path(&name(model, &sizes))
             .and_then(|p| Calibration::load(&p, &key(&machine, o, model, &sizes)));
         let calibrated = saved.is_some();
         let calibration = saved.unwrap_or_default();
         let budget = machine.budget(Reserve::default(), o.vram_limit, o.ram_limit);
         let each = if draft.is_some() { 8 } else { 1 };
+        // 投機ありの単一は 8 前後、相乗りでは合計 16 前後になる(docs/DESIGN.md 6.4、6.5)
+        let tokens = f64::from((each * o.parallel).min(16));
         let request = densil_plan::Request {
-            // 投機ありの単一は 8 前後、相乗りでは合計 16 前後になる(docs/DESIGN.md 6.4、6.5)
-            tokens: f64::from((each * o.parallel).min(16)),
+            tokens,
             // 入力と出力が同じ長さで、投機ありなら 1 ステップに 3 トークンほど進むと見込む
             prefill: if draft.is_some() { 3.0 } else { 1.0 } / 64.0,
             draft: draft.is_some(),
@@ -135,20 +145,43 @@ impl Prepared {
                 ..o.clone()
             };
             let notes = plan.notes;
-            let mut p = Self::on(machine, path, &o)?;
+            let mut p = Self::new(machine, index, &o)?;
             p.plan.notes = notes;
             return Ok(p);
         }
         Ok(Self {
-            file,
             machine,
             shape,
             sizes,
             calibration,
             calibrated,
+            tokens,
             plan,
             options: o.clone(),
         })
+    }
+
+    /// 1 件だけを進めるときの、1 秒あたりのトークン数の見込み。
+    pub fn speed(&self) -> f64 {
+        // 投機ありでは、候補を作るのに 15 ms ほどかかり、1 ステップに 4 トークンほど進む(docs/BASELINE.md)
+        let (gain, more) = if self.plan.draft {
+            (4.0, 0.015)
+        } else {
+            (1.0, 0.0)
+        };
+        gain / (self.plan.predicted.step_s + more)
+    }
+}
+
+impl Prepared {
+    pub fn new(path: &Path, o: &Options) -> Result<Self> {
+        Self::on(Machine::detect()?, path, o)
+    }
+
+    pub fn on(machine: Machine, path: &Path, o: &Options) -> Result<Self> {
+        let file = Dnst::open(path)?;
+        let forecast = Forecast::new(machine, &file.index, o)?;
+        Ok(Self { file, forecast })
     }
 
     /// 読み込む重みのバイト数。
@@ -487,8 +520,8 @@ impl Runtime {
         if let Some(path) = Calibration::path(&name(&p.file.index.model, &p.sizes)) {
             c.save(&path)?;
         }
-        self.prepared.calibration = c;
-        self.prepared.calibrated = true;
+        self.prepared.forecast.calibration = c;
+        self.prepared.forecast.calibrated = true;
         self.verify(&[1, 8, 64])
     }
 
