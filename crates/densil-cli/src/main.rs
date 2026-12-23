@@ -2,6 +2,7 @@
 
 mod chat;
 mod doctor;
+mod hub;
 mod language;
 mod launch;
 mod model;

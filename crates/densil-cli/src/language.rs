@@ -169,12 +169,12 @@ const HELP: &[(&str, &str)] = &[
         "実際に読み込んで時間を測り、この PC の係数を保存する",
     ),
     (
-        "Model name (muse or qwen3.8), or a .gguf or .dnst file. If left out, choose from a list",
-        "モデルの名前(muse か qwen3.8)か、.gguf か .dnst のファイル。省略すると一覧から選ぶ",
+        "Model name (muse or qwen3.8), a .gguf or .dnst file, or hf:owner/name on Hugging Face. If left out, choose from a list",
+        "モデルの名前(muse か qwen3.8)、.gguf か .dnst のファイル、または Hugging Face の hf:所有者/名前。省略すると一覧から選ぶ",
     ),
     (
-        "GGUF file of a DFlash-2 drafter to use with a .gguf model",
-        ".gguf のモデルと一緒に使う、DFlash-2 ドラフターの GGUF ファイル",
+        "DFlash-2 drafter to use with a .gguf or hf: model: a GGUF file or hf:owner/name/file.gguf",
+        ".gguf か hf: のモデルと使う DFlash-2 ドラフター。GGUF ファイルか、hf:所有者/名前/ファイル.gguf",
     ),
     (
         "Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder",
