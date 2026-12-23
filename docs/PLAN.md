@@ -505,6 +505,25 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-23 **P4-06 done.** Plans now use the size of each layer. Brute force is impossible for 64 layers, so the criterion was checked in two parts. Against brute force on 11 layers taken from the real GSQ-RCO model (3^11 placements, 4 conditions), the gap is 0.00%. Against a search with 25 times the effort on all 64 layers (6 conditions), it is at most 2.55%. No plan exceeds the VRAM budget.
+
+  The first version looked only at sizes. It was close to the best by the formula but slower on the real PC (5.66 → 4.35 tok/s without the drafter). The layers that compress well are mostly in the first half, so the transfers bunched up in the second half and caused waits that the formula did not count. Four things were fixed:
+
+  - Prediction: follow the layers in order and count the waits for transfers.
+  - Order of roles: chosen by simulated annealing with that prediction.
+  - Tuning: waits for transfers were mistaken for serial time, so the tuner kept too many streamed layers and could not recover. PCIe bandwidth now comes directly from the time spent transferring.
+  - Calibration: models with the same structure but different quantization overwrote each other's values. They now use separate files, so **PCs calibrated earlier need `doctor --calibrate` again.**
+
+  Speeds on an RTX 4060 Laptop, with `bench -n 64 --count 3` run twice, alternating old and new (each run shown). For all three models, 160 tokens of output at temperature 0 are identical to before.
+
+  | Model | Before (tok/s) | After (tok/s) |
+  |---|---|---|
+  | Qwen3.8 27B GSQ-RCO IQ3_XXS | 17.05, 17.04 | 25.84, 25.92 |
+  | Same, without the drafter | 5.63, 5.63 | 8.81, 8.86 |
+  | Qwen3.8 27B | 15.44, 15.45 | 17.65, 17.55 |
+  | Muse Glimmer 1.5 30B | 15.55, 16.29 | 15.90, 16.75 |
+
+  For the two Qwen3.8 models, only the "after" runs use fresh calibration values. When `sweep` measured every second number of streamed layers, automatic tuning reached 95.9–102% of the best manual setting (98.5–99.4% on GSQ-RCO).
 - 2026-12-23 **P4-05 done.** The GPU computes all 16 quantized formats plus F16 and BF16, bit for bit the same as the reference for T = 1 to 18, 41 and 64. A small model that mixes all 18 formats gives identical results wherever its layers are placed. Conversion from GGUF now keeps every quantized matrix in its original format. Speed in billions of weights per second (a matrix of 360 million weights, mean of 3 measurements, within 1% at T = 1):
 
   | Format | T = 1 | T = 8 | Time at T = 8 / Q4_K |

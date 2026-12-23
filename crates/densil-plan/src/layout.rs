@@ -1,5 +1,6 @@
 //! モデルが必要とする容量。作業領域の式は engine/src の確保量と対応させる。
 
+use crate::plan::Place;
 use densil_core::{
     DraftConfig, DraftKind, Error, LinearConfig, ModelConfig, Result, TensorKind, tensor::GROUP, tr,
 };
@@ -68,17 +69,39 @@ impl Shape {
     }
 }
 
+/// FFN 1 層分の重みの大きさ。形式は行列ごとに違ってよい。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ffn {
+    /// VRAM と固定メモリに置くとき。
+    pub native: u64,
+    /// CPU と内蔵 GPU が計算するときの並び。
+    pub ram: u64,
+    /// RAM 用の並びから、元の重みを作れるか。
+    pub same: bool,
+}
+
+impl Ffn {
+    /// 常駐する層を、実行中に RAM へ移して戻すために、RAM に要る大きさ。
+    pub fn backed(&self) -> u64 {
+        // RAM の並びからは戻せないなら、外している間は元の重みも置く
+        self.ram + if self.same { 0 } else { self.native }
+    }
+}
+
+/// ある分担で、1 ステップに読む FFN の重み。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Load {
+    /// RAM 側が計算する量。
+    pub ram: u64,
+    /// PCIe で送る量。
+    pub sent: u64,
+    /// GPU が計算する層の数。
+    pub gpu: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sizes {
-    pub n_layer: u32,
-    /// VRAM と固定メモリに置く、FFN 1 層分の重み。大きさの違う層があれば、最大のもの。
-    pub ffn_layer: u64,
-    /// 同じく、CPU と内蔵 GPU が計算するときの並び。
-    pub ffn_ram: u64,
-    /// 常駐する層を、実行中に RAM へ移して戻すために、RAM に要る大きさ。
-    pub ffn_backed: u64,
-    /// VRAM に置く FFN の、全層の合計。
-    pub ffn_total: u64,
+    pub ffn: Vec<Ffn>,
     /// Attention と正規化の重み 1 層分。種類の違う層があれば、最大のもの。
     pub attn_layer: u64,
     /// 全層の Attention と正規化。
@@ -109,27 +132,30 @@ impl Sizes {
             n.map_or(t.blob.len, |n| n as u64).next_multiple_of(PAGE)
         };
         let get = |k, l| -> u64 { i.pieces(k, l).map(native).sum() };
-        let ram = |l| -> (u64, bool) {
+        let ffn = |l| {
             let kinds = TensorKind::ALL.into_iter().filter(|k| k.is_ffn_weight());
             let all = kinds.flat_map(move |k| i.pieces(k, Some(l)));
-            all.fold((0, true), |(sum, same), t| {
+            let zero = Ffn {
+                native: 0,
+                ram: 0,
+                same: true,
+            };
+            all.fold(zero, |f, t| {
                 let n = t.encoding.ram_bytes(t.rows as usize, t.cols as usize);
                 let n = n.map_or(t.blob.len, |n| n as u64);
-                let fits = same && n == t.blob.len;
-                (sum + n.next_multiple_of(PAGE), fits)
+                Ffn {
+                    native: f.native + native(t),
+                    ram: f.ram + n.next_multiple_of(PAGE),
+                    same: f.same && n == t.blob.len,
+                }
             })
         };
-        // 層によって大きさが違うモデルでも足りるよう、最大の層に合わせる
-        let each = |ffn: bool| {
-            (0..c.n_layer()).map(move |l| -> u64 {
-                TensorKind::ALL
-                    .into_iter()
-                    .filter(|k| k.per_layer() && k.is_ffn_weight() == ffn)
-                    .map(|k| get(k, Some(l)))
-                    .sum()
-            })
+        // どの層を外しても足りるよう、Attention は最大の層に合わせる
+        let attn = |l| -> u64 {
+            let kinds = TensorKind::ALL.into_iter();
+            let own = kinds.filter(|k| k.per_layer() && !k.is_ffn_weight());
+            own.map(|k| get(k, Some(l))).sum()
         };
-        let layer = |ffn| each(ffn).max().unwrap_or(0);
         // 一部の形式の計算に使う、32 要素ごとの和
         let mut all = i
             .tensors
@@ -145,21 +171,9 @@ impl Sizes {
                 .sum()
         };
         Self {
-            n_layer: c.n_layer(),
-            ffn_layer: layer(true),
-            ffn_ram: (0..c.n_layer()).map(|l| ram(l).0).max().unwrap_or(0),
-            ffn_backed: (0..c.n_layer())
-                .zip(each(true))
-                .map(|(l, native)| match ram(l) {
-                    (n, true) => n,
-                    // RAM の並びからは戻せないので、外している間は元の重みも置く
-                    (n, false) => n + native,
-                })
-                .max()
-                .unwrap_or(0),
-            ffn_total: each(true).sum(),
-            attn_layer: layer(false),
-            attn_total: each(false).sum(),
+            ffn: (0..c.n_layer()).map(ffn).collect(),
+            attn_layer: (0..c.n_layer()).map(attn).max().unwrap_or(0),
+            attn_total: (0..c.n_layer()).map(attn).sum(),
             head: get(TensorKind::Output, None) + get(TensorKind::OutputNorm, None),
             embedding: get(TensorKind::TokenEmbd, None) + bytes(true),
             draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape)),
@@ -169,9 +183,32 @@ impl Sizes {
         }
     }
 
+    pub fn n_layer(&self) -> u32 {
+        self.ffn.len() as u32
+    }
+
+    /// VRAM に置く FFN の、全層の合計。
+    pub fn ffn_total(&self) -> u64 {
+        self.ffn.iter().map(|f| f.native).sum()
+    }
+
+    /// 担当が `places` のときに読む量。
+    pub fn load(&self, places: &[Place]) -> Load {
+        let mut v = Load::default();
+        for (f, p) in self.ffn.iter().zip(places) {
+            match p {
+                Place::Ram => v.ram += f.ram,
+                Place::Streamed => v.sent += f.native,
+                Place::Resident => {}
+            }
+            v.gpu += u32::from(*p != Place::Ram);
+        }
+        v
+    }
+
     /// 行参照する入力埋め込みを除いた、毎ステップ読む重みの合計。
     pub fn weights(&self) -> u64 {
-        self.tier2() + self.ffn_total
+        self.tier2() + self.ffn_total()
     }
 
     /// Attention と出力ヘッド。

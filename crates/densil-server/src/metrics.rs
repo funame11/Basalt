@@ -40,7 +40,11 @@ impl Snapshot {
         let places = places.unwrap_or_else(|| p.layers.clone());
         let count = |x| places.iter().filter(|&&p| p == x).count() as u32;
         let layers = [Place::Resident, Place::Streamed, Place::Ram].map(count);
-        let gone = u64::from(p.count(Place::Resident).saturating_sub(layers[0]));
+        let ffn = r.prepared.sizes.ffn.iter().zip(&places);
+        let resident = ffn
+            .filter(|(_, p)| **p == Place::Resident)
+            .map(|(f, _)| f.native)
+            .sum();
         Ok(Self {
             stats: r.engine_stats()?,
             counters: r.sched.counters(),
@@ -53,12 +57,7 @@ impl Snapshot {
             ],
             pcie_peak: r.pcie_peak,
             rho: p.rho,
-            tiers: [
-                v.kv_and_work + v.ring,
-                v.draft,
-                v.tier2,
-                v.tier3.saturating_sub(gone * r.prepared.sizes.ffn_layer),
-            ],
+            tiers: [v.kv_and_work + v.ring, v.draft, v.tier2, resident],
             layers,
         })
     }

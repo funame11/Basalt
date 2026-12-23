@@ -111,8 +111,8 @@ impl Prepared {
         let config = draft.map(|d| &d.config);
         let shape = Shape::new(model, config, context, o.parallel, o.kv_tokens)?;
         let sizes = Sizes::new(&file.index, draft, shape);
-        let saved = Calibration::path(&name(model))
-            .and_then(|p| Calibration::load(&p, &key(&machine, o, model)));
+        let saved = Calibration::path(&name(model, &sizes))
+            .and_then(|p| Calibration::load(&p, &key(&machine, o, model, &sizes)));
         let calibrated = saved.is_some();
         let calibration = saved.unwrap_or_default();
         let budget = machine.budget(Reserve::default(), o.vram_limit, o.ram_limit);
@@ -226,16 +226,18 @@ impl Prepared {
 }
 
 /// 計算の量が同じモデルに、同じ名前を付ける。
-fn name(c: &ModelConfig) -> String {
-    format!("{}-{}x{}", c.arch, c.n_layer(), c.d_model)
+fn name(c: &ModelConfig, s: &Sizes) -> String {
+    // 同じ構造でも、量子化が違えば速さが違う
+    let ffn = s.ffn_total() >> 20;
+    format!("{}-{}x{}-{ffn}", c.arch, c.n_layer(), c.d_model)
 }
 
 /// 較正した値を使い回せる条件。
-fn key(m: &Machine, o: &Options, c: &ModelConfig) -> String {
+fn key(m: &Machine, o: &Options, c: &ModelConfig, s: &Sizes) -> String {
     let gpu = m.gpu.as_ref().map_or("", |g| &g.name);
     format!(
         "v5 / {} / {gpu} / threads {} / igpu {}",
-        name(c),
+        name(c, s),
         o.threads,
         !o.no_igpu
     )
@@ -342,9 +344,9 @@ impl Runtime {
     /// 空きの量に応じて、縮退の段階を進めるか戻す。
     fn react(&mut self, vram: u64, ram: u64) -> Result<()> {
         const MIB: u64 = 1 << 20;
-        let layer = self.prepared.sizes.ffn_layer;
-        let evicted = self.sched.tuner.as_ref().map_or(0, Tuner::evicted);
-        let back = u64::from(evicted) * layer;
+        let tuner = self.sched.tuner.as_ref();
+        let evicted = tuner.map_or(0, Tuner::evicted);
+        let back = tuner.map_or(0, Tuner::evicted_bytes);
         let state = if vram < 32 * MIB || ram < 512 * MIB {
             Memory::Tight
         } else if vram >= 64 * MIB + back && ram >= 1024 * MIB {
@@ -454,7 +456,10 @@ impl Runtime {
     /// 転送が少ない配置と多い配置で時間を測り、係数を求めて保存する。
     pub fn calibrate(&mut self) -> Result<Vec<Timing>> {
         let most = self.prepared.plan.movable.iter().filter(|&&m| m).count() as u32;
-        let layer = self.prepared.sizes.ffn_layer as f64;
+        // 転送しうる層の、平均の大きさ
+        let (plan, sizes) = (&self.prepared.plan, &self.prepared.sizes);
+        let sent = sizes.load(&plan.rebalanced(most)).sent;
+        let layer = sent as f64 / f64::from(most.max(1));
         let mut samples = Vec::new();
         // CPU は 8 トークン、GPU は 16 トークンずつ計算するので、時間は T に対して段になる
         for t in [1, 4, 8, 9, 10, 11, 16, 17, 24, 25, 32, 33, 64] {
@@ -475,11 +480,11 @@ impl Runtime {
         self.engine.set_places(&start)?;
         let p = &self.prepared;
         let c = Calibration::measured(
-            key(&p.machine, &p.options, &p.file.index.model),
+            key(&p.machine, &p.options, &p.file.index.model, &p.sizes),
             &samples,
             &p.calibration,
         )?;
-        if let Some(path) = Calibration::path(&name(&p.file.index.model)) {
+        if let Some(path) = Calibration::path(&name(&p.file.index.model, &p.sizes)) {
             c.save(&path)?;
         }
         self.prepared.calibration = c;
@@ -505,14 +510,9 @@ impl Runtime {
     /// 起動時の配置のまま動かすときの、T = 1 から順の予測。
     fn predicted(&self) -> Result<Vec<f64>> {
         let (p, s) = (&self.prepared.plan, &self.prepared.sizes);
-        let count = |x| u64::from(p.count(x));
-        let ram = count(Place::Ram) * s.ffn_ram;
-        let sent = count(Place::Streamed) * s.ffn_layer + p.ram.attn;
-        let gpu = p.layers.len() as u32 - p.count(Place::Ram);
         let c = &self.prepared.calibration;
-        (1..=MAX_BATCH)
-            .map(|t| Ok(c.predict(ram, sent, gpu, t.into())?.step_s))
-            .collect()
+        let time = |t: u32| p.step(s, c, &p.layers, t.into()).step_s;
+        Ok((1..=MAX_BATCH).map(time).collect())
     }
 
     pub fn timeline(&self) -> Result<Vec<LayerTime>> {

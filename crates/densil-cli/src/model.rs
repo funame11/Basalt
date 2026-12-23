@@ -19,7 +19,7 @@ pub struct Convert {
     /// GGUF file of a DFlash-2 drafter to include
     #[arg(long)]
     draft: Option<PathBuf>,
-    /// Precision of SafeTensors matrices (q4_k or q6_k). 4-bit and 6-bit GGUF files keep theirs
+    /// Precision of SafeTensors matrices (q4_k or q6_k). Quantized GGUF matrices keep theirs
     #[arg(long, value_name = "PRECISION")]
     quant: Option<String>,
     /// Precision of the SafeTensors output head (q4_k or q6_k)
