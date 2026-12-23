@@ -29,7 +29,7 @@ constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 // 置き場所によって、並びが 3 通りある。
 //   ファイル: INT4_GROUP は符号、{scale, min_base}、min_mul の順に全行分が続く。ほかは ggml のブロックの列で、codes だけがその先頭を指す。
 //   GPU(VRAM と固定メモリ): 1 群を codes、aux、mul に分ける。どれも 32 行を 1 組にし、組、群、(codes は 16 バイトごとの)行の順に並べる。
-//   RAM: ram_form() の形式に開く。CPU と内蔵 GPU が計算する。開く必要がなければファイルと同じ並び。
+//   RAM: ram_form() の並びに開く(下の Form)。CPU と内蔵 GPU が計算する。開く必要がなければファイルと同じ並び。
 enum class Enc : uint32_t {
   Int4 = DENSIL_ENC_INT4_GROUP,
   Bf16 = DENSIL_ENC_BF16,
@@ -50,9 +50,52 @@ enum class Enc : uint32_t {
   Iq4Xs = DENSIL_ENC_IQ4_XS,
   Iq4Nl = DENSIL_ENC_IQ4_NL,
   Q20 = DENSIL_ENC_Q2_0,
-  // RAM だけで使う共通形式。値 = d * scale[i / 16] * value[i]。1 群は {d 単精度, scale 符号付き 8 ビット[16], value 符号付き 8 ビット[256]}
-  W8 = 256,
 };
+// 開いた並びの形式は、元の形式の番号にこれを足して表す。
+constexpr uint32_t OPENED = 256;
+constexpr bool opened(Enc e) { return uint32_t(e) & OPENED; }
+constexpr Enc original(Enc e) { return Enc(uint32_t(e) & ~OPENED); }
+
+// RAM での開き方。値は変えない(docs/NUMERICS.md)。1 群は次の順に続く。
+//   W: {d 単精度, scale 符号付き 8 ビット[16], 値}。Min が付くものは、後ろに {dmin 単精度, min 符号付き 8 ビット[16]}
+//   F: {d 単精度[8](32 要素ごと), 値}
+// 値は、8 なら符号付き 8 ビット[256]。4 なら 4 ビットの番号 128 バイトで、level() で値に直す。番号は 32 バイトごとに 64 要素で、
+// 下位 4 ビットが前半の 32 要素、上位 4 ビットが後半の 32 要素。
+enum class Form { Same, W4, W4Min, W8, W8Min, F4, F8 };
+constexpr Form form(Enc e) {
+  switch (original(e)) {
+    case Enc::Int4:
+    case Enc::Q4K:
+    case Enc::F16:
+    case Enc::Bf16: return Form::Same;
+    case Enc::Q2K: return Form::W4Min;
+    case Enc::Q5K: return Form::W8Min;
+    case Enc::Q6K: return Form::W8;
+    case Enc::Q80: return Form::F8;
+    case Enc::Q20:
+    case Enc::Iq4Nl: return Form::F4;
+    default: return Form::W4;
+  }
+}
+constexpr int IQ4_LEVELS[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// 4 ビットの番号が表す値。内蔵 GPU が表を引かずに計算できる式になるよう、番号の割り当てを選んである。使わない番号は 0。
+constexpr int level(Enc e, int i) {
+  switch (original(e)) {
+    case Enc::Q2K: return i < 4 ? i : 0;
+    case Enc::Q3K: return i < 8 ? i - 4 : 0;
+    case Enc::Q20: return i < 4 ? i - 1 : 0;
+    case Enc::Iq1S:
+    case Enc::Iq1M: return i < 8 && i % 4 < 3 ? 8 * (i % 4) + 2 * (i / 4) - 9 : 0;  // ±1、±7、±9
+    case Enc::Iq2Xxs:
+    case Enc::Iq2Xs:
+    case Enc::Iq2S: return i % 8 < 6 ? 17 * (i % 8) + i / 8 - 43 : 0;  // ±8、±25、±43 と、使わない値
+    case Enc::Iq3Xxs: return 8 * i - 60 + (i == 15 ? 2 : i == 0 ? -2 : 0);
+    case Enc::Iq3S: return 2 * i - 15;
+    case Enc::Iq4Xs:
+    case Enc::Iq4Nl: return IQ4_LEVELS[i];
+    default: return 0;
+  }
+}
 struct Mat {
   uint8_t *codes, *aux, *mul;
   int rows, cols;
@@ -62,6 +105,10 @@ struct Mat {
     constexpr size_t all() const { return codes + aux + mul; }
   };
   static constexpr Parts parts(Enc e) {
+    if (opened(e)) {
+      constexpr size_t BYTES[] = {0, 148, 168, 276, 296, 160, 288};
+      return {BYTES[int(form(e))], 0, 0};
+    }
     switch (e) {
       case Enc::Int4: return {128, 4, 1};
       case Enc::Q4K: return {128, 16, 0};  // aux は {d, dmin, 6 ビットの係数 16 個}
@@ -82,7 +129,6 @@ struct Mat {
       case Enc::Iq4Xs: return {128, 8, 0};
       case Enc::Iq4Nl: return {128, 16, 0};
       case Enc::Q20: return {64, 8, 0};
-      case Enc::W8: return {276, 0, 0};
     }
     return {};
   }
@@ -98,8 +144,8 @@ struct Mat {
 };
 // 計算できる形式か。
 constexpr bool known(uint32_t e) { return e == DENSIL_ENC_INT4_GROUP || e == DENSIL_ENC_Q4_K || e == DENSIL_ENC_Q6_K; }
-// CPU と内蔵 GPU が計算するときの形式。復元が重い形式だけを開く。
-constexpr Enc ram_form(Enc e) { return e == Enc::Q6K ? Enc::W8 : e; }
+// CPU と内蔵 GPU が計算するときの並び。
+constexpr Enc ram_form(Enc e) { return form(e) == Form::Same ? e : Enc(uint32_t(e) | OPENED); }
 // 下限の項のために使う、活性値の和。Int4 は Act::sum、Q4K は Act::sub。
 constexpr bool uses_sum(Enc e) { return e == Enc::Int4; }
 constexpr bool uses_sub(Enc e) { return e == Enc::Q4K; }

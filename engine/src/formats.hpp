@@ -14,6 +14,8 @@ struct Group {
 
 // b はファイルの並びの 1 群。Int4 と F16、BF16、RAM だけの形式は扱わない。
 void decode(Enc e, const uint8_t* b, Group& o);
+// 続いた n 群を、RAM 用の並び(ram_form)に開く。
+void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* out);
 // 1 群を単精度に戻す。
 void to_floats(const Group& o, float* out);
 

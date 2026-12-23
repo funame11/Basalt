@@ -14,7 +14,6 @@ namespace {
 #undef DENSIL_TABLE
 
 constexpr int8_t LEVELS_IQ1[] = {-1, 0, 1}, LEVELS_IQ2[] = {8, 25, 43}, LEVELS_IQ3[] = {4, 12, 20, 28, 36, 44, 52, 62}, LEVELS_IQ3S[] = {1, 3, 5, 7, 9, 11, 13, 15};
-constexpr int8_t LEVELS_IQ4[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 uint16_t u16(const uint8_t* p) { return uint16_t(p[0] | p[1] << 8); }
 uint32_t u32(const uint8_t* p) { return u16(p) | uint32_t(u16(p + 2)) << 16; }
@@ -97,12 +96,12 @@ void decode(Enc enc, const uint8_t* b, Group& o) {
       return;
     case Enc::Iq4Nl:
       for (int k = 0; k < 8; ++k) o.d[k] = half(u16(b + k * 18));
-      for (int i = 0; i < GROUP; ++i) o.value[i] = LEVELS_IQ4[b[i / 32 * 18 + 2 + i % 16] >> i % 32 / 16 * 4 & 15];
+      for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t(IQ4_LEVELS[b[i / 32 * 18 + 2 + i % 16] >> i % 32 / 16 * 4 & 15]);
       return;
     case Enc::Iq4Xs:
       base(0);
       for (int k = 0; k < 8; ++k) pair(k, (nibble(b + 4, k) | (u16(b + 2) >> 2 * k & 3) << 4) - 32);
-      for (int i = 0; i < GROUP; ++i) o.value[i] = LEVELS_IQ4[b[8 + i / 32 * 16 + i % 16] >> i % 32 / 16 * 4 & 15];
+      for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t(IQ4_LEVELS[b[8 + i / 32 * 16 + i % 16] >> i % 32 / 16 * 4 & 15]);
       return;
     case Enc::Iq1S:
       base(0, .125f);
@@ -158,10 +157,31 @@ void decode(Enc enc, const uint8_t* b, Group& o) {
       return;
     case Enc::Int4:
     case Enc::F16:
-    case Enc::Bf16:
-    case Enc::W8: break;
+    case Enc::Bf16: break;
   }
   fail(DENSIL_UNSUPPORTED, "format " + std::to_string(uint32_t(enc)));
+}
+
+void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* out) {
+  const size_t from = Mat::parts(e).all(), to = Mat::parts(ram_form(e)).all();
+  const Form f = form(e);
+  uint8_t code[256]{};  // 値 → 番号
+  for (int i = 15; i >= 0; --i) code[uint8_t(level(e, i))] = uint8_t(i);
+  Group o;
+  for (; n; --n, b += from, out += to) {
+    decode(e, b, o);
+    uint8_t* p = out;
+    const auto put = [&](const void* a, size_t k) { std::memcpy(p, a, k), p += k; };
+    if (f == Form::F4 || f == Form::F8) put(o.d, 32);
+    else put(o.d, 4), put(o.scale, 16);
+    if (f == Form::W8 || f == Form::W8Min || f == Form::F8) {
+      put(o.value, GROUP);
+    } else {
+      for (int i = 0; i < GROUP; i += 64, p += 32)
+        for (int k = 0; k < 32; ++k) p[k] = uint8_t(code[uint8_t(o.value[i + k])] | code[uint8_t(o.value[i + k + 32])] << 4);
+    }
+    if (f == Form::W4Min || f == Form::W8Min) put(&o.dmin, 4), put(o.min, 16);
+  }
 }
 
 void to_floats(const Group& o, float* out) {

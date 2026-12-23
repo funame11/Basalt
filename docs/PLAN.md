@@ -505,6 +505,16 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-23 **P4-03 done.** The CPU computes all 16 quantized formats plus F16 and BF16, bit for bit the same as the reference. Expanded forms hold exactly the original integers and coefficients. Speed on the CPU alone, in billions of weights per second (89 million weights, median of 90 runs, measured twice within 2%, except 4% for Q4_K at T = 8):
+
+  | Form | T = 1 | T = 8 |
+  |---|---|---|
+  | Q4_K (baseline) | 76 | 49–51 |
+  | W4 (IQ1 to IQ4_XS, Q3_K) | 97–99 | 48–49 |
+  | Q2_K, IQ4_NL, Q2_0 | 86–91 | 35–42 |
+  | Q6_K, Q8_0, Q5_K | 57–63 | 39–50 |
+
+  Everything up to 4 bits passes the 90% goal at T = 1. The 5- to 8-bit formats reach 75–83%, because at about 68 GB/s they are limited by RAM. Expanding 100 million weights takes 7–21 ms, so a 27B model needs about 3 seconds more to load (estimate).
 - 2026-12-23 **P4-02 done.** The engine decodes the 16 quantized formats of stage 1. 524,288 weights per format, in random blocks, matched the official ggml build bit for bit. One formula in `NUMERICS.md` now covers every format, and the slow reference implementation in the tests follows it. The engine does not compute the new formats yet (P4-03 to P4-05).
 - 2026-12-23 **P4-01 done.** Every matrix keeps its own format (ABI v6, `.dnst` version 2). With INT4_GROUP, Q4_K and Q6_K mixed, logits matched bit for bit in every place, with the integrated GPU, and after moving layers out of VRAM and back. Linear attention whose matrices change format partway and the drafter also work. With version 1 files, `muse` and `qwen3.8` gave the same text as v0.1.0 on 3 prompts each, at the same speed (17.0 and 17.1 tok/s; 17.3 and 17.3). The drafter test now measures how often candidates change order with 4 random seeds, because one seed gave 140–150 out of 168 by chance.
 - 2026-12-23 **Phase 4 started (the owner's decision).** The four goals and the plan are in `PHASE4.md`. Commits, pushes, pull requests, merges and downloads are allowed. The first draft, which made everything Q4_K and left out formats below 4 bits, was dropped. Layers are split while every matrix keeps its precision.
