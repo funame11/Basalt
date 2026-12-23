@@ -344,7 +344,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 
 ### 4b. Easy to run (A)
 
-- [ ] **P4-09** Add the pre-tokenizers `tekken` and `dbrx` (small)
+- [x] **P4-09** Add the pre-tokenizers `tekken` and `dbrx` (small)
   - Depends on: nothing
   - Done when: they match llama.cpp exactly on about 30,000 tokens of text
 - [ ] **P4-10** Run a local GGUF with `launch` (medium)

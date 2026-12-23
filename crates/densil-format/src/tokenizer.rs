@@ -35,6 +35,8 @@ const ENDS: [&str; 5] = [
 ];
 /// Llama 3 の分割規則の名前。
 pub const LLAMA3: [&str; 3] = ["llama-bpe", "llama3", "llama-v3"];
+/// Mistral の分割規則の名前。
+pub const TEKKEN: [&str; 2] = ["tekken", "pixtral"];
 
 impl TokenizerSpec {
     pub fn from_meta(m: &Meta) -> Result<Self> {
@@ -82,10 +84,10 @@ impl TokenizerSpec {
             merges: m.strings("tokenizer.ggml.merges")?,
             bos,
             stops,
-            // 書かれていなければ、llama.cpp と同じく Llama 3 の語彙でだけ付ける
+            // 書かれていなければ、llama.cpp と同じく Llama 3 と Mistral の語彙でだけ付ける
             add_bos: m
                 .bool_opt("tokenizer.ggml.add_bos_token")?
-                .unwrap_or_else(|| LLAMA3.contains(&pre)),
+                .unwrap_or_else(|| LLAMA3.contains(&pre) || TEKKEN.contains(&pre)),
             chat_template: match m.get("tokenizer.chat_template") {
                 Some(Value::Str(s)) => Some(s.clone()),
                 _ => None,
