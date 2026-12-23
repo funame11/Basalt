@@ -505,7 +505,24 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
-- 2026-12-23 **P4-02 done.** The engine decodes the 16 quantized formats of stage 1. 524,288 weights per format, in random blocks, matched the official ggml build bit for bit. One formula in `NUMERICS.md` now covers every format, and the slow reference implementation in the tests follows it. The engine does not compute the new formats yet (P4-03 to P4-05).
+- 2026-12-23 **P4-03 and P4-04 implemented, but not marked done: some formats miss the speed criteria.** The CPU computes all 16 quantized formats plus F16 and BF16, and the integrated GPU computes the 16 quantized formats, all bit for bit the same as the reference. Expanded forms hold exactly the original integers and coefficients. Speed of each alone, in billions of weights per second (a matrix of 89 million weights, mean of 3 measurements per format, 6 for Q4_K):
+
+  | Format | CPU T = 1 | CPU T = 8 | iGPU T = 1 | iGPU T = 8 |
+  |---|---|---|---|---|
+  | Q4_K (baseline) | 76 | 50 | 68 | 43 |
+  | IQ1 to IQ3, Q3_K | 98–100 | 46–49 | 65–69 | 44–48 |
+  | IQ4_XS | 99 | 48 | 62 | 35 |
+  | Q2_K | 90 | 42 | 58 | 41 |
+  | IQ4_NL, Q2_0 | 86 | 35 | 59–60 | 24 |
+  | Q5_K | 57 | 43 | 34 | 28 |
+  | Q6_K | 62 | 49 | 40 | 32 |
+  | Q8_0 | 60 | 39 | 34 | 20 |
+
+  - P4-03: formats up to 4 bits reach at least 90% of Q4_K at T = 1. Q5_K, Q6_K and Q8_0 reach 76–82% and miss the criterion. They take about twice the bytes per weight of Q4_K and are limited by RAM bandwidth (about 68 GB/s), so no way to reach it without changing values has been found. Expanding 100 million weights takes 7–22 ms, so a 27B model needs about 3 seconds more to load (estimate; P4-07 measures a real one).
+  - P4-04: among W4, IQ1 to IQ3 and Q3_K reach at least 90% at both T = 1 and T = 8. IQ4_XS reaches 90% at T = 1 (range 60–64, within the noise) but 82% at T = 8, so it misses the criterion. Q2_K, which has a minimum, reaches 85% at T = 1.
+  - On the integrated GPU, a table lookup gave only 19 for IQ4_XS. Reassigning the codes so that values come from AND and XOR gave 62. Putting the scales in the same block as the values, which needs fewer reads, raised W4 from about 45 to 65–69.
+  - Kernels take about 2 seconds to build per format, the first time only. After that the driver's cache is used, which takes about 1 ms.
+- 2026-12-23 **P4-02 done.**- 2026-12-23 **P4-02 done.** The engine decodes the 16 quantized formats of stage 1. 524,288 weights per format, in random blocks, matched the official ggml build bit for bit. One formula in `NUMERICS.md` now covers every format, and the slow reference implementation in the tests follows it. The engine does not compute the new formats yet (P4-03 to P4-05).
 - 2026-12-23 **P4-01 done.** Every matrix keeps its own format (ABI v6, `.dnst` version 2). With INT4_GROUP, Q4_K and Q6_K mixed, logits matched bit for bit in every place, with the integrated GPU, and after moving layers out of VRAM and back. Linear attention whose matrices change format partway and the drafter also work. With version 1 files, `muse` and `qwen3.8` gave the same text as v0.1.0 on 3 prompts each, at the same speed (17.0 and 17.1 tok/s; 17.3 and 17.3). The drafter test now measures how often candidates change order with 4 random seeds, because one seed gave 140–150 out of 168 by chance.
 - 2026-12-23 **Phase 4 started (the owner's decision).** The four goals and the plan are in `PHASE4.md`. Commits, pushes, pull requests, merges and downloads are allowed. The first draft, which made everything Q4_K and left out formats below 4 bits, was dropped. Layers are split while every matrix keeps its precision.
 - 2026-12-23 **P3-17 done.** Densil has a logo, and its messages, `--help` and API errors are in English by default. `densil lang ja` or `DENSIL_LANG=ja` switches them to Japanese. The engine follows the same setting through `densil_set_language` (ABI v5). The first release is v0.1.0. Depending on P3-16 was dropped: the 8-hour test is on hold, so P3-18 waits for it instead.

@@ -91,6 +91,7 @@ class Engine {
     HostMem ram;                                 // FFN。RAM 用の並び
     int ram_id = -1;
     Mat gate{}, up{}, down{};  // ram の中の行列
+    bool igpu[2]{};            // 内蔵 GPU で計算できるか。gate と up、down
     bool same = true;          // RAM 用の並びから、GPU 用の並びを作れる
     HostMem away;              // VRAM から外している間の写し。ほかから戻せないときだけ使う
     // 線形 Attention

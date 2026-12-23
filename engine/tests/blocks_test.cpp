@@ -201,6 +201,7 @@ TEST(Blocks, EveryDeviceMatchesTheReference) {
   const auto m = Blocks::random(enc, rows, cols, rng);
   HostMem w(Mat::bytes(rows, cols, ram_form(enc)));
   const Mat open = Mat::at(w.data(), rows, cols, ram_form(enc));
+  if (ig) ig->prepare(open.enc);
   to_ram_layout(m.raw(), 0, 50, open), to_ram_layout(m.raw(), 50, rows, open);
   const int wid = ig ? ig->share(w.data(), w.size()) : 0;
   // GPU 用の並びへは、離れた行へ分けて書いても同じになる

@@ -98,10 +98,18 @@ impl Encoding {
     /// CPU と内蔵 GPU が計算するときのバイト数。復元の重い形式は、値を変えずに開いて置く
     /// (`engine/src/common.hpp` の `ram_form`)。
     pub fn ram_bytes(self, rows: usize, cols: usize) -> Option<usize> {
-        match self {
-            Self::Q6K => (rows.checked_mul(cols)? / GROUP).checked_mul(276),
-            _ => self.bytes(rows, cols),
-        }
+        let group = match self {
+            Self::F32 | Self::F16 | Self::Bf16 | Self::Int4Group | Self::Q4K => {
+                return self.bytes(rows, cols);
+            }
+            Self::Q2K => 168,
+            Self::Q5K => 296,
+            Self::Q6K => 276,
+            Self::Q80 => 288,
+            Self::Iq4Nl | Self::Q20 => 160,
+            _ => 148,
+        };
+        (rows.checked_mul(cols)? / GROUP).checked_mul(group)
     }
 
     pub fn name(self) -> &'static str {

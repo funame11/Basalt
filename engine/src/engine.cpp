@@ -246,7 +246,11 @@ Engine::Engine(const densil_config& c)
       ids_ = {igpu_->share(q1_.host, D_ * T), igpu_->share(sum1_.host, sums), igpu_->share(sub1_.host, D_ / GROUP * T * 32), igpu_->share(scale1_.host, sums),
               id(g_), id(u_), id(q2_), id(sum2_), id(sub2_), id(scale2_), igpu_->share(y_.host, D_ * T * 4)};
       for (Layer& l : layers_)
-        if (l.ram.size()) l.ram_id = id(l.ram);
+        if (l.ram.size()) {
+          l.ram_id = id(l.ram);
+          const bool gate = igpu_->prepare(l.gate.enc), up = igpu_->prepare(l.up.enc);
+          l.igpu[0] = gate && up, l.igpu[1] = igpu_->prepare(l.down.enc);
+        }
     } catch (const Error& e) {
       igpu_note_ = e.what;
       igpu_.reset();
@@ -892,7 +896,7 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   float* share = share_[std::bit_width(unsigned(T) - 1)];
   // CPU が受け持つ行数。内蔵 GPU の行は 64 の倍数にする
   const auto split = [&](int rows, int k) {
-    if (!igpu_) return rows;
+    if (!igpu_ || !l.igpu[k]) return rows;
     const float f = fixed_share_ ? (*fixed_share_)[k] : share[k];
     return std::clamp(int(float(rows) * (1 - f)) / 64 * 64, 0, rows);
   };

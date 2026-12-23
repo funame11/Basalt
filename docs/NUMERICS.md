@@ -112,9 +112,17 @@ F16 and BF16:
 
 The CPU and the integrated GPU read formats that are slow to unpack in an expanded form. Expanding only rearranges integers, so the result is the same bit for bit.
 
-| Form | One group (256 elements) | Used for |
-|---|---|---|
-| W8 | 276 bytes: `d` (f32), 16 scales (int8), 256 values (int8) | Q6_K (`value = code − 32`) |
+| Form | One group (256 elements) | Bytes | Used for |
+|---|---|---|---|
+| W4 | 16 `scale` (int8), 256 numbers of 4 bits; separately `d` (f32) | 148 | IQ1 to IQ4_XS, Q3_K |
+| W4 with min | 16 `scale`, 16 `min` (int8), 256 numbers of 4 bits; separately `d` and `dmin` (f32) | 168 | Q2_K |
+| W8 | 16 `scale` (int8), 256 `value` (int8); separately `d` (f32) | 276 | Q6_K |
+| W8 with min | 16 `scale`, 16 `min`, 256 `value` (int8); separately `d` and `dmin` (f32) | 296 | Q5_K |
+| F4 | 256 numbers of 4 bits; separately 8 `d` (f32) | 160 | IQ4_NL, Q2_0 |
+| F8 | 256 `value` (int8); separately 8 `d` (f32) | 288 | Q8_0 |
+| As is | The same blocks as the file | | INT4_GROUP, Q4_K, F16, BF16 |
+
+Coefficients marked "separately" are stored together after the blocks of all rows of the matrix. A 4-bit number stands for one of up to 16 values; `level()` in `engine/src/common.hpp` gives the values for each format.
 
 ### Linear attention (Gated DeltaNet)
 
