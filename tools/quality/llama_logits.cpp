@@ -3,7 +3,7 @@
 //   cuda: 行列積をすべて GPU で計算する。活性値は INT8(Q8_1、32 個ごとに 1 つの係数)になる
 //   cpu:  すべて CPU で計算する。活性値は INT8(Q8_K、256 個ごとに 1 つの係数)になる
 // 入力: 系列数、続けて系列ごとに「入力部分の長さ 全体の長さ トークン列」
-// 出力: 選んだ位置ごとに float × 語彙数。位置の選び方は crates/basalt-sched/examples/logits.rs と同じ。
+// 出力: 選んだ位置ごとに float × 語彙数。位置の選び方は crates/densil-sched/examples/logits.rs と同じ。
 #include "ggml-backend.h"
 #include "llama.h"
 #include <algorithm>

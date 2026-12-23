@@ -1,21 +1,21 @@
 #pragma once
-#include "basalt_abi.h"
+#include "densil_abi.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
-namespace basalt {
+namespace densil {
 
 struct Error {
-  basalt_status status;
+  densil_status status;
   std::string what;
 };
-[[noreturn]] inline void fail(basalt_status s, std::string what) { throw Error{s, std::move(what)}; }
+[[noreturn]] inline void fail(densil_status s, std::string what) { throw Error{s, std::move(what)}; }
 
 // HEAD_DIM はドラフターと線形 Attention のヘッドの次元。本体の Attention は 128 か 256
-constexpr int GROUP = 256, HEAD_DIM = 128, KV_BLOCK = BASALT_KV_BLOCK, MAX_BATCH = 64;
+constexpr int GROUP = 256, HEAD_DIM = 128, KV_BLOCK = DENSIL_KV_BLOCK, MAX_BATCH = 64;
 constexpr size_t PAGE = 4096;
 constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 
@@ -27,7 +27,7 @@ constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 // GPU 用の並びは INT4 と同じ組の順で、1 群につき次を持つ。
 //   Q4_K: 符号 128、{d, dmin, 6 ビットの係数 16 個} 16
 //   Q6_K: 下位 4 ビット 128 と上位 2 ビット 64、係数 16、d 2
-enum class Enc : uint32_t { Int4 = BASALT_ENC_INT4_GROUP, Q4K = BASALT_ENC_Q4_K, Q6K = BASALT_ENC_Q6_K };
+enum class Enc : uint32_t { Int4 = DENSIL_ENC_INT4_GROUP, Q4K = DENSIL_ENC_Q4_K, Q6K = DENSIL_ENC_Q6_K };
 struct Mat {
   uint8_t *codes, *aux, *mul;
   int rows, cols;
@@ -67,4 +67,4 @@ inline uint64_t ns(Clock::time_point a, Clock::time_point b) {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
 }
 
-}  // namespace basalt
+}  // namespace densil

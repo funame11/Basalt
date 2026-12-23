@@ -1,0 +1,28 @@
+[package]
+name = "densil-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "densil"
+path = "src/main.rs"
+
+[dependencies]
+densil-core.workspace = true
+densil-format.workspace = true
+clap.workspace = true
+densil-server.workspace = true
+densil-engine.workspace = true
+densil-plan.workspace = true
+densil-sched.workspace = true
+densil-text.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

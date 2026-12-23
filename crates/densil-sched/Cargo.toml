@@ -1,0 +1,20 @@
+[package]
+name = "densil-sched"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+densil-core.workspace = true
+densil-format.workspace = true
+densil-plan.workspace = true
+densil-engine.workspace = true
+densil-text.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

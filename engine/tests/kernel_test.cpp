@@ -8,7 +8,7 @@
 
 #include <bit>
 
-using namespace basalt;
+using namespace densil;
 
 namespace {
 
@@ -233,7 +233,7 @@ static void check_attention(int window, bool draft) {
   const auto table = gpu().share<uint32_t>(2 * stride), src = gpu().share<uint32_t>(MAX_BATCH);
   // 系列 1 だけを使う。範囲から外れたブロックは返したものとし、番号を無効にする
   const uint32_t blocks[] = {5, 0, 6, 2};
-  for (int i = 0; i < 2 * stride; ++i) table.host[i] = i < stride ? BASALT_NONE : blocks[i - stride];
+  for (int i = 0; i < 2 * stride; ++i) table.host[i] = i < stride ? DENSIL_NONE : blocks[i - stride];
   const Refs refs{batch.dev, table.dev, table.dev, stride}, store{kept.dev, table.dev, table.dev, stride};
   ref::Vec qn(dim), kn(dim);
   const auto qns = gpu().share<float>(dim), kns = gpu().share<float>(dim);
@@ -243,7 +243,7 @@ static void check_attention(int window, bool draft) {
   std::vector<double> all;
   const auto run = [&](int T, bool tree) {
     const int rows = 2 * QD + 2 * KD, length = int(keys.size());
-    for (int i = 0; window && i < (length + 1 - window) / KV_BLOCK; ++i) table.host[stride + i] = BASALT_NONE;
+    for (int i = 0; window && i < (length + 1 - window) / KV_BLOCK; ++i) table.host[stride + i] = DENSIL_NONE;
     std::vector<std::vector<int>> path(T);
     for (int t = 0; t < T; ++t) {
       const int parent = tree ? int(rng()() % unsigned(t + 1)) - 1 : t - 1;
@@ -465,13 +465,13 @@ struct Sampler {
   Gpu g;
   uint8_t* work;
   Shared<float> raw, logits;
-  Shared<basalt_output> out;
+  Shared<densil_output> out;
   Shared<uint32_t> masks;
   Shared<Draw> draws;
   Sampler(int v, int o) : V(v), O(o) {
     g.reserve(&work, Gpu::sampler_bytes(V, O));
     g.commit(1 << 26);
-    raw = g.share<float>(size_t(V) * O), logits = g.share<float>(size_t(V) * O), out = g.share<basalt_output>(O);
+    raw = g.share<float>(size_t(V) * O), logits = g.share<float>(size_t(V) * O), out = g.share<densil_output>(O);
     masks = g.share<uint32_t>(V / 32 * 2), draws = g.share<Draw>(O);
   }
   void run(float cap = 0) {
@@ -480,7 +480,7 @@ struct Sampler {
     g.sample(h, logits.dev, work, out.dev);
     g.sync();
   }
-  void run(basalt_sampling s, uint32_t position = 0, uint32_t mask = BASALT_NONE, float cap = 0) {
+  void run(densil_sampling s, uint32_t position = 0, uint32_t mask = DENSIL_NONE, float cap = 0) {
     for (int o = 0; o < O; ++o) draws.host[o] = {s, mask, position + uint32_t(o)};
     run(cap);
   }
@@ -491,7 +491,7 @@ TEST(Sampling, GreedyMaskAndLogprob) {
   Sampler s(4096, 3);
   for (int i = 0; i < s.V * s.O; ++i) s.raw.host[i] = noise(3);
   s.raw.host[900 * 3 + 1] = s.raw.host[17 * 3 + 1] = s.raw.host[3000 * 3 + 1] = 50;  // 同点
-  s.run({0, 0, 1, 0, 0}, 0, BASALT_NONE, 20);
+  s.run({0, 0, 1, 0, 0}, 0, DENSIL_NONE, 20);
   for (int o = 0; o < 3; ++o) {
     int best = 0;
     double z = 0;
@@ -509,11 +509,11 @@ TEST(Sampling, GreedyMaskAndLogprob) {
   second[0] &= ~(1u << 17);
   s.run({0, 0, 1, 0, 0}, 0, 1);
   EXPECT_EQ(s.out.host[1].token, 900u);
-  s.draws.host[1].mask = BASALT_NONE;  // マスクは出力ごとに選べる
+  s.draws.host[1].mask = DENSIL_NONE;  // マスクは出力ごとに選べる
   s.run();
   EXPECT_EQ(s.out.host[1].token, 17u);
   std::fill_n(second, s.V / 32, 0u);
-  for (const basalt_sampling c : {basalt_sampling{0, 0, 1, 0, 0}, {1, 1, .9f, 0, 0}, {1, 1, .9f, 0, 20}}) {
+  for (const densil_sampling c : {densil_sampling{0, 0, 1, 0, 0}, {1, 1, .9f, 0, 0}, {1, 1, .9f, 0, 20}}) {
     s.run(c, 0, 1);
     EXPECT_EQ(s.out.host[0].token, ~0u);
   }
@@ -526,7 +526,7 @@ TEST(Sampling, ShortcutMatchesTheFullSort) {
   std::fill_n(s.masks.host, s.V / 32, 0x5A5A5A5Au);
   // 上位 k 個だけを許すマスクを使えば、遅い経路でも候補が同じになる
   for (int k : {1, 5, 64})
-    for (const basalt_sampling c : {basalt_sampling{7, 1, 1, 0, 0}, {8, .6f, .8f, 0, 0}, {9, 1.4f, .95f, .1f, 0}}) {
+    for (const densil_sampling c : {densil_sampling{7, 1, 1, 0, 0}, {8, .6f, .8f, 0, 0}, {9, 1.4f, .95f, .1f, 0}}) {
       for (int o = 1; o < s.O; ++o)
         for (int i = 0; i < s.V; ++i) s.raw.host[i * s.O + o] = s.raw.host[i * s.O];
       std::vector<int> order;
@@ -540,7 +540,7 @@ TEST(Sampling, ShortcutMatchesTheFullSort) {
         auto fast = c;
         fast.top_k = uint32_t(k);
         s.run(fast, p, 0);
-        const std::vector<basalt_output> got(s.out.host, s.out.host + s.O);
+        const std::vector<densil_output> got(s.out.host, s.out.host + s.O);
         s.run(c, p, 1);
         for (int o = 0; o < s.O; ++o) ASSERT_EQ(got[o].token, s.out.host[o].token) << "k=" << k << " 位置 " << p + o;
       }
@@ -556,7 +556,7 @@ TEST(Sampling, FollowsTheFilteredDistribution) {
   std::vector<int> order(s.V);
   for (int i = 0; i < s.V; ++i) order[i] = i;
   std::sort(order.begin(), order.end(), [&](int a, int b) { return l[a] > l[b]; });
-  for (const basalt_sampling c : {basalt_sampling{3, .7f, 1, 0, 8}, {4, 1.3f, .3f, 0, 0}, {5, 1, 1, .4f, 0}, {6, .9f, .8f, .2f, 40}}) {
+  for (const densil_sampling c : {densil_sampling{3, .7f, 1, 0, 8}, {4, 1.3f, .3f, 0, 0}, {5, 1, 1, .4f, 0}, {6, .9f, .8f, .2f, 40}}) {
     // 期待する分布: top-k、top-p、min-p の順に絞り、温度を適用する
     int n = c.top_k ? int(c.top_k) : s.V;
     double z = 0, cum = 0;
@@ -648,7 +648,7 @@ TEST(Igpu, SharedMemoryStaysCoherent) try {
 }
 
 // 各担当を単独で動かしたときの速度。通常のテストでは動かさない:
-//   basalt_engine_tests --gtest_also_run_disabled_tests --gtest_filter=*Throughput
+//   densil_engine_tests --gtest_also_run_disabled_tests --gtest_filter=*Throughput
 TEST(Matmul, DISABLED_Throughput) {
   const int rows = 19968, cols = 6656, G = cols / GROUP, copies = 3;
   const size_t bytes = Mat::bytes(rows, cols);

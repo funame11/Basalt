@@ -5,7 +5,7 @@ param([switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $dist = Join-Path $root 'dist'
-$name = 'basalt-windows-x64'
+$name = 'densil-windows-x64'
 if (-not $NoBuild) {
     & (Join-Path $PSScriptRoot 'engine.ps1') -Gpu all
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -15,7 +15,7 @@ if (-not $NoBuild) {
 $stage = Join-Path $dist $name
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory $stage -Force | Out-Null
-foreach ($f in 'target\release\basalt.exe', 'engine\build\basalt_engine.dll', 'THIRD_PARTY.md') { Copy-Item (Join-Path $root $f) $stage }
+foreach ($f in 'target\release\densil.exe', 'engine\build\densil_engine.dll', 'THIRD_PARTY.md') { Copy-Item (Join-Path $root $f) $stage }
 $license = Join-Path $root 'LICENSE'
 if (Test-Path $license) { Copy-Item $license $stage } else { Write-Warning 'LICENSE がありません。このまま配布しないでください。' }
 # CUDA ランタイムと CUB の条件

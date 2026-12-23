@@ -1,5 +1,5 @@
 // ggml の Q4_K と Q6_K を使うモデル(Llama 系、Qwen3)。すべて VRAM に置く。
-#include "basalt_abi.h"
+#include "densil_abi.h"
 #include "blocks.hpp"
 #include "cpu.hpp"
 #include "engine.hpp"
@@ -11,7 +11,7 @@
 #include <future>
 #include <map>
 
-using namespace basalt;
+using namespace densil;
 
 namespace {
 
@@ -37,7 +37,7 @@ struct Model {
       auto& v = vecs[{l, k}];
       for (int j = 0; j < c; ++j) v.push_back(n(rng));
     };
-    mat(BASALT_NO_LAYER, TokenEmbd, V, D), mat(BASALT_NO_LAYER, Output, V, D), vec(BASALT_NO_LAYER, OutputNorm, D);
+    mat(DENSIL_NO_LAYER, TokenEmbd, V, D), mat(DENSIL_NO_LAYER, Output, V, D), vec(DENSIL_NO_LAYER, OutputNorm, D);
     const int kd = s.kv_heads * HEAD_DIM;
     for (uint32_t l = 0; l < LAYERS; ++l) {
       mat(l, AttnQ, QD, D), mat(l, AttnK, kd, D), mat(l, AttnV, kd, D), mat(l, AttnOutput, D, QD);
@@ -59,7 +59,7 @@ struct Model {
     std::mt19937 rng(seed);
     std::normal_distribution<float> noise(0, 1);
     std::vector<ref::Vec> h;
-    for (uint32_t t : tokens) h.push_back(mats.at({BASALT_NO_LAYER, TokenEmbd}).row(int(t)));
+    for (uint32_t t : tokens) h.push_back(mats.at({DENSIL_NO_LAYER, TokenEmbd}).row(int(t)));
     const auto add = [&](ref::Vec& a, const ref::Vec& b) {
       for (size_t i = 0; i < a.size(); ++i) a[i] += jitter ? b[i] * (1 + jitter * noise(rng)) : b[i];
     };
@@ -97,55 +97,55 @@ struct Model {
         add(h[p], M(FfnDown, g));
       }
     }
-    for (auto& x : h) x = mats.at({BASALT_NO_LAYER, Output}).mul(ref::rms_norm(x, &vecs.at({BASALT_NO_LAYER, OutputNorm}), 1e-6));
+    for (auto& x : h) x = mats.at({DENSIL_NO_LAYER, Output}).mul(ref::rms_norm(x, &vecs.at({DENSIL_NO_LAYER, OutputNorm}), 1e-6));
     return h;
   }
-  uint32_t features() const { return BASALT_MODEL_BLOCK_WEIGHTS | (s.qwen ? BASALT_MODEL_QK_NORM | BASALT_MODEL_HALF_ROPE : 0); }
+  uint32_t features() const { return DENSIL_MODEL_BLOCK_WEIGHTS | (s.qwen ? DENSIL_MODEL_QK_NORM | DENSIL_MODEL_HALF_ROPE : 0); }
 };
 
-basalt_status create(const Model& m, uint64_t vram, basalt_engine** e, uint32_t place = BASALT_PLACE_RESIDENT) {
-  const std::vector<basalt_layer> ls(LAYERS, {place, 1u << place, BASALT_PLACE_RESIDENT, 0, 1e6f});
-  basalt_config c{};
+densil_status create(const Model& m, uint64_t vram, densil_engine** e, uint32_t place = DENSIL_PLACE_RESIDENT) {
+  const std::vector<densil_layer> ls(LAYERS, {place, 1u << place, DENSIL_PLACE_RESIDENT, 0, 1e6f});
+  densil_config c{};
   c.struct_size = sizeof c;
   c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = uint32_t(m.s.kv_heads), c.head_dim = HEAD_DIM, c.vocab = V;
   c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 1, c.global_blocks = c.local_blocks = 3, c.threads = 4;
   c.norm_eps = 1e-6f, c.post_norm_eps = 1e-6f, c.logit_scale = 1, c.features = m.features();
   c.vram_budget = vram, c.layers = ls.data(), c.rope_factors = m.factors.empty() ? nullptr : m.factors.data();
-  return basalt_engine_create(&c, e);
+  return densil_engine_create(&c, e);
 }
-void ok(basalt_status s) { ASSERT_EQ(s, BASALT_OK) << basalt_last_error(); }
-basalt_status put(basalt_engine* e, Id id, uint32_t enc, size_t rows, size_t cols, const void* src, size_t n) {
-  const basalt_tensor t{id.second, id.first, enc, uint32_t(rows), uint32_t(cols), 0, n};
+void ok(densil_status s) { ASSERT_EQ(s, DENSIL_OK) << densil_last_error(); }
+densil_status put(densil_engine* e, Id id, uint32_t enc, size_t rows, size_t cols, const void* src, size_t n) {
+  const densil_tensor t{id.second, id.first, enc, uint32_t(rows), uint32_t(cols), 0, n};
   void* dst;
-  if (const auto s = basalt_tensor_begin(e, &t, &dst)) return s;
+  if (const auto s = densil_tensor_begin(e, &t, &dst)) return s;
   std::memcpy(dst, src, n);
-  return basalt_tensor_commit(e);
+  return densil_tensor_commit(e);
 }
-void load(basalt_engine* e, const Model& m) {
+void load(densil_engine* e, const Model& m) {
   for (const auto& [id, b] : m.mats) ok(put(e, id, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size()));
-  for (const auto& [id, v] : m.vecs) ok(put(e, id, BASALT_ENC_F32, 1, v.size(), v.data(), v.size() * 4));
-  ok(basalt_engine_ready(e));
+  for (const auto& [id, v] : m.vecs) ok(put(e, id, DENSIL_ENC_F32, 1, v.size(), v.data(), v.size() * 4));
+  ok(densil_engine_ready(e));
 }
 // counts の長さずつに分けて計算し、全位置のロジットを返す。
-ref::Vec run(basalt_engine* e, const std::vector<uint32_t>& tokens, const std::vector<uint32_t>& counts) {
+ref::Vec run(densil_engine* e, const std::vector<uint32_t>& tokens, const std::vector<uint32_t>& counts) {
   const uint32_t blocks[] = {2, 0, 1};
   ref::Vec all;
   uint32_t length = 0;
   for (size_t i = 0; length < tokens.size(); ++i) {
     const uint32_t n = std::min(counts[i % counts.size()], uint32_t(tokens.size()) - length);
-    std::vector<basalt_token> ts;
-    std::vector<basalt_pick> picks;
+    std::vector<densil_token> ts;
+    std::vector<densil_pick> picks;
     std::vector<uint32_t> taken;
-    for (uint32_t k = 0; k < n; ++k) ts.push_back({tokens[length + k], 0, k ? k - 1 : BASALT_NONE}), picks.push_back({k, BASALT_NONE, {0, 0, 1, 0, 0}}), taken.push_back(k);
-    basalt_seq seq{blocks, blocks, 3, length};
-    const basalt_step s{&seq, ts.data(), picks.data(), 1, n, n, 0, BASALT_STEP_LOGITS, 0};
+    for (uint32_t k = 0; k < n; ++k) ts.push_back({tokens[length + k], 0, k ? k - 1 : DENSIL_NONE}), picks.push_back({k, DENSIL_NONE, {0, 0, 1, 0, 0}}), taken.push_back(k);
+    densil_seq seq{blocks, blocks, 3, length};
+    const densil_step s{&seq, ts.data(), picks.data(), 1, n, n, 0, DENSIL_STEP_LOGITS, 0};
     uint64_t t = 0;
-    ok(basalt_step_submit(e, &s, &t));
-    std::vector<basalt_output> out(n);
+    ok(densil_step_submit(e, &s, &t));
+    std::vector<densil_output> out(n);
     ref::Vec l(size_t(n) * V);
-    ok(basalt_step_wait(e, t, out.data(), l.data()));
-    const basalt_commit c{seq, taken.data(), n, 0, BASALT_NONE, 0};
-    ok(basalt_step_commit(e, t, &c, 1));
+    ok(densil_step_wait(e, t, out.data(), l.data()));
+    const densil_commit c{seq, taken.data(), n, 0, DENSIL_NONE, 0};
+    ok(densil_step_commit(e, t, &c, 1));
     all.insert(all.end(), l.begin(), l.end());
     length += n;
   }
@@ -269,12 +269,12 @@ TEST(Blocks, ModelsMatchTheReference) {
   std::vector<double> errors;
   for (const Shape s : {Shape{true, 1}, Shape{false, 2}, Shape{false, 4}}) {
     const Model m(s);
-    basalt_engine* e = nullptr;
-    ASSERT_EQ(create(m, 1 << 28, &e), BASALT_OK) << basalt_last_error();
+    densil_engine* e = nullptr;
+    ASSERT_EQ(create(m, 1 << 28, &e), DENSIL_OK) << densil_last_error();
     load(e, m);
     const auto got = run(e, t, {16, 1, 7}), other = run(e, t, {32, 3});
     EXPECT_EQ(std::memcmp(got.data(), other.data(), got.size() * 4), 0);
-    basalt_engine_destroy(e);
+    densil_engine_destroy(e);
     std::vector<std::future<std::vector<ref::Vec>>> jittered;
     for (unsigned seed : {1u, 2u, 3u}) jittered.push_back(std::async(std::launch::async, [&, seed] { return m.run(t, 1e-7f, seed); }));
     const auto want = m.run(t);
@@ -291,15 +291,15 @@ TEST(Blocks, ModelsMatchTheReference) {
 
 TEST(Blocks, RefusesWhatDoesNotFit) {
   const Model m({true, 1});
-  basalt_engine* e = nullptr;
-  EXPECT_EQ(create(m, 1 << 28, &e, BASALT_PLACE_RAM), BASALT_UNSUPPORTED);
+  densil_engine* e = nullptr;
+  EXPECT_EQ(create(m, 1 << 28, &e, DENSIL_PLACE_RAM), DENSIL_UNSUPPORTED);
   // 作業領域は入るが、重みが入らない
   uint64_t small = 1 << 20;
   while (small < 1 << 28 && create(m, small, &e)) small += 1 << 20;
-  ASSERT_TRUE(e) << basalt_last_error();
-  basalt_status s = BASALT_OK;
+  ASSERT_TRUE(e) << densil_last_error();
+  densil_status s = DENSIL_OK;
   for (const auto& [id, b] : m.mats)
     if (!s) s = put(e, id, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size());
-  EXPECT_EQ(s, BASALT_NO_MEMORY) << basalt_last_error();
-  basalt_engine_destroy(e);
+  EXPECT_EQ(s, DENSIL_NO_MEMORY) << densil_last_error();
+  densil_engine_destroy(e);
 }

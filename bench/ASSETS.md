@@ -1,26 +1,28 @@
-# 測定に使う既存ファイル
+<sub><b>English</b> · <a href="ASSETS.ja.md">日本語</a></sub>
 
-2026-12-22 に記録した。場所は `C:\MyFolder\AI\llama-cpp\`。このリポジトリには複製せず、読むだけで変更しない。
+# Files used for the measurements
 
-## モデル
+Recorded on 2026-12-22. The files are in `C:\MyFolder\AI\llama-cpp\` on the test PC. They are not copied into this repository, and are only read, never changed.
 
-出所は Hugging Face の `meta-models/Muse-Glimmer-1.5-30B-GGUF`。SHA-256 は、配布元が公開している値と一致した。
+## Models
 
-| ファイル | バイト数 | SHA-256 |
+From `meta-models/Muse-Glimmer-1.5-30B-GGUF` on Hugging Face. The SHA-256 values match those published there.
+
+| File | Bytes | SHA-256 |
 |---|---|---|
 | `models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | 15,686,273,440 | `ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91` |
 | `models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` | 1,883,980,192 | `f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2` |
 
 ### Qwen3.8 27B
 
-2026-12-23 に、Hugging Face の `ggml-org/Qwen3.8-27B-GGUF`(版 `04022f64f79dd60cc01a1916a0021683f6bf5a06`)から `models/gguf/` に取得した。SHA-256 は、配布元が公開している値と一致した。
+Downloaded to `models/gguf/` on 2026-12-23 from `ggml-org/Qwen3.8-27B-GGUF` on Hugging Face (revision `04022f64f79dd60cc01a1916a0021683f6bf5a06`). The SHA-256 values match those published there.
 
-| ファイル | バイト数 | SHA-256 |
+| File | Bytes | SHA-256 |
 |---|---|---|
 | `Qwen3.8-27B-Q4_K_M.gguf` | 19,403,678,976 | `53c76c79094c8f908c185c12a7b341454be014f18bf43f140c4589890657c8cb` |
 | `dflash-Qwen3.8-27B-Q8_0.gguf` | 2,056,414,752 | `36217a655ca56629c8e7aa594ade5e9806bd379c9fbd8fdc63aa49d7d3d28ee0` |
 
-速度の比較では、Basalt と同じ精度に落としたものを llama.cpp に使う。次のコマンドで作る。
+For the speed comparison, llama.cpp uses files reduced to the same precision as Densil, made with these commands:
 
 ```powershell
 llama-quantize --allow-requantize --output-tensor-type q6_k --token-embedding-type q4_k `
@@ -31,9 +33,9 @@ llama-quantize --allow-requantize dflash-Qwen3.8-27B-Q8_0.gguf dflash-qwen3.8-sa
 
 ## llama.cpp
 
-出所は `ggml-org/llama.cpp` の公式リリース b13525(コミット `a902b6a89`)、Windows CUDA 13.5 版。配布 zip は残っていないため、配布元の値とは照合していない。
+The official `ggml-org/llama.cpp` release b13525 (commit `a902b6a89`), built for Windows with CUDA 13.5. The original zip was not kept, so these values have not been checked against the publisher's.
 
-| ファイル | SHA-256 |
+| File | SHA-256 |
 |---|---|
 | `bin/llama-server.exe` | `d142c81ab6d8f7799d039d3e3f36f29b83ea3a00d81e33dd0397c5ec02d6ffc5` |
 | `bin/llama.dll` | `e61a43f9080d6fd59df9913c45ed8d5c8ce8433c83731e0b677191246f13079e` |

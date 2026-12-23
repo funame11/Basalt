@@ -1,4 +1,4 @@
-"""basalt-text のテストの期待値を、手元の llama.cpp から求める(P1-08)。
+"""densil-text のテストの期待値を、手元の llama.cpp から求める(P1-08)。
 
   uv run --no-project --python 3.12 tools/fixtures/text.py
 
@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bench  # noqa: E402
 
-OUT = bench.ROOT / "crates" / "basalt-text" / "tests" / "fixtures" / "llama.json"
+OUT = bench.ROOT / "crates" / "densil-text" / "tests" / "fixtures" / "llama.json"
 
 TEXTS = [
     "Hello, world!", "  leading  and   inner spaces ", "I'M we'LL don't CAN'T it's", "日本語のテキストを、正しく分割できますか?",

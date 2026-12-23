@@ -9,8 +9,8 @@
 #include <vector>
 
 namespace ref {
-using basalt::GROUP;
-using basalt::Mat;
+using densil::GROUP;
+using densil::Mat;
 using Vec = std::vector<float>;
 
 inline float half_to_float(uint16_t h) {

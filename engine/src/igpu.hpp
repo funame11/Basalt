@@ -4,7 +4,7 @@
 #include <memory>
 #include <vector>
 
-namespace basalt {
+namespace densil {
 
 // Intel の内蔵 GPU。RAM 上の重みをコピーせずに読み、CPU と同じ結果を返す。
 class Igpu {
@@ -38,4 +38,4 @@ class Igpu {
   std::unique_ptr<Impl> d;
 };
 
-}  // namespace basalt
+}  // namespace densil

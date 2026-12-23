@@ -1,77 +1,81 @@
-# 困ったとき
+<sub><b>English</b> · <a href="ja/TROUBLESHOOTING.md">日本語</a></sub>
 
-症状を探してください。まず次の 2 つを実行すると、多くの原因が分かります。
+# Troubleshooting
+
+Look for your symptom below. These two commands reveal most causes:
 
 ```powershell
-basalt --version
-basalt doctor <モデル.dnst>     # 空き容量と、重みの置き場所の計画
+densil --version
+densil doctor <model.dnst>     # free memory, and the plan for placing the weights
 ```
 
-## 導入
+The program's own messages are in Japanese for now. This page quotes them together with their meaning.
 
-**`basalt` が見つからない。**
-新しい PowerShell を開いてください。PATH の変更は、開いているウィンドウには反映されません。
+## Install
 
-**「計算エンジン … が見つかりません」「… を読み込めません」と出る。**
-NVIDIA のドライバを 580 以降に更新してください。更新しても変わらなければ、導入のコマンドをもう一度実行してください。
+**`densil` is not recognized.**
+Open a new PowerShell window. Windows that were already open don't see the change to PATH.
 
-**「NVIDIA の GPU が見つかりません」と出る。**
-`nvidia-smi` が動くかを確かめてください。動かなければ、ドライバの問題です。AMD と Intel の GPU だけの PC では動きません。
+**「計算エンジン … が見つかりません」 or 「… を読み込めません」 (the compute engine is missing or cannot be loaded).**
+Update your NVIDIA driver to 580 or newer. If that doesn't help, run the install command again.
 
-**取得が途中で止まる。**
-もう一度 `basalt launch` を実行してください。続きから取得します。壊れていた場合は自動で消し、次の実行で取り直します。
+**「NVIDIA の GPU が見つかりません」 (no NVIDIA GPU found).**
+Check whether `nvidia-smi` works. If it doesn't, the problem is the driver. Densil does not run on PCs that only have AMD or Intel graphics.
 
-**ディスクが足りない。**
-`basalt launch --dir D:\models` のように、別のドライブを選べます。
+**The download stops partway.**
+Run `densil launch` again to resume it. If a file is damaged, Densil deletes it and downloads it again on the next run.
 
-## 起動
+**Not enough disk space.**
+Choose another drive, for example `densil launch --dir D:\models`.
 
-**VRAM か RAM が足りないと出て、起動しない。**
-何がどれだけ足りないかが表示されます。
+## Starting
 
-| 足りないもの | 試すこと |
+**Densil says there is not enough VRAM or RAM.**
+The message tells you what is short and by how much.
+
+| Short of | Try |
 |---|---|
-| RAM | ブラウザーなど、メモリを使うアプリを閉じる |
-| VRAM | ゲームや動画編集など、GPU を使うアプリを閉じる。`-c 4096` のように、扱う長さを短くする。`--no-draft` を付ける |
+| RAM | Close browsers and other apps that use a lot of memory |
+| VRAM | Close games, video editors and other apps that use the GPU. Shorten the context, for example `-c 4096`. Add `--no-draft` |
 
-**読み込みに 1 分ほどかかる。**
-約 17 GB を読み、すべてのデータを検査しているためです。故障ではありません。
+**Loading takes about a minute.**
+This is normal. Densil reads about 17 GB and checks all of it.
 
-**ポートが使われている。**
-`basalt launch --serve --port 8081` のように、別の番号を選んでください。
+**The port is already in use.**
+Choose another one, for example `densil launch --serve --port 8081`.
 
-## 速さ
+## Speed
 
-**表の値より遅い。**
-次の順に確かめてください。
+**It is slower than the published numbers.**
+Check these in order:
 
-1. ほかのアプリが CPU やメモリを使っていないか。Basalt は RAM の速さをほぼ使い切るので、影響を強く受けます。
-2. 電源につないでいるか。
-3. 速さを測ったか(`basalt doctor <モデル.dnst> --calibrate`)。
-4. 熱くなっていないか。ノート PC では、続けて使うと 1〜2 割遅くなります。
+1. Is another app using the CPU or a lot of memory? Densil uses nearly all of your RAM's bandwidth, so other work slows it down a lot.
+2. Is the laptop plugged in?
+3. Have you measured your PC (`densil doctor <model.dnst> --calibrate`)?
+4. Is it hot? Laptops run 10–20% slower under sustained load.
 
-動いている間の様子は、別のウィンドウで `basalt top` を実行すると見られます。
+To watch what is happening, run `densil top` in another window.
 
-**最初の返事までが長い。**
-入力を読む速さは、毎秒 50 トークンほどです。長い文書を渡すと、数分かかることがあります。同じ書き出しの 2 回目からは、読み終えた部分を使い回します。
+**The first token takes a long time.**
+Densil reads input at about 50 tokens per second, so a long document can take minutes. When a later request starts with the same text, Densil reuses the part it has already read.
 
-**同時に送ったリクエストが、順番に処理される。**
-速さを保てる数だけを同時に進め、残りは待たせます。Qwen3.8 は、VRAM 8 GB では 1 件ずつです。`basalt serve <モデル.dnst> --parallel 4` で増やせますが、1 件あたりは遅くなります。8 件ほどを同時に動かすなら、`--no-draft` を付けたほうが合計は速くなります。
+**Requests sent together run one after another.**
+Densil runs only as many at once as it can without losing speed, and the rest wait. For Qwen3.8 on 8 GB of VRAM, that is one. `densil serve <model.dnst> --parallel 4` raises the number, but each request gets slower. For around 8 at once, adding `--no-draft` gives a higher total speed.
 
-**「ドラフターを使わずに計画しました」と出る。**
-VRAM が足りず、投機を使えない状態です。速さは半分以下になります。GPU を使うアプリを閉じるか、`--parallel` の数を減らしてください。
+**「ドラフターを使わずに…」 (running without the drafter).**
+There is not enough VRAM for speculative decoding, and speed drops to less than half. Close apps that use the GPU, or lower `--parallel`.
 
-## 返事の内容
+## Replies
 
-**返事が途中で終わる。**
-`finish_reason` が `length` なら、長さの上限に達しています。推論のトークンも数えるので、`max_completion_tokens` を増やすか、`reasoning_effort` を `low` にしてください。
+**The reply is cut off.**
+If `finish_reason` is `length`, it reached the length limit. Reasoning tokens count too, so raise `max_completion_tokens` or set `reasoning_effort` to `low`.
 
-**指定がエラー(400)になる。**
-対応していない指定は、無視せずに断ります。[API の説明](API.md) で、使える項目を確かめてください。
+**A request fails with error 400.**
+Densil rejects options it does not support instead of ignoring them. See the [API guide](API.md) for what you can use.
 
-**`.dnst` のバージョンが違うと出る。**
-形式が変わったためです。GGUF から変換し直してください。
+**Densil says the `.dnst` version is different, or that the file is not a `.dnst` file.**
+The format has changed. Convert the GGUF again.
 
-## 解決しないとき
+## Still stuck?
 
-[Issue](https://github.com/funame11/Basalt/issues) に、`basalt --version` と `basalt doctor <モデル.dnst>` の表示、実行したコマンドを書いてください。
+Open an [issue](https://github.com/funame11/Densil/issues) with the output of `densil --version` and `densil doctor <model.dnst>`, and the command you ran.

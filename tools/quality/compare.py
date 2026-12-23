@@ -60,9 +60,9 @@ def main():
     if long:
         print(f"位置 2,112 以降(ローカル層の範囲を超えた {len(long)} 箇所)の KL 平均: " + "、".join(f"{n} {np.array(r)[long, 0].mean():.5f}" for n, r in res.items()))
 
-    if {"Basalt", "llama CPU"} <= res.keys():
+    if {"Densil", "llama CPU"} <= res.keys():
         # 許容差。根拠は docs/QUALITY.md
-        x, y = (np.array(res[n]) for n in ("Basalt", "llama CPU"))
+        x, y = (np.array(res[n]) for n in ("Densil", "llama CPU"))
         nll = [abs(np.nanmean(r[:, 6]) - np.nanmean(r[:, 5])) for r in (x, y)]
         checks = [
             ("KL 平均", x[:, 0].mean(), "<=", 1.5 * y[:, 0].mean()),

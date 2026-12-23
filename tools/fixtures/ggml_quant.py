@@ -1,4 +1,4 @@
-"""crates/basalt-format/src/quant.rs のテストの期待値を、公式ビルドの ggml から求める。
+"""crates/densil-format/src/quant.rs のテストの期待値を、公式ビルドの ggml から求める。
 
   uv run --no-project --with blake3 --python 3.12 tools/fixtures/ggml_quant.py [llama.cpp の bin]
 """

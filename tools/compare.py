@@ -1,4 +1,4 @@
-"""llama.cpp と Basalt を、同じ条件で交互に測る。結果は bench/raw/compare-<モデル>.json と標準出力に出す。
+"""llama.cpp と Densil を、同じ条件で交互に測る。結果は bench/raw/compare-<モデル>.json と標準出力に出す。
 
   uv run --no-project --python 3.12 tools/compare.py [--rounds 2] [--model qwen3.8] [--only 1-on,4-off] [--cut 層を減らしたモデルの、拡張子を除いたパス]
                                                      [--limit 続けて測る数] [--fresh]
@@ -20,7 +20,7 @@ import urllib.request
 
 import bench
 
-BASALT = bench.ROOT / "target" / "release" / "basalt.exe"
+DENSIL = bench.ROOT / "target" / "release" / "densil.exe"
 MODEL = "muse"
 
 
@@ -89,10 +89,10 @@ def llama(c, cut):
             "gpu": o["gpu"]}
 
 
-def basalt(c, cut):
-    out = bench.RAW / f"compare-{MODEL}-basalt-{c['key']}.json"
+def densil(c, cut):
+    out = bench.RAW / f"compare-{MODEL}-densil-{c['key']}.json"
     with bench.GpuMonitor() as gpu:
-        subprocess.run([BASALT, "bench", f"{cut}.dnst" if cut else bench.MODELS[MODEL][2], "-c", str(bench.CTX_PER_REQUEST),
+        subprocess.run([DENSIL, "bench", f"{cut}.dnst" if cut else bench.MODELS[MODEL][2], "-c", str(bench.CTX_PER_REQUEST),
                         "-n", str(c["tokens"]), "--parallel", str(c["concurrency"]), "--count",
                         str(max(4, c["concurrency"])), "--spec", "auto" if c["spec"] else "off",
                         *([] if c["spec"] else ["--no-draft"]), "--out", out],
@@ -128,7 +128,7 @@ def main():
     results = json.loads(path.read_text(encoding="utf-8")) if path.exists() and not a.fresh else []
     need = 10 if a.cut else 18
     todo = [(k, c, e) for k in range(a.rounds) for c in (conds if k % 2 == 0 else conds[::-1])
-            for e in ([llama, basalt] if k % 2 == 0 else [basalt, llama])]
+            for e in ([llama, densil] if k % 2 == 0 else [densil, llama])]
     done = {(r["round"], r["key"], r["engine"]) for r in results}
     todo = [t for t in todo if (t[0], t[1]["key"], t[2].__name__) not in done]
     for k, c, f in todo[:a.limit]:
@@ -151,13 +151,13 @@ def main():
     if len(todo) > a.limit:
         print(f"残り {len(todo) - a.limit} 個")
         return
-    print("\n条件     llama.cpp   Basalt    比    (1 件の速度の平均。各回の平均の最小〜最大)")
+    print("\n条件     llama.cpp   Densil    比    (1 件の速度の平均。各回の平均の最小〜最大)")
     for c in conds:
         v = {e: [st.mean(r["speeds"]) for r in results if r["key"] == c["key"] and r["engine"] == e]
-             for e in ("llama", "basalt")}
-        l, b = st.mean(v["llama"]), st.mean(v["basalt"])
+             for e in ("llama", "densil")}
+        l, b = st.mean(v["llama"]), st.mean(v["densil"])
         print(f"{c['key']:7}  {l:6.2f}  {b:8.2f}  {b / l:6.2f}  ({min(v['llama']):.2f}〜{max(v['llama']):.2f}、"
-              f"{min(v['basalt']):.2f}〜{max(v['basalt']):.2f})")
+              f"{min(v['densil']):.2f}〜{max(v['densil']):.2f})")
 
 
 if __name__ == "__main__":

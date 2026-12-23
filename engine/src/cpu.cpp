@@ -16,7 +16,7 @@
 #  include <cpuid.h>
 #endif
 
-namespace basalt {
+namespace densil {
 namespace {
 
 std::array<int, 4> cpuid(int leaf, int sub) {
@@ -322,4 +322,4 @@ void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
     }
 }
 
-}  // namespace basalt
+}  // namespace densil

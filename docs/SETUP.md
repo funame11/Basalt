@@ -1,53 +1,61 @@
-# ソースからのビルド(Windows)
+<sub><b>English</b> · <a href="ja/SETUP.md">日本語</a></sub>
 
-使うだけなら、この手順は要りません。[導入](INSTALL.md) を見てください。
+# Build from source (Windows)
 
-## 必要なもの
+You don't need this just to use Densil. See the [install guide](INSTALL.md) instead.
 
-| 用途 | 確かめたバージョン | 導入方法 |
+## What you need
+
+| Tool | Version tested | How to get it |
 |---|---|---|
-| NVIDIA ドライバ | 621.47 | 580 以降ならそのまま使う |
-| CUDA Toolkit | 13.5(nvcc 13.5.79) | 公式インストーラー。Nsight Systems と Nsight Compute も入る |
-| Visual Studio 2026 | MSVC 14.51.36231 | 「C++ によるデスクトップ開発」 |
+| NVIDIA driver | 621.47 | Any version from 580 on is fine |
+| CUDA Toolkit | 13.5 (nvcc 13.5.79) | The official installer, which also includes Nsight Systems and Nsight Compute |
+| Visual Studio 2026 | MSVC 14.51.36231 | The "Desktop development with C++" workload |
 | CMake | 4.5.2 | `winget install --id Kitware.CMake -e --scope user` |
 | Ninja | 1.13.2 | `winget install --id Ninja-build.Ninja -e --scope user` |
 | Rust | 1.99.1 | [rustup](https://rustup.rs) |
 
-CMake と Ninja を入れたあとは、新しいターミナルを開く。
+Open a new terminal after installing CMake and Ninja.
 
-## ビルド
+## Build
 
-リポジトリのフォルダで実行する。
+Run these in the repository folder:
 
 ```powershell
-tools\engine.ps1                # 計算エンジン。環境変数の設定、ビルド、テストまで行う
-cargo build --release --locked  # 本体
-target\release\basalt.exe launch
+tools\engine.ps1                # compute engine: sets up the environment, builds and tests
+cargo build --release --locked  # Densil itself
+target\release\densil.exe launch
 ```
 
-`engine.ps1` は、この PC の GPU に合わせてビルドする。ほかの世代の GPU でも動かすなら、`-Gpu all` を付ける。テストを省くには `-NoTest`、一部だけ動かすには `-Test <正規表現>` を付ける。
+`engine.ps1` builds for the GPU in your PC. Add `-Gpu all` to support other GPU generations too. Use `-NoTest` to skip the tests, or `-Test <regex>` to run only some of them.
 
-## テスト
+## Test
 
 ```powershell
-cargo test --workspace --locked                               # GPU がなくても動く
+cargo test --workspace --locked                               # works without a GPU
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all --check
-tools\engine.ps1                                              # GPU が必要
+tools\engine.ps1                                              # needs a GPU
 ```
 
-実物のモデルで確かめる方法は [QUALITY.md](QUALITY.md)、速度の測り方は [BASELINE.md](BASELINE.md) にある。
+[QUALITY.md](QUALITY.md) explains how to test with real models, and [BASELINE.md](BASELINE.md) how to measure speed.
 
-## 配布用の zip を作る
+## Make the release zip
 
 ```powershell
 tools\package.ps1
 ```
 
-すべての GPU 世代に向けてビルドし、`dist\` に `basalt-windows-x64.zip` と `.sha256` を作る。手元の zip で導入を試すには、環境変数 `BASALT_ZIP` に zip の場所を、`BASALT_HOME` に試す置き場所を入れて、`install.ps1` を実行する。利用者の PATH が変わるので、試したあとに戻す。
+This builds for every supported GPU generation and creates `densil-windows-x64.zip` and its `.sha256` in `dist\`.
 
-クレートを増やしたり減らしたりしたら、`tools\licenses.py` で `THIRD_PARTY.md` を作り直す。
+To try installing from a local zip, set the environment variable `DENSIL_ZIP` to the zip's path and `DENSIL_HOME` to a test folder, then run `install.ps1`. This changes your user PATH, so restore it afterwards.
 
-## 注意点
+If you add or remove a crate, regenerate `THIRD_PARTY.md` with `tools\licenses.py`.
 
-日本語の MSVC では、ビルド中に「メモ: インクルード ファイル」が大量に表示されることがある。依存関係の記録には影響しない。`engine.ps1` はコンソールを UTF-8 にして、この表示を抑える。
+## Documentation
+
+English is the main version (`README.md`, `docs/`). The Japanese version is in `README.ja.md` and `docs/ja/`. When you change one, change the other in the same commit.
+
+## Good to know
+
+A Japanese-language MSVC may print many lines starting with 「メモ: インクルード ファイル」 during the build. They do not affect dependency tracking. `engine.ps1` switches the console to UTF-8 to keep them quiet.

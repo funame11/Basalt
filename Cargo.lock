@@ -166,114 +166,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "basalt-cli"
-version = "0.1.0"
-dependencies = [
- "basalt-core",
- "basalt-engine",
- "basalt-format",
- "basalt-plan",
- "basalt-sched",
- "basalt-server",
- "basalt-text",
- "clap",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "basalt-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "basalt-engine"
-version = "0.1.0"
-dependencies = [
- "basalt-core",
- "basalt-format",
- "libloading 0.9.1",
-]
-
-[[package]]
-name = "basalt-format"
-version = "0.1.0"
-dependencies = [
- "basalt-core",
- "blake3",
- "half",
- "memmap2",
- "proptest",
- "rayon",
- "safetensors",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "basalt-plan"
-version = "0.1.0"
-dependencies = [
- "basalt-core",
- "basalt-format",
- "nvml-wrapper",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "windows",
-]
-
-[[package]]
-name = "basalt-sched"
-version = "0.1.0"
-dependencies = [
- "basalt-core",
- "basalt-engine",
- "basalt-format",
- "basalt-plan",
- "basalt-text",
- "proptest",
- "serde_json",
-]
-
-[[package]]
-name = "basalt-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "basalt-core",
- "basalt-engine",
- "basalt-format",
- "basalt-plan",
- "basalt-sched",
- "basalt-text",
- "futures-util",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "basalt-text"
-version = "0.1.0"
-dependencies = [
- "basalt-core",
- "basalt-format",
- "llguidance",
- "minijinja",
- "minijinja-contrib",
- "serde",
- "serde_json",
- "tokenizers",
-]
-
-[[package]]
 name = "base64"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -710,6 +602,114 @@ dependencies = [
  "darling_core",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "densil-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "densil-core",
+ "densil-engine",
+ "densil-format",
+ "densil-plan",
+ "densil-sched",
+ "densil-server",
+ "densil-text",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "densil-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "densil-engine"
+version = "0.1.0"
+dependencies = [
+ "densil-core",
+ "densil-format",
+ "libloading 0.9.1",
+]
+
+[[package]]
+name = "densil-format"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "densil-core",
+ "half",
+ "memmap2",
+ "proptest",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "densil-plan"
+version = "0.1.0"
+dependencies = [
+ "densil-core",
+ "densil-format",
+ "nvml-wrapper",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows",
+]
+
+[[package]]
+name = "densil-sched"
+version = "0.1.0"
+dependencies = [
+ "densil-core",
+ "densil-engine",
+ "densil-format",
+ "densil-plan",
+ "densil-text",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
+name = "densil-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "densil-core",
+ "densil-engine",
+ "densil-format",
+ "densil-plan",
+ "densil-sched",
+ "densil-text",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "densil-text"
+version = "0.1.0"
+dependencies = [
+ "densil-core",
+ "densil-format",
+ "llguidance",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+ "tokenizers",
 ]
 
 [[package]]

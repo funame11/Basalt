@@ -3,7 +3,7 @@
 #include "reference.hpp"
 
 namespace {
-using namespace basalt;
+using namespace densil;
 
 // ggml と同じ並びの行列。
 struct Blocks {

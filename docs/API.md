@@ -1,108 +1,110 @@
-# API サーバー
+<sub><b>English</b> · <a href="ja/API.md">日本語</a></sub>
+
+# API server
 
 ```powershell
-basalt launch --serve                                 # モデルを選んで動かす
-basalt serve <モデル.dnst> --port 8080 --parallel 2   # 細かく指定して動かす
+densil launch --serve                                 # choose a model and start
+densil serve <model.dnst> --port 8080 --parallel 2    # start with your own settings
 ```
 
-既定では `127.0.0.1` だけで待ち受ける。認証はないので、`--host` で外に公開する場合は、手前に認証を置くこと。`127.0.0.1` で待ち受けている間は、`localhost`、`127.0.0.1`、`[::1]` 以外の名前(Host)で届いたリクエストを断る。ブラウザーで開いた別のサイトから、名前解決をすり替えて読まれるのを防ぐためである。
+By default the server listens only on `127.0.0.1`. It has no authentication, so if you expose it with `--host`, put authentication in front of it. While it listens on `127.0.0.1`, it rejects requests whose `Host` is anything other than `localhost`, `127.0.0.1` or `[::1]`. This stops other websites open in your browser from reading replies through DNS rebinding.
 
-| 入口 | 内容 |
+| Endpoint | Purpose |
 |---|---|
-| `POST /v1/chat/completions` | 会話 |
-| `POST /v1/completions` | 文章の続き |
-| `GET /v1/models` | 読み込んだモデル(1 つ) |
-| `GET /metrics` | 計測値(Prometheus のテキスト形式) |
-| `GET /health` | 動いていれば 200 |
+| `POST /v1/chat/completions` | Chat |
+| `POST /v1/completions` | Continue a text |
+| `GET /v1/models` | The loaded model (always one) |
+| `GET /metrics` | Metrics in Prometheus text format |
+| `GET /health` | Returns 200 while the server is running |
 
-`model` の指定は無視し、いつも読み込んだモデルで答える。
+The `model` field is ignored; the loaded model always answers.
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
 r = client.chat.completions.create(
-    model="basalt",
-    messages=[{"role": "user", "content": "日本の首都は?"}],
+    model="densil",
+    messages=[{"role": "user", "content": "What is the capital of Japan?"}],
     reasoning_effort="low",
 )
 print(r.choices[0].message.content)
 ```
 
-## 使える指定
+## Supported options
 
-| 指定 | 補足 |
+| Option | Notes |
 |---|---|
-| `messages` | `system`、`developer`、`user`、`assistant`、`tool`。中身は文章だけ |
-| `max_completion_tokens`、`max_tokens` | 推論のトークンも含む。省略すると `serve --max-tokens` の値(4096) |
-| `temperature`、`top_p`、`seed` | 省略すると、モデルの推奨値と、毎回違うシード |
-| `top_k`、`min_p` | OpenAI にはない指定。Python では `extra_body` で渡す |
-| `stop` | 16 個まで。応答の本文だけを見る。推論とツールの引数では止まらない |
-| `stream`、`stream_options.include_usage` | |
-| `response_format` | `text`、`json_object`、`json_schema` |
-| `tools`、`tool_choice`、`parallel_tool_calls` | |
-| `reasoning_effort` | 推論の強さ。下の表を参照 |
-| `chat_template_kwargs` | テンプレートに渡す追加の変数 |
-| `mode` | Basalt だけの指定。`strict` か `fast` |
+| `messages` | `system`, `developer`, `user`, `assistant`, `tool`. Text content only |
+| `max_completion_tokens`, `max_tokens` | Includes reasoning tokens. Defaults to the value of `serve --max-tokens` (4096) |
+| `temperature`, `top_p`, `seed` | Default to the model's recommended values and a new seed each time |
+| `top_k`, `min_p` | Not part of OpenAI's API. In Python, pass them through `extra_body` |
+| `stop` | Up to 16. Matches only the reply text, not reasoning or tool arguments |
+| `stream`, `stream_options.include_usage` | |
+| `response_format` | `text`, `json_object`, `json_schema` |
+| `tools`, `tool_choice`, `parallel_tool_calls` | |
+| `reasoning_effort` | How much to reason. See the next table |
+| `chat_template_kwargs` | Extra variables for the chat template |
+| `mode` | Densil only: `strict` or `fast` |
 
 | `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 |
 |---|---|---|
-| `none` | テンプレートに渡す | 推論をしない |
-| `minimal` | テンプレートに渡す | `low` と同じ |
-| `low`、`medium`、`xhigh` | 使える | 使える |
-| `high` | 使える | `xhigh` と同じ |
+| `none` | Passed to the template | No reasoning |
+| `minimal` | Passed to the template | Same as `low` |
+| `low`, `medium`, `xhigh` | Supported | Supported |
+| `high` | Supported | Same as `xhigh` |
 
-結果を変える指定で、対応していないもの(`n` が 2 以上、`logprobs`、`logit_bias`、`presence_penalty`、`frequency_penalty`、画像や音声など)は、無視せずに 400 エラーで断る。
+If an option would change the result and is not supported, the server returns error 400 instead of ignoring it. This covers `n` above 1, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, and image or audio input.
 
-**`mode: "fast"`** を指定しても、厳密モードで実行する。応答の `warnings` にその旨が入る。高速モードは、品質を保てないため作っていない(`DESIGN.md` 7 章)。
+**`mode: "fast"`** still runs in strict mode, and `warnings` in the response says so. There is no fast mode because it could not keep the output quality ([DESIGN.md](DESIGN.md), section 7).
 
-## 応答
+## Responses
 
-推論の内容は `reasoning_content` に入る(OpenAI にはない項目)。ツールを使う前の途中経過は、本文に含める。`response_format` で JSON を求めた場合は、本文に JSON だけが入るように、途中経過を `reasoning_content` に回す。
+Reasoning is returned in `reasoning_content`, which OpenAI's API does not have. Text the model writes before calling a tool is part of the reply. If you ask for JSON with `response_format`, that text goes to `reasoning_content` instead, so the reply contains only JSON.
 
-終わり方(`finish_reason`)は `stop`、`length`、`tool_calls` のどれか。`length` で終わった JSON は途中で切れている。
+`finish_reason` is `stop`, `length` or `tool_calls`. JSON that ends with `length` is incomplete.
 
-| 状態 | 意味 |
+| Status | Meaning |
 |---|---|
-| 400 | 指定が誤っているか、対応していない。推論は始まっていない |
-| 403 | 許可していない名前(Host)で呼ばれた |
-| 503 | 待っているリクエストが上限(`--max-waiting`)に達している |
-| 500 | 計算エンジンの故障など |
+| 400 | An option is wrong or unsupported. Inference has not started |
+| 403 | The request used a `Host` that is not allowed |
+| 503 | Too many requests are waiting (`--max-waiting`) |
+| 500 | The compute engine failed, or a similar internal error |
 
-接続を切ると、そのリクエストの推論は止まり、KV が解放される。
+If you close the connection, Densil stops working on that request and frees its KV cache.
 
-## JSON とツールの制約
+## JSON and tool constraints
 
-`json_object`、`json_schema`、`tools` を指定すると、文法に合わないトークンを抽選の前に除く。投機の候補にも同じ制約をかける。**最後まで生成された JSON は、必ずスキーマに合う。**
+With `json_object`, `json_schema` or `tools`, Densil removes every token that breaks the grammar before it samples. The same constraint applies to drafted tokens. **Any JSON that finishes generating is guaranteed to match the schema.**
 
-- 使えるのは llguidance が対応する JSON Schema。対応していない書き方は 400 エラーで断る。
-- 値の間に置ける空白は、1 つの空白か、改行と 32 文字までの字下げに限る。
-- ツールの引数のうち、文字列型の値は、Muse Glimmer でも Qwen でも、引用符なしでそのまま書かれる。検査するのは `enum` と `const` だけで、`pattern`、`minLength`、`maxLength`、`format` は検査しない。ほかの型はスキーマどおりに制約する。
-- `tool_choice` が `auto` のときも、モデルがツールを呼べば、名前と引数は定義に合う。
+- You can use the JSON Schema features that llguidance supports. Anything else returns error 400.
+- Between values, only a single space or a line break with up to 32 characters of indentation is allowed.
+- Muse Glimmer and Qwen both write string arguments for tools as plain text, without quotes. For those, Densil checks only `enum` and `const`, not `pattern`, `minLength`, `maxLength` or `format`. All other types follow the schema.
+- Even when `tool_choice` is `auto`, any tool call the model makes has a valid name and valid arguments.
 
-形の正しさは保証するが、内容の正しさは保証しない。指示とスキーマが食い違うと、モデルはスキーマに合う別の内容を書く。
+This guarantees the shape of the output, not that its content is right. If your instructions contradict the schema, the model writes something else that fits the schema.
 
-## 状態を見る
+## Monitoring
 
 ```powershell
-basalt top                      # 1 秒ごとに表示を更新する
-basalt top --once               # 1 回だけ表示する
+densil top                      # refreshes every second
+densil top --once               # prints once
 curl http://127.0.0.1:8080/metrics
 ```
 
-| 計測値 | 意味 |
+| Metric | Meaning |
 |---|---|
-| `basalt_tokens_per_second` | 直近 10 秒の生成速度の合計 |
-| `basalt_ttft_seconds`、`basalt_itl_seconds` | 受け付けてから最初のトークンまでと、トークンの間隔の分布。投機でまとめて届いた分は、間隔を等分する |
-| `basalt_accepted_length` | 1 ステップで進んだトークン数 |
-| `basalt_pcie_utilization_ratio`、`basalt_gpu_utilization_ratio` | 計算している間の利用率 |
-| `basalt_rho` | 毎ステップ読む重みのうち、VRAM に置いた割合 |
-| `basalt_tier_bytes{tier}`、`basalt_ffn_layers{place}` | VRAM の配分と、FFN の担当 |
-| `basalt_tier3_hit_ratio` | FFN の計算のうち、VRAM に常駐する層で済んだ割合 |
-| `basalt_kv_blocks_used{kind}` | 使用中の KV。次に使い回すために残している分を含む |
-| `basalt_pressure_level` | メモリの逼迫による縮退の段階(0〜4) |
+| `densil_tokens_per_second` | Total generation speed over the last 10 seconds |
+| `densil_ttft_seconds`, `densil_itl_seconds` | Distribution of the time from accepting a request to its first token, and of the time between tokens. Tokens that arrive together through speculation share the interval equally |
+| `densil_accepted_length` | Tokens advanced per step |
+| `densil_pcie_utilization_ratio`, `densil_gpu_utilization_ratio` | Utilization while computing |
+| `densil_rho` | Share of the weights read every step that is in VRAM |
+| `densil_tier_bytes{tier}`, `densil_ffn_layers{place}` | How VRAM is divided, and where each FFN layer runs |
+| `densil_tier3_hit_ratio` | Share of FFN work done by layers that stay in VRAM |
+| `densil_kv_blocks_used{kind}` | KV blocks in use, including those kept for reuse |
+| `densil_pressure_level` | How far Densil has scaled back because memory is short (0–4) |
 
-## 確かめ方
+## Checking the server
 
 ```powershell
 uv run --no-project --python 3.12 --with openai --with jsonschema tools\api_check.py basic

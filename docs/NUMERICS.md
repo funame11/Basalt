@@ -1,34 +1,36 @@
-# 計算の順序と丸め
+<sub><b>English</b> · <a href="ja/NUMERICS.md">日本語</a></sub>
 
-担当(NVIDIA GPU、CPU、内蔵 GPU)の割り当てや、まとめて計算するトークン数を変えても、出力をビット単位で同じにするための規約。`engine/tests/reference.hpp` が、この文書をそのまま書いた参照実装になる。
+# Order of operations and rounding
 
-## 共通
+These rules keep the output bit-for-bit identical no matter which device computes what (NVIDIA GPU, CPU or integrated GPU) and how many tokens are computed together. `engine/tests/reference.hpp` is a reference implementation written directly from this document.
 
-- 特に書かない限り IEEE 754 の単精度で、最近接偶数への丸め。非正規化数は 0 にしない。
-- 積和は、下の式に `fma` と書いた場所だけで使う。コンパイラによる自動の縮約は禁止する(CUDA は `--fmad=false`、OpenCL は `FP_CONTRACT OFF`)。
-- トークンごとの計算は互いに独立で、同時に計算するほかのトークンの影響を受けない。
+## General
 
-## 担当によらず一致させる計算
+- Unless stated otherwise, arithmetic is IEEE 754 single precision, rounding to nearest even. Denormals are not flushed to zero.
+- Fused multiply-add is used only where the formulas below say `fma`. Automatic contraction by the compiler is disabled (`--fmad=false` in CUDA, `FP_CONTRACT OFF` in OpenCL).
+- Each token is computed independently; other tokens computed at the same time do not affect it.
 
-FFN の 3 つの行列積と、その間の処理が対象になる。どの担当でも同じビット列を返す。行列の形式は `INT4_GROUP` か `Q4_K` で、`Q4_K` の式は下の「Q4_K と Q6_K の行列積」にある。
+## Identical on every device
 
-### 活性値の INT8 化
+This covers the three matrix products of the FFN and the steps between them. Every device returns the same bits. The matrices are in `INT4_GROUP` or `Q4_K`; the `Q4_K` formula is under "Q4_K and Q6_K matrix products" below.
 
-ベクトルを先頭から 256 要素ずつの群に分け、群ごとに次を求める。
+### Converting activations to INT8
+
+Split the vector into groups of 256 elements from the start, and compute for each group:
 
 ```
 m     = max(1e-20, max |v[i]|)
-q[i]  = rint(v[i] * (127 / m))      整数。-127〜127
+q[i]  = rint(v[i] * (127 / m))      integer, -127 to 127
 xs    = m / 127
 xsum  = float(Σ q[i]) * xs
 ```
 
-### INT4 × INT8 の行列積
+### INT4 × INT8 matrix product
 
-重みの群は、符号 `code[i]`(0〜15)、`scale`、`min = min_base * min_mul` を持つ(`FORMAT.md`)。`min` の積は単精度で正確に表せる。行ごとに `acc = 0` から始め、群を先頭から順に足す。
+A weight group has codes `code[i]` (0–15), `scale`, and `min = min_base * min_mul` ([FORMAT.md](FORMAT.md)). The product for `min` is exact in single precision. For each row, start with `acc = 0` and add the groups in order from the first:
 
 ```
-s   = Σ code[i] * q[i]              整数。単精度で正確に表せる
+s   = Σ code[i] * q[i]              integer, exact in single precision
 acc = fma(float(s) * xs, scale, acc)
 acc = fma(-xsum, min, acc)
 ```
@@ -39,7 +41,7 @@ acc = fma(-xsum, min, acc)
 p = (g / (1 + e(-g))) * u
 ```
 
-`e(x)` は次の多項式で求める。
+`e(x)` is this polynomial:
 
 ```
 x = min(max(x, -87), 87)
@@ -47,29 +49,29 @@ n = rint(x * 1.44269504)
 r = fma(-n, 0.693145752, x)
 r = fma(-n, 1.42860677e-6, r)
 p = 1/720
-p = fma(p, r, c)                    c = 1/120, 1/24, 1/6, 1/2, 1, 1 の順
+p = fma(p, r, c)                    for c = 1/120, 1/24, 1/6, 1/2, 1, 1 in this order
 e = p * 2^n
 ```
 
-## NVIDIA GPU だけで行う計算
+## NVIDIA GPU only
 
-正規化、RoPE、Attention、出力ヘッドの後処理は、いつも NVIDIA GPU で行う。計算の順序は、まとめて計算するトークン数によらず固定しているので、同じ GPU なら結果はビット単位で再現する。参照実装とは許容誤差で比べる。
+Normalization, RoPE, attention and the processing after the output head always run on the NVIDIA GPU. Their order of operations is fixed regardless of how many tokens are computed together, so the same GPU reproduces the result bit for bit. They are compared with the reference implementation within a tolerance.
 
-- Q4_K と Q6_K の行列積: 下の節のとおり。参照実装とビット単位で一致する。
-- RMSNorm: `v * rsqrt(Σv²/n + eps) * w`。`Σ` は、添字を 512 で割った余りごとの部分和を、決まった木の形で足す。
-- RoPE: 角度の余弦と正弦は、CPU が倍精度で求めて単精度に丸めた表を使う。
-- Attention: 見える範囲の先頭から 256 位置ずつ進める。softmax は、そこまでの最大値を引いた指数で求め、最大値が変わるたびに途中の和を補正する。
-- 線形 Attention: 下の節のとおり。
-- KV キャッシュ: ローカル層は K、V とも f16。グローバル層は、1 ヘッド 1 位置の要素(128 か 256)ごとに `m = max(1e-20, max |v|)`、`q = rint(v * (127 / m))`、係数 `m / 127` を持つ INT8。
-- ロジット: `v = logit * logit_scale`、上限があれば `cap * tanh(v / cap)`。
+- Q4_K and Q6_K matrix products: see below. They match the reference implementation bit for bit.
+- RMSNorm: `v * rsqrt(Σv²/n + eps) * w`. `Σ` adds partial sums, one for each index modulo 512, in a fixed tree.
+- RoPE: the CPU computes the cosines and sines of the angles in double precision and rounds them to a single-precision table.
+- Attention: processes the visible range 256 positions at a time from its start. Softmax uses exponents relative to the maximum so far, and corrects the running sums whenever the maximum changes.
+- Linear attention: see below.
+- KV cache: local layers store K and V in f16. Global layers use INT8 with, for the elements of one head at one position (128 or 256), `m = max(1e-20, max |v|)`, `q = rint(v * (127 / m))` and the coefficient `m / 127`.
+- Logits: `v = logit * logit_scale`, then `cap * tanh(v / cap)` if there is a cap.
 
-### Q4_K と Q6_K の行列積
+### Q4_K and Q6_K matrix products
 
-活性値の INT8 化は共通。群を先頭から順に足す。`k` は小ブロック(Q4_K は 32 要素が 8 個、Q6_K は 16 要素が 16 個)。
+Activations are converted to INT8 as above, and groups are added in order from the first. `k` is the sub-block (8 of 32 elements in Q4_K, 16 of 16 elements in Q6_K).
 
 ```
-Q4_K:  s = Σk ls[k] * (Σ code[i] * q[i])      整数
-       t = Σk lm[k] * (Σ q[i])                整数
+Q4_K:  s = Σk ls[k] * (Σ code[i] * q[i])      integer
+       t = Σk lm[k] * (Σ q[i])                integer
        acc = fma(float(s) * xs, d, acc)
        acc = fma(-(float(t) * xs), dmin, acc)
 
@@ -77,33 +79,33 @@ Q6_K:  s = Σk scale[k] * (Σ (code[i] - 32) * q[i])
        acc = fma(float(s) * xs, d, acc)
 ```
 
-### 線形 Attention(Gated DeltaNet)
+### Linear attention (Gated DeltaNet)
 
-ヘッドごとに 128 × 128 の行列 `S` を持ち、初めは 0。Q、K、V に深さごとの畳み込みと SiLU をかけ、Q と K は長さを 1 にそろえる。トークンを位置の順に 1 つずつ進める。
+Each head keeps a 128 × 128 matrix `S`, which starts at 0. Q, K and V go through a depthwise convolution and SiLU, and Q and K are normalized to length 1. Tokens advance one at a time in order of position:
 
 ```
 g = exp(decay * softplus(α + bias))
-β = sigmoid(β の行の出力)
+β = sigmoid(output of the β row)
 S = S * g
 δ = (v - Sᵀ k) * β
 S = S + k δᵀ
 o = Sᵀ q / sqrt(128)
 ```
 
-畳み込みの入力、`k`、`δ` は f16 に丸めてから使う。まとめて計算するトークン数によらず、この順序のまま計算する。投機の枝が分かれたところでは、控えておいた `k`、`δ`、`g` で同じ更新をもう一度行い、同じ値に戻す。
+The convolution inputs, `k` and `δ` are rounded to f16 before use. The order stays the same however many tokens are computed together. Where speculative branches split, the same updates are replayed from saved `k`, `δ` and `g`, which restores the same values.
 
-出力 `o` は RMSNorm をかけ、`SiLU(ゲート)` を掛けてから、出力の行列に渡す。
+The output `o` goes through RMSNorm, is multiplied by `SiLU(gate)`, and then passes to the output matrix.
 
-## トークンの選び方
+## Choosing a token
 
-1. 対数確率は、マスクと温度を適用する前のロジットから求めて返す。
-2. マスクで禁止されたトークンを除く。
-3. `temperature = 0` なら最大のロジットを選ぶ。同点なら番号の小さいトークンを選ぶ。
-4. それ以外は、ロジットの降順(同点なら番号の昇順)に並べ、top-k、top-p、min-p の順に候補を絞ってから、温度を適用して抽選する。順序は llama.cpp と同じ。
+1. Log probabilities are computed and returned from the logits before the mask and the temperature are applied.
+2. Tokens forbidden by the mask are removed.
+3. With `temperature = 0`, the largest logit wins. Ties go to the lower token number.
+4. Otherwise, tokens are sorted by descending logit (ties by ascending number) and narrowed by top-k, top-p and min-p, in that order. Then the temperature is applied and one token is sampled. This is the same order as in llama.cpp.
 
-確率は、最大のロジット `l0` との差から `floor(exp(l - l0) * 2^40)` の整数にする。累積和が整数なので、並列に足しても結果が変わらない。
+A probability is the integer `floor(exp(l - l0) * 2^40)`, where `l0` is the largest logit. Because the cumulative sums are integers, adding them in parallel does not change the result.
 
-乱数は、シードと、選ぶトークンの位置だけで決まる 64 ビット整数 `r`。
+The random number `r` is a 64-bit integer that depends only on the seed and the position of the token being chosen:
 
 ```
 mix(z): z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
@@ -112,4 +114,4 @@ mix(z): z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
 r = mix(mix(seed + 0x9E3779B97F4A7C15) + (position + 1) * 0x9E3779B97F4A7C15)
 ```
 
-`r * 合計 / 2^64` を超える最初の累積和の位置にあるトークンを選ぶ。
+The chosen token is the first whose cumulative sum exceeds `r * total / 2^64`.

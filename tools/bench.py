@@ -133,12 +133,12 @@ def show(o):
           f"VRAM {g.get('vram_max_mib', 0):.0f} MiB {g.get('temp_max_c', 0):.0f}C {g.get('power_mean_w', 0)}W", flush=True)
 
 
-# モデルごとの (本体, ドラフター, Basalt のファイル, llama.cpp の設定)
+# モデルごとの (本体, ドラフター, Densil のファイル, llama.cpp の設定)
 MODELS = {
     "muse": (LLAMA / "models" / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
              LLAMA / "models" / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
              ROOT / "models" / "muse-glimmer-1.5-30b.dnst", ROOT / "bench" / "llama_config.json"),
-    "qwen3.8": (ROOT / "models" / "gguf" / "qwen3.8-same-precision.gguf",  # Basalt と同じ精度にそろえたもの(BASELINE.md)
+    "qwen3.8": (ROOT / "models" / "gguf" / "qwen3.8-same-precision.gguf",  # Densil と同じ精度にそろえたもの(BASELINE.md)
                 ROOT / "models" / "gguf" / "dflash-qwen3.8-same-precision.gguf",
                 ROOT / "models" / "qwen3.8-27b.dnst", ROOT / "bench" / "llama_config_qwen.json"),
 }
