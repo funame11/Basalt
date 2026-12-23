@@ -2,7 +2,7 @@
 
 ## ggml / llama.cpp
 
-`crates/densil-format/src/quant.rs` is a Rust port of the Q4_K and Q6_K quantization in `ggml/src/ggml-quants.c` from llama.cpp (commit a902b6a89).
+`crates/densil-format/src/quant.rs` is a Rust port of the Q4_K and Q6_K quantization in `ggml/src/ggml-quants.c` from llama.cpp (commit a902b6a89). `engine/src/formats.cpp` follows the decoding functions in the same file, and `engine/src/grids.inc` is made from the tables in `ggml/src/ggml-common.h` (llama.cpp b13525).
 
 ```
 MIT License

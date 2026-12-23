@@ -5,11 +5,6 @@ use std::ffi::{c_char, c_void};
 pub const ABI_VERSION: u32 = 6;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
-pub const ENC_F32: u32 = 0;
-pub const ENC_INT4_GROUP: u32 = 1;
-pub const ENC_BF16: u32 = 2;
-pub const ENC_Q4_K: u32 = 3;
-pub const ENC_Q6_K: u32 = 4;
 
 pub const MODEL_EMBED_NORM: u32 = 1;
 pub const MODEL_ATTN_GATE: u32 = 2;
@@ -397,6 +392,22 @@ mod tests {
         assert_eq!(size("densil_layer_time"), size_of::<LayerTime>());
         assert_eq!(header.matches("static_assert(sizeof(").count(), 15);
         assert!(header.contains(&format!("DENSIL_ABI_VERSION {ABI_VERSION}u")));
+    }
+
+    #[test]
+    fn encodings_match_the_header() {
+        use densil_core::Encoding;
+        let header = include_str!("../../../engine/include/densil_abi.h");
+        for e in Encoding::ALL {
+            let name = match e {
+                Encoding::Int4Group => "INT4_GROUP",
+                e => e.name(),
+            };
+            let line = format!("#define DENSIL_ENC_{name} {}u\n", e as u32);
+            assert!(header.contains(&line), "{line}");
+        }
+        let all = header.matches("#define DENSIL_ENC_").count();
+        assert_eq!(all, Encoding::ALL.len());
     }
 
     #[test]

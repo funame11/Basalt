@@ -1,6 +1,8 @@
 // FFN の CPU カーネル。計算の順序は docs/NUMERICS.md で決めている。
-// このファイルだけを AVX2 向けにコンパイルする。AVX-VNNI の命令は、対応を確かめた場合だけ通る。
+// このファイルと formats.cpp だけを AVX2 向けにコンパイルする。AVX-VNNI の命令は、対応を確かめた場合だけ通る。
 #include "cpu.hpp"
+
+#include "formats.hpp"
 
 #include <immintrin.h>
 
@@ -287,40 +289,6 @@ void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x) {
     }
 }
 
-namespace {
-float half(const uint8_t* p) {
-  uint16_t h;
-  std::memcpy(&h, p, 2);
-  return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
-}
-// 1 群を、整数の値、整数の係数、単精度の係数に戻す。値 = d * scale * value - dmin * min
-struct Group {
-  int8_t value[GROUP];
-  int8_t scale[16], min[16];  // 16 要素ごと
-  float d, dmin;
-};
-void decode(Enc enc, const uint8_t* b, Group& o) {
-  o.dmin = 0;
-  std::fill_n(o.min, 16, int8_t(0));
-  if (enc == Enc::Q4K) {
-    o.d = half(b), o.dmin = half(b + 2);
-    for (int k = 0; k < 8; ++k) {
-      const uint8_t a = b[4 + k % 4], c = b[8 + k % 4], low = b[12 + k % 4];
-      o.scale[2 * k] = o.scale[2 * k + 1] = int8_t(k < 4 ? a & 63 : (low & 15) | (a >> 6) << 4);
-      o.min[2 * k] = o.min[2 * k + 1] = int8_t(k < 4 ? c & 63 : low >> 4 | (c >> 6) << 4);
-      for (int i = 0; i < 32; ++i) o.value[k * 32 + i] = int8_t(b[16 + k / 2 * 32 + i] >> k % 2 * 4 & 15);
-    }
-    return;
-  }
-  o.d = half(b + 208);
-  std::memcpy(o.scale, b + 192, 16);
-  for (int i = 0; i < GROUP; ++i) {
-    const int h = i / 128, r = i % 128;
-    o.value[i] = int8_t(((b[h * 64 + r % 64] >> r / 64 * 4 & 15) | (b[128 + h * 32 + r % 32] >> r / 32 * 2 & 3) << 4) - 32);
-  }
-}
-}  // namespace
-
 void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride) {
   const int G = m.groups();
   std::vector<float> aux(size_t(G) * 2), v(size_t(m.cols));
@@ -336,7 +304,7 @@ void cpu_embed(const Mat& m, int row, const float* eps, float* out, int stride) 
     Group o;
     for (int g = 0; g < G; ++g) {
       decode(m.enc, m.codes + (size_t(row) * G + g) * n, o);
-      for (int i = 0; i < GROUP; ++i) v[size_t(g) * GROUP + i] = o.d * float(o.scale[i / 16]) * float(o.value[i]) - o.dmin * float(o.min[i / 16]);
+      to_floats(o, &v[size_t(g) * GROUP]);
     }
   }
   double s = 0;
@@ -368,7 +336,7 @@ void to_ram_layout(const Mat& src, int r0, int r1, const Mat& dst) {
   for (size_t i = r0 * G; i < r1 * G; ++i) {
     decode(src.enc, src.codes + i * from, o);
     uint8_t* p = dst.codes + i * to;
-    std::memcpy(p, &o.d, 4), std::memcpy(p + 4, o.scale, 16), std::memcpy(p + 20, o.value, GROUP);
+    std::memcpy(p, o.d, 4), std::memcpy(p + 4, o.scale, 16), std::memcpy(p + 20, o.value, GROUP);
   }
 }
 

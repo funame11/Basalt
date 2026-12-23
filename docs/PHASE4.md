@@ -320,7 +320,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
   - Depends on: nothing
   - ABI v6 and version 2 of `.dnst` are settled here, once. They include the fields for the architectures of 4e and for pointing to a GGUF
   - Done when: a synthetic model mixing Q4_K and Q6_K gives bit-identical logits wherever layers are computed, linear attention and drafters work with mixed formats, and version 1 files give the same output
-- [ ] **P4-02** Read the stage 1 formats, with a reference implementation (medium)
+- [x] **P4-02** Read the stage 1 formats, with a reference implementation (medium)
   - Depends on: nothing
   - Done when: decoded values match ggml bit for bit in every format, and `NUMERICS.md` has the formulas
 - [ ] **P4-03** Common forms and CPU kernels (medium)

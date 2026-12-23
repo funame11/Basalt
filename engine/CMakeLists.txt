@@ -23,7 +23,7 @@ if(MSVC)
 endif()
 
 # テストからも内部の関数を呼べるよう、まずオブジェクトとしてまとめる。
-add_library(engine_objects OBJECT src/cpu.cpp src/engine.cpp src/gpu.cu src/host.cpp src/igpu.cpp)
+add_library(engine_objects OBJECT src/cpu.cpp src/engine.cpp src/formats.cpp src/gpu.cu src/host.cpp src/igpu.cpp)
 target_include_directories(engine_objects PUBLIC include src)
 target_compile_definitions(engine_objects PRIVATE CL_TARGET_OPENCL_VERSION=300 PUBLIC DENSIL_BUILDING_ENGINE)
 # 積和への自動の縮約を止め、計算の順序と丸めを固定する(docs/NUMERICS.md)。
@@ -32,9 +32,9 @@ target_compile_options(engine_objects PRIVATE
   "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4;/WX;/wd4324>"
   "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wall;-Wextra;-Werror;-ffp-contract=off>")
 if(MSVC)
-  set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+  set_source_files_properties(src/cpu.cpp src/formats.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
 else()
-  set_source_files_properties(src/cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+  set_source_files_properties(src/cpu.cpp src/formats.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
 endif()
 target_link_libraries(engine_objects PUBLIC CUDA::cudart_static CUDA::OpenCL)
 if(WIN32)
@@ -59,7 +59,7 @@ if(DENSIL_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
 
-  add_executable(densil_engine_tests src/abi.cpp tests/blocks_test.cpp tests/linear_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
+  add_executable(densil_engine_tests src/abi.cpp tests/formats_test.cpp tests/blocks_test.cpp tests/linear_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
   target_link_libraries(densil_engine_tests PRIVATE engine_objects GTest::gtest_main)
   target_compile_options(densil_engine_tests PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W3>")
   gtest_discover_tests(densil_engine_tests DISCOVERY_TIMEOUT 60 PROPERTIES RUN_SERIAL ON)

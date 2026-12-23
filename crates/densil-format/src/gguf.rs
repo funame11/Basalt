@@ -133,16 +133,22 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
         0 => Encoding::F32,
         1 => Encoding::F16,
         8 => Encoding::Q80,
+        10 => Encoding::Q2K,
+        11 => Encoding::Q3K,
         12 => Encoding::Q4K,
+        13 => Encoding::Q5K,
         14 => Encoding::Q6K,
+        16 => Encoding::Iq2Xxs,
+        17 => Encoding::Iq2Xs,
+        18 => Encoding::Iq3Xxs,
+        19 => Encoding::Iq1S,
+        20 => Encoding::Iq4Nl,
+        21 => Encoding::Iq3S,
+        22 => Encoding::Iq2S,
+        23 => Encoding::Iq4Xs,
+        29 => Encoding::Iq1M,
         30 => Encoding::Bf16,
-        // Q2_K, Q3_K, IQ2, IQ3, IQ1, TQ1, TQ2
-        10 | 11 | 16..=19 | 21 | 22 | 26 | 29 | 34 | 35 => {
-            return Err(Error::unsupported(tr!(
-                "{name} is quantized below 4 bits (ggml type {ty}). Densil needs at least 4 bits",
-                "{name} は 4 bit 未満で量子化されています(ggml の型 {ty})。Densil の下限は 4 bit です"
-            )));
-        }
+        42 => Encoding::Q20,
         t => {
             return Err(Error::unsupported(tr!(
                 "quantization of {name} (ggml type {t})",
@@ -339,10 +345,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn refuses_less_than_four_bits() {
-        for ty in [10, 11, 19] {
+    fn refuses_formats_it_cannot_compute() {
+        // TQ1_0、TQ2_0、未知の番号
+        for ty in [34, 35, 99] {
             let r = Gguf::parse(build(&[], &[("m", &[256], ty, &[0; 256])]));
-            assert!(matches!(r, Err(Error::Unsupported(m)) if m.contains("4 bit")));
+            assert!(matches!(r, Err(Error::Unsupported(m)) if m.contains("ggml type")));
         }
     }
 

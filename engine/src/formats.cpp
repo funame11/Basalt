@@ -1,0 +1,171 @@
+// ggml の形式の復元。llama.cpp の ggml/src/ggml-quants.c と同じ値を返す(THIRD_PARTY.md)。
+// 式と並びは docs/NUMERICS.md と docs/FORMAT.md にある。
+#include "formats.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+namespace densil {
+namespace {
+
+#define DENSIL_TABLE constexpr
+#include "grids.inc"
+#undef DENSIL_TABLE
+
+constexpr int8_t LEVELS_IQ1[] = {-1, 0, 1}, LEVELS_IQ2[] = {8, 25, 43}, LEVELS_IQ3[] = {4, 12, 20, 28, 36, 44, 52, 62}, LEVELS_IQ3S[] = {1, 3, 5, 7, 9, 11, 13, 15};
+constexpr int8_t LEVELS_IQ4[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+uint16_t u16(const uint8_t* p) { return uint16_t(p[0] | p[1] << 8); }
+uint32_t u32(const uint8_t* p) { return u16(p) | uint32_t(u16(p + 2)) << 16; }
+int nibble(const uint8_t* p, int i) { return p[i / 2] >> i % 2 * 4 & 15; }
+
+float half(uint16_t h) {
+  const uint32_t e = h >> 10 & 31, m = h & 1023, sign = uint32_t(h & 0x8000) << 16;
+  if (e == 0) return std::bit_cast<float>(sign | std::bit_cast<uint32_t>(float(m) * 0x1p-24f));
+  return std::bit_cast<float>(sign | (e == 31 ? 0x7F800000u : (e + 112) << 23) | m << 13);
+}
+
+// 8 要素の符号。下の 7 ビットから、マイナスの数が偶数になるように 8 個目を補う。
+uint32_t signs8(uint32_t bits) { return bits | uint32_t(std::popcount(bits) & 1) << 7; }
+
+struct Writer {
+  int8_t* v;
+  // 段階の番号を詰めた grid を、符号を付けて書く。signs の立っているビットの要素を負にする
+  template <int BITS, int COUNT>
+  void put(uint32_t grid, const int8_t* levels, uint32_t signs) {
+    for (int i = 0; i < COUNT; ++i) {
+      const int8_t x = levels[grid >> i * BITS & ((1 << BITS) - 1)];
+      *v++ = int8_t(signs >> i & 1 ? -x : x);
+    }
+  }
+  // IQ1。値は 8 * (-1、0、1) ± 1
+  void put1(uint32_t grid, bool minus) {
+    for (int i = 0; i < 8; ++i) *v++ = int8_t(8 * LEVELS_IQ1[grid >> 2 * i & 3] + (minus ? -1 : 1));
+  }
+};
+
+// Q4_K と Q5_K の、6 ビットの係数と下限
+void scales6(const uint8_t* b, Group& o) {
+  for (int k = 0; k < 8; ++k) {
+    const uint8_t a = b[k % 4], c = b[4 + k % 4], low = b[8 + k % 4];
+    o.scale[2 * k] = o.scale[2 * k + 1] = int8_t(k < 4 ? a & 63 : (low & 15) | (a >> 6) << 4);
+    o.min[2 * k] = o.min[2 * k + 1] = int8_t(k < 4 ? c & 63 : low >> 4 | (c >> 6) << 4);
+  }
+}
+
+}  // namespace
+
+void decode(Enc enc, const uint8_t* b, Group& o) {
+  std::fill_n(o.scale, 16, int8_t(1)), std::fill_n(o.min, 16, int8_t(0)), o.dmin = 0;
+  const auto base = [&](int at, float by = 1) { std::fill_n(o.d, 8, half(u16(b + at)) * by); };
+  // 32 要素ごとの係数を 2 つの小ブロックに入れる
+  const auto pair = [&](int k, int s) { o.scale[2 * k] = o.scale[2 * k + 1] = int8_t(s); };
+  Writer w{o.value};
+  switch (enc) {
+    case Enc::Q2K:
+      base(80), o.dmin = half(u16(b + 82));
+      for (int i = 0; i < 16; ++i) o.scale[i] = b[i] & 15, o.min[i] = b[i] >> 4;
+      for (int i = 0; i < GROUP; ++i) o.value[i] = b[16 + i / 128 * 32 + i % 32] >> i % 128 / 32 * 2 & 3;
+      return;
+    case Enc::Q3K:
+      base(108);
+      for (int i = 0; i < 16; ++i) o.scale[i] = int8_t(((b[96 + i % 8] >> i / 8 * 4 & 15) | (b[104 + i % 4] >> i / 4 * 2 & 3) << 4) - 32);
+      for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t((b[32 + i / 128 * 32 + i % 32] >> i % 128 / 32 * 2 & 3) - (b[i % 32] >> i / 32 & 1 ? 0 : 4));
+      return;
+    case Enc::Q4K:
+      base(0), o.dmin = half(u16(b + 2)), scales6(b + 4, o);
+      for (int i = 0; i < GROUP; ++i) o.value[i] = b[16 + i / 64 * 32 + i % 32] >> i % 64 / 32 * 4 & 15;
+      return;
+    case Enc::Q5K:
+      base(0), o.dmin = half(u16(b + 2)), scales6(b + 4, o);
+      for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t((b[48 + i / 64 * 32 + i % 32] >> i % 64 / 32 * 4 & 15) | (b[16 + i % 32] >> i / 32 & 1) << 4);
+      return;
+    case Enc::Q6K:
+      base(208), std::memcpy(o.scale, b + 192, 16);
+      for (int i = 0; i < GROUP; ++i) {
+        const int h = i / 128, r = i % 128;
+        o.value[i] = int8_t(((b[h * 64 + r % 64] >> r / 64 * 4 & 15) | (b[128 + h * 32 + r % 32] >> r / 32 * 2 & 3) << 4) - 32);
+      }
+      return;
+    case Enc::Q80:
+      for (int k = 0; k < 8; ++k) o.d[k] = half(u16(b + k * 34)), std::memcpy(o.value + k * 32, b + k * 34 + 2, 32);
+      return;
+    case Enc::Q20:
+      for (int k = 0; k < 8; ++k) o.d[k] = half(u16(b + k / 2 * 18));
+      for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t((b[i / 64 * 18 + 2 + i % 64 / 4] >> i % 4 * 2 & 3) - 1);
+      return;
+    case Enc::Iq4Nl:
+      for (int k = 0; k < 8; ++k) o.d[k] = half(u16(b + k * 18));
+      for (int i = 0; i < GROUP; ++i) o.value[i] = LEVELS_IQ4[b[i / 32 * 18 + 2 + i % 16] >> i % 32 / 16 * 4 & 15];
+      return;
+    case Enc::Iq4Xs:
+      base(0);
+      for (int k = 0; k < 8; ++k) pair(k, (nibble(b + 4, k) | (u16(b + 2) >> 2 * k & 3) << 4) - 32);
+      for (int i = 0; i < GROUP; ++i) o.value[i] = LEVELS_IQ4[b[8 + i / 32 * 16 + i % 16] >> i % 32 / 16 * 4 & 15];
+      return;
+    case Enc::Iq1S:
+      base(0, .125f);
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t h = u16(b + 34 + 2 * k);
+        pair(k, 2 * int(h >> 12 & 7) + 1);
+        for (int l = 0; l < 4; ++l) w.put1(iq1s_grid[b[2 + 4 * k + l] | (h >> 3 * l & 7) << 8], h >> 15);
+      }
+      return;
+    case Enc::Iq1M: {
+      uint32_t d = 0;
+      for (int k = 0; k < 4; ++k) d |= uint32_t(b[49 + 2 * k] >> 4) << 4 * k;
+      std::fill_n(o.d, 8, half(uint16_t(d)) * .125f);
+      for (int i = 0; i < 16; ++i) o.scale[i] = int8_t(2 * (u16(b + 48 + i / 4 * 2) >> 3 * (i % 4) & 7) + 1);
+      for (int i = 0; i < 32; ++i) {
+        const uint32_t h = uint32_t(nibble(b + 32, i));
+        w.put1(iq1s_grid[b[i] | (h & 7) << 8], h >> 3);
+      }
+      return;
+    }
+    case Enc::Iq2Xxs:
+      base(0, .125f);
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t a = u32(b + 6 + 8 * k);
+        pair(k, 2 * int(a >> 28) + 1);
+        for (int l = 0; l < 4; ++l) w.put<2, 8>(iq2xxs_grid[b[2 + 8 * k + l]], LEVELS_IQ2, signs8(a >> 7 * l & 127));
+      }
+      return;
+    case Enc::Iq2Xs:
+      base(0, .125f);
+      for (int i = 0; i < 16; ++i) o.scale[i] = int8_t(2 * nibble(b + 66, i) + 1);
+      for (int i = 0; i < 32; ++i) w.put<2, 8>(iq2xs_grid[u16(b + 2 + 2 * i) & 511], LEVELS_IQ2, signs8(u16(b + 2 + 2 * i) >> 9));
+      return;
+    case Enc::Iq2S:
+      base(0, .125f);
+      for (int i = 0; i < 16; ++i) o.scale[i] = int8_t(2 * nibble(b + 74, i) + 1);
+      for (int i = 0; i < 32; ++i) w.put<2, 8>(iq2s_grid[b[2 + i] | (b[66 + i / 4] >> i % 4 * 2 & 3) << 8], LEVELS_IQ2, b[34 + i]);
+      return;
+    case Enc::Iq3Xxs:
+      base(0, .25f);
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t a = u32(b + 66 + 4 * k);
+        pair(k, 2 * int(a >> 28) + 1);
+        for (int l = 0; l < 8; ++l) w.put<3, 4>(iq3xxs_grid[b[2 + 8 * k + l]], LEVELS_IQ3, signs8(a >> 7 * (l / 2) & 127) >> l % 2 * 4);
+      }
+      return;
+    case Enc::Iq3S:
+      base(0);
+      for (int k = 0; k < 8; ++k) {
+        pair(k, 2 * nibble(b + 106, k) + 1);
+        for (int l = 0; l < 8; ++l) w.put<3, 4>(iq3s_grid[b[2 + 8 * k + l] | (b[66 + k] >> l & 1) << 8], LEVELS_IQ3S, b[74 + 4 * k + l / 2] >> l % 2 * 4);
+      }
+      return;
+    case Enc::Int4:
+    case Enc::F16:
+    case Enc::Bf16:
+    case Enc::W8: break;
+  }
+  fail(DENSIL_UNSUPPORTED, "format " + std::to_string(uint32_t(enc)));
+}
+
+void to_floats(const Group& o, float* out) {
+  for (int i = 0; i < GROUP; ++i) out[i] = o.d[i / 32] * float(o.scale[i / 16]) * float(o.value[i]) - o.dmin * float(o.min[i / 16]);
+}
+
+}  // namespace densil

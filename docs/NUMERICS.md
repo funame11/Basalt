@@ -12,7 +12,7 @@ These rules keep the output bit-for-bit identical no matter which device compute
 
 ## Identical on every device
 
-This covers the three matrix products of the FFN and the steps between them. Every device returns the same bits. Each matrix may have its own format; the formulas for ggml formats are under "Q4_K and Q6_K matrix products" below.
+This covers the three matrix products of the FFN and the steps between them. Every device returns the same bits. Each matrix may have its own format; the formulas for ggml formats are under "Matrix products in ggml formats" below.
 
 ### Converting activations to INT8
 
@@ -57,7 +57,7 @@ e = p * 2^n
 
 Normalization, RoPE, attention and the processing after the output head always run on the NVIDIA GPU. Their order of operations is fixed regardless of how many tokens are computed together, so the same GPU reproduces the result bit for bit. They are compared with the reference implementation within a tolerance.
 
-- Q4_K and Q6_K matrix products: see below. They match the reference implementation bit for bit.
+- Matrix products in ggml formats: see below. They match the reference implementation bit for bit.
 - RMSNorm: `v * rsqrt(Σv²/n + eps) * w`. `Σ` adds partial sums, one for each index modulo 512, in a fixed tree.
 - RoPE: the CPU computes the cosines and sines of the angles in double precision and rounds them to a single-precision table.
 - Attention: processes the visible range 256 positions at a time from its start. Softmax uses exponents relative to the maximum so far, and corrects the running sums whenever the maximum changes.
@@ -65,18 +65,47 @@ Normalization, RoPE, attention and the processing after the output head always r
 - KV cache: local layers store K and V in f16. Global layers use INT8 with, for the elements of one head at one position (128 or 256), `m = max(1e-20, max |v|)`, `q = rint(v * (127 / m))` and the coefficient `m / 127`.
 - Logits: `v = logit * logit_scale`, then `cap * tanh(v / cap)` if there is a cap.
 
-### Q4_K and Q6_K matrix products
+### Matrix products in ggml formats
 
-Activations are converted to INT8 as above, and groups are added in order from the first. `k` is the sub-block (8 of 32 elements in Q4_K, 16 of 16 elements in Q6_K).
+Every quantized ggml format is integers and a few coefficients. For element `i` of a group (256 elements):
 
 ```
-Q4_K:  s = Σk ls[k] * (Σ code[i] * q[i])      integer
-       t = Σk lm[k] * (Σ q[i])                integer
-       acc = fma(float(s) * xs, d, acc)
-       acc = fma(-(float(t) * xs), dmin, acc)
+weight = d[i/32] * scale[i/16] * value[i] − dmin * min[i/16]
+```
 
-Q6_K:  s = Σk scale[k] * (Σ (code[i] - 32) * q[i])
-       acc = fma(float(s) * xs, d, acc)
+Decoding in this order, from left to right, gives the same single-precision value as ggml, bit for bit, except for the sign of zero. The table shows what each format stores. Divisions of `d` are by powers of two, so they are exact.
+
+| Format | `value` | `scale` | `d` |
+|---|---|---|---|
+| Q2_K | 0–3 | 0–15, and `min` 0–15 | 1 per group, and `dmin` |
+| Q3_K | −4–3 | −32–31 | 1 per group |
+| Q4_K, Q5_K | 0–15, 0–31 | 0–63, and `min` 0–63 | 1 per group, and `dmin` |
+| Q6_K | −32–31 | −128–127 | 1 per group |
+| IQ1_S, IQ1_M | 8 × (−1, 0, 1) ± 1 | 1–15, odd | `d / 8` |
+| IQ2_XXS, IQ2_XS, IQ2_S | ±8, ±25, ±43 | 1–31, odd | `d / 8` |
+| IQ3_XXS | ±(4, 12, 20, 28, 36, 44, 52, 62) | 1–31, odd | `d / 4` |
+| IQ3_S | ±(1, 3, 5, …, 15) | 1–31, odd | 1 per group |
+| IQ4_XS | −127 to 113, 16 fixed levels | −32–31 | 1 per group |
+| IQ4_NL | The same 16 levels | 1 | 1 per 32 elements |
+| Q8_0 | −128–127 | 1 | 1 per 32 elements |
+| Q2_0 | −1–2 | 1 | 1 per 64 elements |
+
+Activations are converted to INT8 as above, and groups are added in order from the first. `s` and `t` fit in 32-bit integers, so the order inside them does not matter.
+
+```
+One d per group:
+  s   = Σ scale[i/16] * value[i] * q[i]                integer
+  acc = fma(float(s) * xs, d, acc)
+  acc = fma(-(float(t) * xs), dmin, acc)               only with min; t = Σ min[i/16] * q[i], integer
+
+Several d per group (IQ4_NL, Q8_0, Q2_0), for each 32 elements in order:
+  s   = Σ value[i] * q[i]
+  acc = fma(float(s) * xs, d[i/32], acc)
+
+F16 and BF16:
+  lane[i % 8] = fma(w[i], float(q[i]), lane[i % 8])    from 0 for each group
+  s   = ((lane0 + lane4) + (lane1 + lane5)) + ((lane2 + lane6) + (lane3 + lane7))
+  acc = fma(s, xs, acc)
 ```
 
 ### Expanded forms in RAM

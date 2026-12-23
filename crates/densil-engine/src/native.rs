@@ -7,7 +7,7 @@ use crate::{
 };
 use densil_core::lang::{self, Lang};
 use densil_core::{
-    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, Structure, TensorRole, pick, tr,
+    DraftConfig, DraftKind, Error, ModelConfig, Result, Structure, TensorRole, pick, tr,
 };
 use densil_format::dnst::{Dnst, Entry};
 use std::ffi::{CStr, c_char, c_void};
@@ -145,24 +145,6 @@ fn features(s: &Structure) -> u32 {
     .sum()
 }
 
-fn abi_encoding(t: &Entry) -> Result<u32> {
-    Ok(match t.encoding {
-        Encoding::F32 => ffi::ENC_F32,
-        Encoding::Int4Group => ffi::ENC_INT4_GROUP,
-        Encoding::Bf16 => ffi::ENC_BF16,
-        Encoding::Q4K => ffi::ENC_Q4_K,
-        Encoding::Q6K => ffi::ENC_Q6_K,
-        Encoding::F16 | Encoding::Q80 => {
-            return Err(Error::unsupported(tr!(
-                "{} in format {}",
-                "{} の形式 {}",
-                t.name,
-                t.encoding.name()
-            )));
-        }
-    })
-}
-
 /// エンジンに渡す、テンソルの説明。
 fn describe(t: &Entry, draft: bool) -> Result<ffi::Tensor> {
     let id = if draft {
@@ -175,7 +157,7 @@ fn describe(t: &Entry, draft: bool) -> Result<ffi::Tensor> {
     Ok(ffi::Tensor {
         kind,
         layer: layer.unwrap_or(ffi::NO_LAYER),
-        encoding: abi_encoding(t)?,
+        encoding: t.encoding as u32,
         first_row: t.first_row,
         rows: t.rows,
         cols: t.cols,
