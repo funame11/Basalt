@@ -80,8 +80,10 @@ struct Item {
     size: u64,
 }
 
-const QWEN: &str = "ggml-org/Qwen3.8-27B-GGUF";
-const QWEN_REVISION: &str = "04022f64f79dd60cc01a1916a0021683f6bf5a06";
+const QWEN: &str = "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF";
+const QWEN_REVISION: &str = "b00a77081c17303af762b6166ebfe0f07d0bfc90";
+const QWEN_DRAFT: &str = "ggml-org/Qwen3.8-27B-GGUF";
+const QWEN_DRAFT_REVISION: &str = "04022f64f79dd60cc01a1916a0021683f6bf5a06";
 const MUSE: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const MUSE_REVISION: &str = "916bf4e6737f6e99751310a7d4c569f21da516aa";
 
@@ -96,18 +98,18 @@ static CATALOG: [Item; 2] = [
         main: Source {
             repo: QWEN,
             revision: QWEN_REVISION,
-            file: "Qwen3.8-27B-Q4_K_M.gguf",
-            size: 19_403_678_976,
-            sha256: "53c76c79094c8f908c185c12a7b341454be014f18bf43f140c4589890657c8cb",
+            file: "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf",
+            size: 11_771_546_784,
+            sha256: "64b53b64c7aa39f20a7e54bd80582fe595b1d745624ee8a72e92508c0326d810",
         },
         draft: Source {
-            repo: QWEN,
-            revision: QWEN_REVISION,
+            repo: QWEN_DRAFT,
+            revision: QWEN_DRAFT_REVISION,
             file: "dflash-Qwen3.8-27B-Q8_0.gguf",
             size: 2_056_414_752,
             sha256: "36217a655ca56629c8e7aa594ade5e9806bd379c9fbd8fdc63aa49d7d3d28ee0",
         },
-        size: 16_850_000_000,
+        size: 13_130_000_000,
     },
     Item {
         id: "muse",

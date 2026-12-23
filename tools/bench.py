@@ -144,6 +144,9 @@ MODELS = {
     "qwen3.8-gsq": (ROOT / "models" / "gguf" / "Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",  # 本体は両エンジンで同じ重み
                     ROOT / "models" / "gguf" / "dflash-qwen3.8-same-precision.gguf",
                     ROOT / "models" / "qwen3.8-27b-gsq.dnst", ROOT / "bench" / "llama_config_qwen_gsq.json"),
+    "qwen3.8-iq3s": (ROOT / "models" / "gguf" / "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",  # 一覧の標準。MTP 以外は同じ重み
+                     ROOT / "models" / "gguf" / "dflash-qwen3.8-same-precision.gguf",
+                     ROOT / "models" / "qwen3.8.dnst", ROOT / "bench" / "llama_config_qwen_iq3s.json"),
 }
 
 
@@ -181,6 +184,7 @@ def main():
     t.add_argument("--n-max", type=int, default=5)
     t.add_argument("--threads", type=int, default=6)
     t.add_argument("--no-spec", action="store_true")
+    t.add_argument("--mtp", action="store_true", help="本体のファイルに入っている MTP で投機する")
     t.add_argument("--tokens", type=int, default=48)
     t.add_argument("--prompts", type=int, default=4)
     argv, tail = sys.argv[1:], []
@@ -196,7 +200,7 @@ def main():
         show(measure(a.name, tail, a.concurrency, a.tokens, a.temperature, prompts[:a.prompts]))
     elif a.mode == "tune":
         name = f"tune-{a.model}-c{a.concurrency}-ffn{a.cpu_ffn}-n{0 if a.no_spec else a.n_max}-t{a.threads}"
-        cmd = llama_cmd(a.concurrency, not a.no_spec, a.cpu_ffn, a.n_max, a.threads, tail, a.model)
+        cmd = llama_cmd(a.concurrency, not a.no_spec, a.cpu_ffn, a.n_max, a.threads, tail, a.model, a.mtp)
         show(measure(name, cmd, a.concurrency, a.tokens, 0.0, prompts[:a.prompts]))
     else:
         for c in json.loads(MODELS[a.model][3].read_text(encoding="utf-8")):

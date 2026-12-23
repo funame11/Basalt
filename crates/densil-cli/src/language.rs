@@ -212,8 +212,12 @@ const HELP: &[(&str, &str)] = &[
         "SafeTensors の行列の精度(q4_k か q6_k)。量子化済みの GGUF は元の精度を保つ",
     ),
     (
-        "Precision of the SafeTensors output head (q4_k or q6_k)",
-        "SafeTensors の出力ヘッドの精度(q4_k か q6_k)",
+        "Reduce the output head to this precision (q4_k or q6_k)",
+        "出力ヘッドをこの精度に落とす(q4_k か q6_k)",
+    ),
+    (
+        "Reduce the attention matrices to this precision (q4_k or q6_k)",
+        "Attention の行列をこの精度に落とす(q4_k か q6_k)",
     ),
     (".dnst file", ".dnst ファイル"),
     (
