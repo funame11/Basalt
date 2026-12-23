@@ -1,85 +1,87 @@
+<sub><b>English</b> · <a href="ja/FORMAT.md">日本語</a></sub>
+
 # `.dnst` v1
 
-本体、ドラフター、トークナイザを 1 つにまとめたファイル形式。読み書きは `crates/basalt-format/src/dnst.rs` だけが行い、計算エンジンにはメモリ上の位置だけを渡す。
+A file format that holds the main model, the drafter and the tokenizer in one file. Only `crates/densil-format/src/dnst.rs` reads and writes it; the compute engine just receives memory addresses.
 
-## 全体の並び
+## Layout
 
-数値はすべてリトルエンディアン。各区画は 4,096 バイト境界から始まり、間は 0 で埋める。
+All numbers are little-endian. Every section starts on a 4,096-byte boundary, and the gaps are filled with zeros.
 
-| 位置 | 内容 |
+| Offset | Contents |
 |---|---|
-| 0 | ヘッダー(4,096 バイト) |
-| 4,096〜 | テンソル、トークナイザ、ドラフターのテンソル |
-| 最後の区画 | 目次(JSON) |
+| 0 | Header (4,096 bytes) |
+| 4,096 on | Tensors, tokenizer, drafter tensors |
+| Last section | Index (JSON) |
 
-### ヘッダー
+### Header
 
-| 位置 | 型 | 内容 |
+| Offset | Type | Contents |
 |---|---|---|
-| 0 | 8 バイト | `BSLTDNST` |
-| 8 | u32 | バージョン。1 |
-| 12 | u32 | ヘッダーの大きさ。4096 |
-| 16 | u64 | ファイル全体の大きさ |
-| 24 | u64 | 目次の位置 |
-| 32 | u64 | 目次の大きさ(上限 64 MiB) |
-| 40 | 32 バイト | 目次の BLAKE3 |
-| 72 | 32 バイト | 0〜71 バイト目の BLAKE3 |
+| 0 | 8 bytes | `DNSLDNST` |
+| 8 | u32 | Version: 1 |
+| 12 | u32 | Header size: 4096 |
+| 16 | u64 | Size of the whole file |
+| 24 | u64 | Offset of the index |
+| 32 | u64 | Size of the index (64 MiB at most) |
+| 40 | 32 bytes | BLAKE3 of the index |
+| 72 | 32 bytes | BLAKE3 of bytes 0–71 |
 
-バージョンが違うファイルは読まない。互換性のない変更をしたときは番号を増やし、利用者には変換のやり直しを求める。
+Files with a different version are not read. An incompatible change increments the version, and users are asked to convert again.
 
-### 目次
+### Index
 
-| 項目 | 内容 |
+| Field | Contents |
 |---|---|
-| `name`、`model`、`sampling` | モデル名、構造(`basalt_core::ModelConfig`)、推奨のサンプリング設定 |
-| `tensors` | 本体のテンソル。名前、形式、行数、列数、位置、大きさ、BLAKE3 |
-| `tokenizer` | トークナイザの定義(JSON)の位置、大きさ、BLAKE3 |
-| `draft` | ドラフター領域。設定とテンソルの一覧。なければ `null` |
+| `name`, `model`, `sampling` | Model name, structure (`densil_core::ModelConfig`), and recommended sampling settings |
+| `tensors` | Tensors of the main model: name, format, rows, columns, offset, size, BLAKE3 |
+| `tokenizer` | Offset, size and BLAKE3 of the tokenizer definition (JSON) |
+| `draft` | The drafter: its configuration and list of tensors. `null` if there is none |
 
-`model.structure` は系列ごとの計算の違いで、書かれていない古いファイルは Muse Glimmer として読む。`model.layers[].linear` は線形 Attention の層を表し、寸法は `model.linear` にある。`model.rope_factors` は GGUF の `rope_freqs.weight` から移す。出力ヘッドのない GGUF では、`token_embd` を `output` としても格納する。
+`model.structure` describes how a model family computes. Older files without it are read as Muse Glimmer. `model.layers[].linear` marks linear attention layers, whose dimensions are in `model.linear`. `model.rope_factors` comes from `rope_freqs.weight` in the GGUF. If the GGUF has no output head, `token_embd` is also stored as `output`.
 
-テンソル名は GGUF と同じ。ベクトルは 1 行の行列として扱う。
+Tensor names are the same as in GGUF. A vector is treated as a matrix with one row.
 
-## テンソルの形式
+## Tensor formats
 
-| 名前 | 256 要素のバイト数 | 内容 |
+| Name | Bytes per 256 elements | Contents |
 |---|---|---|
-| `f32`、`f16`、`bf16` | 1024、512、512 | そのまま |
-| `int4_group` | 133(4.156 bit) | 下記 |
-| `q4_k`、`q6_k` | 144、210 | ggml と同じブロック |
+| `f32`, `f16`, `bf16` | 1024, 512, 512 | As is |
+| `int4_group` | 133 (4.156 bits) | See below |
+| `q4_k`, `q6_k` | 144, 210 | The same blocks as ggml |
 
 ### `int4_group`
 
-256 要素の群ごとに、係数を 1 組だけ持つ INT4。`値 = scale × code − min_base × min_mul`。行をまたぐ群はない。R 行、1 行 G 群のとき、次の 3 つを隙間なく並べる。
+INT4 with one set of coefficients per group of 256 elements: `value = scale × code − min_base × min_mul`. No group spans two rows. For R rows of G groups each, these three parts follow one another with no gaps:
 
-| 順 | 大きさ | 内容 |
+| Order | Size | Contents |
 |---|---|---|
-| 1 | R × G × 128 | 符号。32 バイトごとに 64 要素で、下位 4 bit が前半の 32 要素、上位 4 bit が後半の 32 要素 |
-| 2 | R × G × 4 | `scale`(f16)と `min_base`(f16) |
-| 3 | R × G × 1 | `min_mul`(u8、0〜63) |
+| 1 | R × G × 128 | Codes. Each 32 bytes hold 64 elements: the low 4 bits are the first 32, the high 4 bits the last 32 |
+| 2 | R × G × 4 | `scale` (f16) and `min_base` (f16) |
+| 3 | R × G × 1 | `min_mul` (u8, 0–63) |
 
-公式 INT4 の GGUF は Q4_K の 8 つの小ブロックがすべて同じ係数を持つので、値を変えずにこの形式へ移せる。係数が一様でないか、`scale` が f16 で正確に表せないブロックが 1 つでもあるテンソルは、`q4_k` のまま格納する。
+In the official INT4 GGUF, all eight sub-blocks of each Q4_K block have the same coefficients, so the weights can move to this format without changing any value. If even one block in a tensor has differing coefficients, or a `scale` that f16 cannot represent exactly, the whole tensor stays in `q4_k`.
 
-### 変換での読み替え
+The minimum is stored as the product `min_base × min_mul` because it needs up to 17 significant bits, which a single f16 cannot hold. In the main model this is true of about 95% of the blocks.
 
-| モデル | 層の行列 | 出力ヘッド | 正規化など |
+### What conversion changes
+
+| Model | Layer matrices | Output head | Normalization and others |
 |---|---|---|---|
-| Muse Glimmer(INT4 の GGUF) | 可逆に `int4_group` | 同じ | そのまま |
-| Qwen3.5〜3.8 | **すべて `q4_k` にそろえる** | そのまま | `f32` |
-| Llama 系、Qwen3 | そのまま | そのまま | そのまま |
-| ドラフター(Q8_0、BF16 など) | `q4_k` | — | `bf16` |
+| Muse Glimmer (INT4 GGUF) | Losslessly to `int4_group` | Same | As is |
+| Qwen3.5–3.8 | **All to `q4_k`**, except the small one for linear attention's `α` and `β` (`q6_k`) | `q4_k` and `q6_k` as is, others to `q6_k` | `f32` |
+| Llama family, Qwen3 | `q4_k` and `q6_k` as is, others to `q4_k` | Same as above | `f32` |
+| Drafter (Q8_0, BF16 and others) | `q4_k` | — | `bf16` |
 
-- Qwen3.5〜3.8 の Q4_K_M では、一部の行列が `q6_k` になっている。どの層も CPU、内蔵 GPU、NVIDIA GPU の間で移せるように、これを `q4_k` に量子化し直す。**この部分は可逆ではない。** 影響は `QUALITY.md` にある。
-- 層によって形式が違うモデル(Llama 系、Qwen3)は、すべての重みが VRAM に載る場合だけ動く。
-- Qwen3.5〜3.8 の `attn_q` は、ヘッドごとに Q とゲートが並んでいるので、`attn_q` と `attn_gate` に分ける。GGUF の `post_attention_norm` は FFN の前の正規化なので、`ffn_norm` として格納する。
-- 画像の入力と、先読み用の追加の層(MTP)は格納しない。
+- In the Qwen3.5–3.8 GGUF files, some matrices are more precise than `q4_k`: attention is `Q8_0` in the published Qwen3.8 27B, for example. They are requantized to `q4_k` so that any layer can move between the CPU, the integrated GPU and the NVIDIA GPU. **This part is not lossless.** [QUALITY.md](QUALITY.md) shows the effect.
+- Models whose layers use different formats (Llama family, Qwen3) run only if all weights fit in VRAM.
+- `attn_q` in Qwen3.5–3.8 holds Q and the gate side by side for each head, so it is split into `attn_q` and `attn_gate`. `post_attention_norm` in the GGUF is the normalization before the FFN, so it is stored as `ffn_norm`.
+- Image input and the extra lookahead layers (MTP) are not stored.
 
-下限の値を `min_base × min_mul` の積で持つのは、積が最大 17 bit の有効桁を必要とし、f16 1 つでは表せないためだ。本体では約 95% のブロックが該当する。
+## Detecting damage
 
-## 破損の検出
+- On open: the header and index checksums, the file size, section positions and overlaps, and missing, extra or wrongly sized tensors are checked.
+- On read: the BLAKE3 of each section is checked.
+- On write: data goes to a temporary file ending in `.partial`. The header is written last, and then the file is renamed. A file left by an interrupted write can never look valid.
 
-- 開くとき: ヘッダーと目次のチェックサム、ファイルの大きさ、区画の位置と重なり、テンソルの過不足と寸法を確かめる。
-- 読むとき: 区画ごとに BLAKE3 を確かめる。
-- 書くとき: `.partial` を付けた一時ファイルに書き、最後にヘッダーを書いてから名前を変える。途中で止まったファイルが正しいものに見えることはない。
-
-`basalt inspect --verify` で全区画を確かめられる。
+`densil inspect --verify` checks every section.

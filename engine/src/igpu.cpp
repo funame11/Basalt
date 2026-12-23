@@ -14,7 +14,7 @@
 #  include <windows.h>
 #endif
 
-namespace basalt {
+namespace densil {
 namespace {
 
 // N はまとめて計算するトークン数。計算の順序は docs/NUMERICS.md で決めている。
@@ -95,7 +95,7 @@ __kernel void arrange(__global const uint4* x, __global uint4* o, int T, int t0,
 )";
 
 void check(cl_int e, const char* what) {
-  if (e) fail(BASALT_DEVICE, std::string("内蔵 GPU: ") + what + " がエラー " + std::to_string(e) + " を返しました");
+  if (e) fail(DENSIL_DEVICE, std::string("内蔵 GPU: ") + what + " がエラー " + std::to_string(e) + " を返しました");
 }
 #define CL(x) check((x), #x)
 
@@ -266,9 +266,9 @@ void Igpu::wait() const {
   const auto t = Clock::now();
   while (!done()) {
     for (int i = 0; i < 16; ++i) _mm_pause();
-    if (ns(t, Clock::now()) > 10'000'000'000ull) fail(BASALT_DEVICE, "内蔵 GPU が 10 秒間応答しません");
+    if (ns(t, Clock::now()) > 10'000'000'000ull) fail(DENSIL_DEVICE, "内蔵 GPU が 10 秒間応答しません");
   }
   std::atomic_thread_fence(std::memory_order_acquire);
 }
 
-}  // namespace basalt
+}  // namespace densil

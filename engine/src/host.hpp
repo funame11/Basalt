@@ -6,7 +6,7 @@
 #include <thread>
 #include <vector>
 
-namespace basalt {
+namespace densil {
 
 // ページ境界にそろえた RAM。内蔵 GPU とコピーせずに共有できる。
 class HostMem {
@@ -67,4 +67,4 @@ class Pool {
   alignas(64) std::atomic<bool> awake_{false};
   std::atomic<bool> stop_{false};
 };
-}  // namespace basalt
+}  // namespace densil

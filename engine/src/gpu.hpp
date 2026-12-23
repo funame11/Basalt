@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-namespace basalt {
+namespace densil {
 
 // CPU と GPU の両方から見える固定メモリ。
 template <class T>
@@ -66,8 +66,8 @@ struct Refs {
 
 // 1 つの出力の選び方。GPU からも読む。
 struct Draw {
-  basalt_sampling sampling;
-  uint32_t mask;      // マスクの番号。BASALT_NONE ならなし
+  densil_sampling sampling;
+  uint32_t mask;      // マスクの番号。DENSIL_NONE ならなし
   uint32_t position;  // 選ぶトークンの位置
 };
 
@@ -177,7 +177,7 @@ class Gpu {
   };
   static size_t sampler_bytes(int vocab, int outputs);
   void logits(const float* raw, const Head& h, float* logits);
-  void sample(const Head& h, const float* logits, uint8_t* work, basalt_output* out);
+  void sample(const Head& h, const float* logits, uint8_t* work, densil_output* out);
 
   // --- 順序と時間 ---
   void begin_span();  // 計算時間の測定を始める
@@ -212,4 +212,4 @@ class Gpu {
   size_t pinned_used_ = 0;
 };
 
-}  // namespace basalt
+}  // namespace densil

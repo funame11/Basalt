@@ -1,124 +1,122 @@
-# llama.cpp との比較
+<sub><b>English</b> · <a href="ja/BASELINE.md">日本語</a></sub>
+
+# Benchmarks against llama.cpp
+
+All speeds are in tok/s. "Per request" is the average of (tokens − 1) ÷ (time from the first token to the last), calculated the same way for both engines. "Total with input" includes the time spent reading the input. TTFT is the time to the first token.
 
 ## Qwen3.8 27B
 
-2026-12-23 に、2 つのエンジンを交互に、条件ごとに 2 回ずつ測った。2 回目は順序を逆にした。質問、コンテキスト、greedy、電源モードは下の「条件」と同じで、GPU の最高温度は 50〜59 ℃。
+Measured on 2026-12-23. The two engines ran alternately, twice per condition, with the order reversed the second time. Prompts, context, greedy decoding and power mode are as in [Conditions](#conditions) below. The GPU peaked at 50–59 °C.
 
-| 同時数 | 投機 | 1 件の速度 llama.cpp | Basalt | 比 | 入力処理を含む合計 llama.cpp | Basalt | 比 | TTFT llama.cpp | Basalt |
+| Requests | Speculation | Per request, llama.cpp | Densil | Ratio | Total with input, llama.cpp | Densil | Ratio | TTFT, llama.cpp | Densil |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | ON | 7.12 | **13.84**(13.60〜14.09) | **1.95** | 5.63 | 11.62 | 2.06 | 3.3 秒 | 1.2 秒 |
-| 1 | OFF | **5.24** | 4.92(4.86〜4.99) | 0.94 | 4.10 | 4.58 | 1.12 | 3.6 秒 | 1.2 秒 |
-| 4 | ON | 2.37 | 5.53(5.37〜5.69) | 2.33 | 7.24 | 12.08 | 1.67 | 8.3 秒 | **8.7 秒** |
-| 4 | OFF | 2.40 | 4.37(4.11〜4.63) | 1.82 | 7.74 | 12.56 | 1.62 | 5.2 秒 | 4.5 秒 |
+| 1 | On | 7.12 | **13.84** (13.60–14.09) | **1.95** | 5.63 | 11.62 | 2.06 | 3.3 s | 1.2 s |
+| 1 | Off | **5.24** | 4.92 (4.86–4.99) | 0.94 | 4.10 | 4.58 | 1.12 | 3.6 s | 1.2 s |
+| 4 | On | 2.37 | 5.53 (5.37–5.69) | 2.33 | 7.24 | 12.08 | 1.67 | 8.3 s | **8.7 s** |
+| 4 | Off | 2.40 | 4.37 (4.11–4.63) | 1.82 | 7.74 | 12.56 | 1.62 | 5.2 s | 4.5 s |
 
-- **重みの精度をそろえて比べた。** 配布されている GGUF は、GPU に置く部分だけで 8.6 GB あり、llama.cpp では VRAM からあふれて 1.4〜3.8 tok/s に落ちた。Basalt は変換のときに Attention を 4 bit に落とすので、そのまま比べると公平でない。llama.cpp には、同じ精度に落とした GGUF とドラフターを使った(作り方は `bench/ASSETS.md`)。
-- llama.cpp の設定は、GPU に置く FFN の数、候補の数、スレッド数を変えて試し、最も速かったものを使った(`bench/llama_config_qwen.json`)。
-- **投機なしの 1 件では負けている。** Muse Glimmer では 1.31 倍だった。理由は調べていない。
-- Basalt は `doctor --calibrate` で較正した状態で測った。
-- 同時 4 件は、コンテキストを 1 件 2,048 に絞った条件である。既定の設定では、VRAM が足りずにドラフターが外れるため、サーバーは 1 件ずつ進める。1 件ずつでも、合計の速さはほとんど変わらない(11.6 と 12.1)。
+- **Weights are at the same precision.** The published GGUF needs 8.6 GB for the GPU part alone, so on llama.cpp it overflowed VRAM and dropped to 1.4–3.8 tok/s. Densil converts attention to 4-bit, so comparing the files as they are would be unfair. llama.cpp used a GGUF and a drafter reduced to the same precision ([how they were made](../bench/ASSETS.md)).
+- For llama.cpp, several values were tried for the number of FFN layers on the GPU, the number of candidates and the number of threads, and the fastest was used (`bench/llama_config_qwen.json`).
+- **Densil loses on a single request without speculation.** On Muse Glimmer it was 1.31 times faster. The reason has not been investigated.
+- Densil was calibrated with `doctor --calibrate` first.
+- With 4 requests, the context was limited to 2,048 tokens each. With default settings the drafter would not fit in VRAM, so the server runs one request at a time. The total speed is almost the same either way (11.6 and 12.1).
 
-再実行は `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model qwen3.8`。
+To run it again: `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model qwen3.8`.
 
 ## Muse Glimmer 1.5 30B
 
-2026-12-22 に、Basalt と比べる相手として手元の llama.cpp b13525 を測った。使ったファイルは `bench/ASSETS.md`、設定は `bench/llama_config.json` にある。
+Measured on 2026-12-22 against llama.cpp b13525. The files are listed in [ASSETS.md](../bench/ASSETS.md) and the settings in `bench/llama_config.json`.
 
-## Basalt(Phase 2)との比較
+### Densil (Phase 2)
 
-2026-12-22 に、2 つのエンジンを交互に、条件ごとに 2 回ずつ測った。2 回目は順序を逆にした。条件(質問、トークン数、コンテキスト、greedy)は下の「条件」と同じで、電源モードは「バランス」、GPU の最高温度はどちらも 53〜61 ℃。
+The two engines ran alternately, twice per condition, with the order reversed the second time. Prompts, token counts, context and greedy decoding are as in [Conditions](#conditions). The power mode was "Balanced", and the GPU peaked at 53–61 °C with both engines.
 
-| 同時数 | 投機 | 1 件の速度 llama.cpp | Basalt | 比 | 入力処理を含む合計 llama.cpp | Basalt | 比 | TTFT llama.cpp | Basalt |
+| Requests | Speculation | Per request, llama.cpp | Densil | Ratio | Total with input, llama.cpp | Densil | Ratio | TTFT, llama.cpp | Densil |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | ON | 4.83 | **16.43**(16.14〜16.71) | **3.40** | 4.05 | 10.67 | 2.64 | 3.6 秒 | 2.9 秒 |
-| 1 | OFF | 4.79 | 6.27(6.07〜6.47) | 1.31 | 3.94 | 5.24 | 1.33 | 3.1 秒 | 2.2 秒 |
-| 4 | ON | 2.20 | 8.33(8.32〜8.33) | 3.78 | 6.34 | **12.07** | **1.90** | 8.8 秒 | **10.8 秒** |
-| 4 | OFF | 2.57 | 5.56(5.49〜5.62) | 2.16 | 7.39 | 11.32 | 1.53 | 7.7 秒 | **8.5 秒** |
-| 8 | ON | 1.51 | 4.57(4.52〜4.61) | 3.03 | 7.20 | 10.31 | 1.43 | 17.3 秒 | **24.1 秒** |
-| 8 | OFF | 1.18 | 5.14(4.94〜5.34) | 4.35 | 7.04 | **13.92** | **1.98** | 14.3 秒 | **18.2 秒** |
+| 1 | On | 4.83 | **16.43** (16.14–16.71) | **3.40** | 4.05 | 10.67 | 2.64 | 3.6 s | 2.9 s |
+| 1 | Off | 4.79 | 6.27 (6.07–6.47) | 1.31 | 3.94 | 5.24 | 1.33 | 3.1 s | 2.2 s |
+| 4 | On | 2.20 | 8.33 (8.32–8.33) | 3.78 | 6.34 | **12.07** | **1.90** | 8.8 s | **10.8 s** |
+| 4 | Off | 2.57 | 5.56 (5.49–5.62) | 2.16 | 7.39 | 11.32 | 1.53 | 7.7 s | **8.5 s** |
+| 8 | On | 1.51 | 4.57 (4.52–4.61) | 3.03 | 7.20 | 10.31 | 1.43 | 17.3 s | **24.1 s** |
+| 8 | Off | 1.18 | 5.14 (4.94–5.34) | 4.35 | 7.04 | **13.92** | **1.98** | 14.3 s | **18.2 s** |
 
-単位は tok/s。「1 件の速度」は「(トークン数 − 1) ÷ 最初から最後のトークンまでの時間」の平均で、両エンジンとも同じ式で計算した。かっこ内は 2 回の値。
+Values in parentheses are the two runs.
 
-- **単一の平均は 16.4 tok/s で、目標の 20 tok/s には届かない。** 1 ステップで進むトークンは 3.37 で、llama.cpp の 2.21 を上回る。llama.cpp は候補を 1 列に並べ、2 個までに抑えたときが最も速い。Basalt は候補をツリーにし、確定済みの 1 個を含めて 7〜8 トークンを検証するステップが多い。
-- 内容による差が大きい。JSON は約 21、英語は約 18、コードは約 15、日本語は約 11 tok/s。
-- 質問は 4 種類だけで、実際の使い方での平均を表すものではない。同じ 4 問を 128 トークンずつ生成した別の測定(`width`)では、平均 13.9〜14.5 tok/s だった。長く生成すると、当たりやすい書き出しの割合が減る。
-- 並列では、入力処理の順番が後のものほど遅れて生成を始める。このため「1 件の速度」の比は大きめに出る。並列の優劣は「入力処理を含む合計」で見るほうがよい。
+- **The single-request average is 16.4 tok/s, short of the 20 tok/s goal.** Each step advances 3.37 tokens, against 2.21 for llama.cpp. llama.cpp drafts a single line of candidates and was fastest when limited to 2. Densil drafts a tree and mostly checks 7–8 tokens per step, including the one already confirmed.
+- Speed depends heavily on the content: about 21 tok/s for JSON, 18 for English, 15 for code and 11 for Japanese.
+- Four prompts do not represent average real use. In a separate measurement (`width`) of the same four prompts at 128 tokens each, the average was 13.9–14.5 tok/s. The easily predicted opening makes up less of a longer reply.
+- With several requests, those whose input is read later start generating later. This inflates the per-request ratio, so "Total with input" is the better measure there.
 
-### 負けている点
+### Where Densil loses
 
-- **並列の TTFT。** 4 件と 8 件では、llama.cpp より 0.8〜6.8 秒遅い。Basalt は入力を 1 ステップ最大 64 トークンに分け、生成中のリクエストの間隔(上限 600 ms)も守る。これが主な原因と見ているが、切り分けの測定はしていない。
-- **同時 8 では、投機を使うと遅くなる。** ドラフターが FFN 約 8 層分の VRAM を使う一方、1 件あたりの候補はわずかで、進む数は 1.38 にとどまる。8 件を同時に動かすなら `--no-draft` のほうがよい。
+- **TTFT with several requests.** With 4 and 8 requests it is 0.8–6.8 seconds slower than llama.cpp. Densil reads at most 64 input tokens per step and also keeps the gap between tokens of running requests under 600 ms. These are probably the main causes, but they have not been measured separately.
+- **Speculation makes 8 requests slower.** The drafter takes the VRAM of about 8 FFN layers, while each request gets few candidates and advances only 1.38 tokens per step. For 8 requests at once, `--no-draft` is better.
 
-### すべて VRAM に載る場合
+### When everything fits in VRAM
 
-本体の先頭 20 層だけを取り出した試験用モデル(`tools/cut_layers.py`)で、投機なし、128 トークンで測った。文章としては意味を成さず、速度だけを見る。
+Measured with a test model made of only the first 20 layers (`tools/cut_layers.py`), without speculation, at 128 tokens. Its output is meaningless; only the speed matters.
 
-| 同時数 | 1 件の速度 llama.cpp | Basalt | 比 | 入力処理を含む合計 llama.cpp | Basalt | 比 | TTFT llama.cpp | Basalt |
+| Requests | Per request, llama.cpp | Densil | Ratio | Total with input, llama.cpp | Densil | Ratio | TTFT, llama.cpp | Densil |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 36.82 | 38.46 | 1.04 | **35.42** | 34.70 | 0.98 | 0.2 秒 | 0.4 秒 |
-| 4 | 33.41 | 36.99 | 1.11 | **118.28** | 102.49 | 0.87 | 0.5 秒 | 1.6 秒 |
+| 1 | 36.82 | 38.46 | 1.04 | **35.42** | 34.70 | 0.98 | 0.2 s | 0.4 s |
+| 4 | 33.41 | 36.99 | 1.11 | **118.28** | 102.49 | 0.87 | 0.5 s | 1.6 s |
 
-2 回の差は 2% 以内。生成はわずかに速いが、**入力処理が遅く、合計では負ける。**
+The two runs were within 2% of each other. Generation is slightly faster, but **input is read more slowly, so Densil loses overall.**
 
-### 限界
+### Limits
 
-- 各条件 2 回だけの測定で、発熱が十分に進んだ持続値ではない。
-- 測定のあとに、投機の幅の選び方を少し直した(P2-17)。幅 8 の固定との差が数 % 縮まる変更で、上の表には反映していない。
-- すべてのリクエストが上限のトークン数まで生成した。文章は 2 つのエンジンで同じにならない。活性値の量子化の方式が違うためである(`QUALITY.md`)。
+- Each condition was measured only twice, before the laptop had fully heated up, so these are not sustained speeds.
+- After the measurement, the choice of speculation width was adjusted slightly (P2-17). It narrows the gap to a fixed width of 8 by a few percent and is not reflected in the tables.
+- Every request generated up to its token limit. The texts differ between the two engines because they quantize activations differently ([QUALITY.md](QUALITY.md)).
 
-再実行は `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model muse`。途中で止めても、同じコマンドで残りから続く。
+To run it again: `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model muse`. If interrupted, the same command continues with what is left.
 
-## llama.cpp の調整時の測定
+### Densil (Phase 1)
 
-| 同時数 | 投機 | 1 リクエストの速度 | 生成速度の合計 | 入力処理を含む合計 | TTFT | ITL | トークン/ステップ | VRAM |
-|---|---|---|---|---|---|---|---|---|
-| 1 | ON | 4.5 tok/s | 4.5 | 3.9 | 3.7 秒 | 222 ms | 2.21 | 7,395 MiB |
-| 1 | OFF | **4.6 tok/s** | 4.6 | 4.0 | 3.1 秒 | 207 ms | 1.00 | 7,398 MiB |
-| 4 | ON | 2.1 tok/s | 8.2 | 6.0 | 10.8 秒 | 470 ms | 2.32 | 7,628 MiB |
-| 4 | OFF | 2.3 tok/s | **9.3** | 6.8 | 9.4 秒 | 401 ms | 1.00 | 7,284 MiB |
-| 8 | ON | 1.4 tok/s | **10.8** | 7.1 | 16.9 秒 | 690 ms | 2.36 | 7,585 MiB |
-| 8 | OFF | 1.1 tok/s | 8.6 | 6.9 | 14.7 秒 | 857 ms | 1.00 | 7,272 MiB |
+The Phase 1 version of 2026-12-22, measured with one request, no speculation, 64 tokens each, greedy decoding and a context of 2,048. Both used the same four kinds of prompts: Densil ran two of each (8), llama.cpp one of each (4). The power mode was "Balanced" for both.
 
-- 「1 リクエストの速度」は最初のトークンが出たあとの速度の平均。「生成速度の合計」はそれに同時数を掛けた値で、Basalt の予測と比べるときはこちらを使う。
-- 単一では、投機を使っても速くならない。検証するトークンが増えた分だけ CPU の計算が延び、当たった分を打ち消す。
-
-## Basalt(Phase 1)との比較
-
-2026-12-22 の Phase 1 の Basalt を、単一・投機 OFF、各 64 トークン、greedy、コンテキスト 2,048 で測った。質問は同じ 4 種類で、Basalt は各 2 問の 8 問、llama.cpp は各 1 問の 4 問。電源モードは同じ「バランス」。
-
-| | 最初のトークンが出たあとの速度 | 入力処理を含む合計 | TTFT |
+| | Speed after the first token | Total with input | TTFT |
 |---|---|---|---|
-| llama.cpp | 4.84 tok/s(4.72〜4.95) | 3.97 tok/s | 3.1 秒 |
-| Basalt | **6.30 tok/s**(6.25〜6.31、8 問を 2 回) | 4.97 tok/s | 2.9 秒 |
+| llama.cpp | 4.84 tok/s (4.72–4.95) | 3.97 tok/s | 3.1 s |
+| Densil | **6.30 tok/s** (6.25–6.31, 8 prompts twice) | 4.97 tok/s | 2.9 s |
 
-- 速度は、どちらも「63 トークン ÷ 最初から最後のトークンまでの時間」で計算した。上の「結果」の表の 4.6 tok/s は llama-server が報告した値で、定義が違うため、ここでは使わない。
-- 2 つのエンジンは続けて測っておらず、温度はそろえていない。交互に測る比較は上の「Basalt(Phase 2)との比較」にある。
+- Speed is 63 tokens ÷ the time from the first token to the last for both. The 4.6 tok/s in the tuning table below was reported by llama-server under a different definition, so it is not used here.
+- The two engines did not run back to back, and their temperatures were not matched. For an alternating comparison, see "Densil (Phase 2)" above.
 
-## 条件
+## Tuning llama.cpp
 
-- 質問 4 種類(コード、日本語、英語、JSON)。同時 8 では各 2 件。greedy、推論の強さは low。
-- 生成は、単一で 96(投機 ON)と 64(OFF)、同時 4 で 64 と 48、同時 8 で 48 トークン。コンテキストは 1 リクエスト 2,048、KV は Q8、Flash Attention 有効。
-- 電源は AC、Windows の電源モードは「バランス」。
+These measurements were used to find the best llama.cpp settings for Muse Glimmer.
 
-## 設定の選び方
+| Requests | Speculation | Per request | Total generation | Total with input | TTFT | ITL | Tokens per step | VRAM |
+|---|---|---|---|---|---|---|---|---|
+| 1 | On | 4.5 tok/s | 4.5 | 3.9 | 3.7 s | 222 ms | 2.21 | 7,395 MiB |
+| 1 | Off | **4.6 tok/s** | 4.6 | 4.0 | 3.1 s | 207 ms | 1.00 | 7,398 MiB |
+| 4 | On | 2.1 tok/s | 8.2 | 6.0 | 10.8 s | 470 ms | 2.32 | 7,628 MiB |
+| 4 | Off | 2.3 tok/s | **9.3** | 6.8 | 9.4 s | 401 ms | 1.00 | 7,284 MiB |
+| 8 | On | 1.4 tok/s | **10.8** | 7.1 | 16.9 s | 690 ms | 2.36 | 7,585 MiB |
+| 8 | Off | 1.1 tok/s | 8.6 | 6.9 | 14.7 s | 857 ms | 1.00 | 7,272 MiB |
 
-| 試した内容 | 結果(1 リクエストの速度) |
+- "Per request" here is the average speed after the first token. "Total generation" is that times the number of requests; use it when comparing with Densil's predictions.
+- With one request, speculation does not help llama.cpp. Checking more tokens lengthens the CPU work, which cancels out the correct guesses.
+
+| What was tried | Result (speed per request) |
 |---|---|
-| 単一、CPU に置く FFN の数 44 / 45 / 46 | 5.57 / 5.13 / 5.60(48 トークン) |
-| 単一、スレッド 6 / 8 / 10 | 5.60 / 5.37 / 5.58(48 トークン) |
-| 単一、ドラフト長 5 / 3 / 2 | 4.00 / 4.42 / 4.72(96 トークン) |
-| 同時 4、ドラフト長 1 / 2 / 4 | 1.49 / 2.03 / 1.90(6 スレッド) |
-| 同時 4、ドラフト長 2、スレッド 6 / 10 | 2.03 / 2.15 |
+| One request, 44 / 45 / 46 FFN layers on the CPU | 5.57 / 5.13 / 5.60 (48 tokens) |
+| One request, 6 / 8 / 10 threads | 5.60 / 5.37 / 5.58 (48 tokens) |
+| One request, draft length 5 / 3 / 2 | 4.00 / 4.42 / 4.72 (96 tokens) |
+| 4 requests, draft length 1 / 2 / 4 | 1.49 / 2.03 / 1.90 (6 threads) |
+| 4 requests, draft length 2, 6 / 10 threads | 2.03 / 2.15 |
 
-48 トークンの測定は、当たりやすい書き出しの割合が大きく、投機に有利に出る。単一のドラフト長は 96 トークンで選び直した。
+With only 48 tokens, the easily predicted opening weighs more, which favors speculation. The draft length for one request was therefore chosen again at 96 tokens.
 
-## 限界
+- Each condition was generally measured once. Repeating "one request, speculation on" with the same settings gave 4.72 and 4.47, about 5% apart. The gap between on and off is no larger than that.
+- The settings for 8 requests were not tuned separately. They are based on those for 4, adjusted to fit in VRAM.
+- These results replace the early preliminary measurement (4.8 tok/s on average).
 
-- 各条件は原則 1 回の測定。単一・投機 ON を同じ設定で測り直すと 4.72 と 4.47 で、約 5% の差があった。ON と OFF の差はこのばらつきと同程度である。
-- 同時 8 の設定は個別に調整していない。同時 4 の設定をもとに、VRAM に収まる範囲で決めた。
-- 初期の予備測定(平均 4.8 tok/s)は、この結果で置き換える。
+To run it again: `uv run --no-project --python 3.12 tools/bench.py matrix`.
 
-## 再実行
+## Conditions
 
-```powershell
-uv run --no-project --python 3.12 tools/bench.py matrix
-```
+- Four kinds of prompts (code, Japanese, English, JSON), two of each with 8 requests. Greedy decoding, with reasoning effort set to low.
+- Tokens generated: 96 (speculation on) or 64 (off) for one request, 64 or 48 for 4 requests, and 48 for 8. The context is 2,048 tokens per request, with Q8 KV and Flash Attention enabled.
+- Plugged in, with the Windows power mode set to "Balanced".

@@ -1,4 +1,4 @@
-"""起動中の `basalt serve` に混ざった負荷をかけ続け、漏れ、停止、減速がないことを確かめる。
+"""起動中の `densil serve` に混ざった負荷をかけ続け、漏れ、停止、減速がないことを確かめる。
 
     uv run --no-project --python 3.12 --with psutil tools/soak.py --minutes 30 [--connections 8] [--drop 0.7]
         [--pressure 600] [--pid PID] [--log 出力.jsonl]
@@ -171,14 +171,14 @@ def main():
     p.add_argument("--connections", type=int, default=8)
     p.add_argument("--drop", type=float, default=0.7)
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--pid", type=int, help="省略すると、basalt という名前のプロセス")
+    p.add_argument("--pid", type=int, help="省略すると、densil という名前のプロセス")
     p.add_argument("--pressure", type=float, default=0, help="VRAM を埋める間隔(秒)。0 なら埋めない")
     p.add_argument("--hold", type=float, help="VRAM を埋めるだけの、内部用の指定(秒)")
     p.add_argument("--log", help="1 分ごとの記録の書き出し先")
     a = p.parse_args()
     if a.hold:
         return hold(a.hold)
-    pids = [a.pid] if a.pid else [q.pid for q in psutil.process_iter(["name"]) if q.info["name"] in ("basalt.exe", "basalt")]
+    pids = [a.pid] if a.pid else [q.pid for q in psutil.process_iter(["name"]) if q.info["name"] in ("densil.exe", "densil")]
     process = psutil.Process(pids[0])
     load = Load(a)
     before = load.fixed()
@@ -189,10 +189,10 @@ def main():
         i = process.memory_info()
         rows.append({"t": round(time.time() - start), "private_mib": getattr(i, "private", i.rss) >> 20,
                      "handles": process.num_handles() if hasattr(process, "num_handles") else process.num_fds(),
-                     "vram_mib": used, "gpu_c": temp, "step_ms": round(m["basalt_step_seconds"] * 1e3),
-                     "level": m["basalt_pressure_level"], "active": m["basalt_requests_active"],
-                     "waiting": m["basalt_requests_waiting"], "generated": m["basalt_generated_tokens_total"],
-                     "cancelled": m['basalt_requests_total{outcome="cancelled"}'], **load.count})
+                     "vram_mib": used, "gpu_c": temp, "step_ms": round(m["densil_step_seconds"] * 1e3),
+                     "level": m["densil_pressure_level"], "active": m["densil_requests_active"],
+                     "waiting": m["densil_requests_waiting"], "generated": m["densil_generated_tokens_total"],
+                     "cancelled": m['densil_requests_total{outcome="cancelled"}'], **load.count})
         print(json.dumps(rows[-1]), flush=True)
         if a.log:
             with open(a.log, "a", encoding="utf-8") as f:
@@ -210,7 +210,7 @@ def main():
             h = subprocess.Popen([sys.executable, __file__, "--hold", "30"])
             top = 0
             while h.poll() is None:
-                top = max(top, load.metrics()["basalt_pressure_level"])
+                top = max(top, load.metrics()["densil_pressure_level"])
                 time.sleep(0.5)
             peaks.append((h.returncode, top))
             print("VRAM を埋めた: 縮退の段階の最大", top, flush=True)
@@ -228,7 +228,7 @@ def main():
 
     # すべて終わり、解放されるのを待つ
     limit = time.time() + 30
-    while (m := load.metrics())["basalt_requests_active"] + m["basalt_requests_waiting"] > 0:
+    while (m := load.metrics())["densil_requests_active"] + m["densil_requests_waiting"] > 0:
         if time.time() > limit:
             sys.exit("失敗: 接続がないのに、進行中の依頼が残っている")
         time.sleep(0.2)
@@ -237,7 +237,7 @@ def main():
         if not peaks or any(code or top < 1 for code, top in peaks):
             sys.exit(f"失敗: VRAM を埋めても縮退しなかった {peaks}")
         limit = time.time() + 120
-        while load.metrics()["basalt_pressure_level"] > 0:
+        while load.metrics()["densil_pressure_level"] > 0:
             if time.time() > limit:
                 sys.exit("失敗: 空きが戻っても、縮退したままになっている")
             time.sleep(1)

@@ -1,0 +1,281 @@
+// Rust と C++ の境界となる唯一のヘッダー。C として読めることを保つ。規約は docs/ABI.md にある。
+#ifndef DENSIL_ABI_H
+#define DENSIL_ABI_H
+
+#include <assert.h>
+#include <stdint.h>
+
+// 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
+#define DENSIL_ABI_VERSION 4u
+
+#if defined(_WIN32)
+#  if defined(DENSIL_BUILDING_ENGINE)
+#    define DENSIL_API __declspec(dllexport)
+#  else
+#    define DENSIL_API __declspec(dllimport)
+#  endif
+#else
+#  define DENSIL_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct densil_engine densil_engine;
+
+// 戻り値。0 以外のとき、densil_last_error が説明を返す。
+typedef int32_t densil_status;
+#define DENSIL_OK 0
+#define DENSIL_INVALID 1      // 引数か呼び出し順の誤り
+#define DENSIL_NO_MEMORY 2    // 予算を超えたか、確保できなかった
+#define DENSIL_UNSUPPORTED 3  // この PC かモデルでは動かせない
+#define DENSIL_DEVICE 4       // GPU の実行エラー。以後このエンジンは使えない
+#define DENSIL_CANCELLED 5    // densil_step_cancel で途中で止めた
+
+// 重みの担当。copies では 1 << 担当 のビットで表す
+#define DENSIL_PLACE_RESIDENT 0u
+#define DENSIL_PLACE_STREAMED 1u
+#define DENSIL_PLACE_RAM 2u
+
+#define DENSIL_NONE 0xFFFFFFFFu
+#define DENSIL_KV_BLOCK 256u  // KV を管理する単位(位置の数)
+
+typedef struct densil_layer {
+  uint32_t ffn_place;   // FFN の担当
+  uint32_t ffn_copies;  // 実行中に担当を変えられるよう、重みを置いておく場所の集合。担当を含むこと
+  uint32_t attn_place;  // Attention の担当。常駐か転送
+  uint32_t window;      // 直近何トークンまで見るか。0 はグローバル層
+  float rope_theta;     // 0 は RoPE なし
+  uint32_t linear;      // 1 なら、KV の代わりに系列ごとの状態を持つ線形 Attention(Gated DeltaNet)
+} densil_layer;
+
+// DFlash-2 ドラフター
+typedef struct densil_draft_config {
+  uint32_t n_layer, d_ff, n_head, n_kv_head;
+  uint32_t block, top_k;  // 1 回に扱う位置の数(先頭は確定済みのトークン)と、位置ごとの候補数
+  uint32_t rank;          // 候補どうしの相性を求める表の幅
+  uint32_t conv_kernel, conv_group;
+  uint32_t window, mask_token, n_targets;
+  float rope_theta, norm_eps;
+  uint32_t matrix_encoding, reserved;  // 層の行列と、中間特徴をまとめる行列の形式。INT4_GROUP か Q4_K
+  const uint32_t* targets;  // 入力を受け取る本体の層。n_targets 個
+} densil_draft_config;
+
+// モデルの構造の違い
+#define DENSIL_MODEL_EMBED_NORM 1u   // 入力埋め込みを正規化する
+#define DENSIL_MODEL_ATTN_GATE 2u    // Attention の出力にゲートを掛ける
+#define DENSIL_MODEL_QK_NORM 4u      // Q と K をヘッドごとに正規化する
+#define DENSIL_MODEL_POST_NORM 8u    // 残差に足す前にも正規化する
+#define DENSIL_MODEL_HALF_ROPE 16u   // RoPE で、前半と後半の要素を組にする
+#define DENSIL_MODEL_BLOCK_WEIGHTS 32u  // 行列ごとに形式が違ってよい。すべて常駐で、ドラフターと線形 Attention は使えない
+
+typedef struct densil_config {
+  uint32_t struct_size;  // sizeof(densil_config)
+  uint32_t n_layer, d_model, d_ff, n_head, n_kv_head, head_dim, vocab;
+  uint32_t context;       // 1 つの系列の長さの上限
+  uint32_t max_batch;     // 1 ステップのトークン数の上限(64 以下)
+  uint32_t max_picks;     // 1 ステップで次のトークンを選ぶ位置の上限
+  uint32_t max_seqs;      // 1 ステップに乗せる系列の上限
+  uint32_t global_blocks, local_blocks;  // グローバル層とローカル層の KV のブロック数
+  uint32_t threads;       // CPU のスレッド数。0 は自動
+  uint32_t use_igpu;      // 0 なら内蔵 GPU を使わない
+  float norm_eps, post_norm_eps, logit_scale;
+  float logit_softcap;    // 0 は上限なし
+  uint32_t features;      // DENSIL_MODEL_* の組み合わせ
+  uint32_t matrix_encoding;  // 層の行列の形式。INT4_GROUP か Q4_K。BLOCK_WEIGHTS では使わない
+  uint64_t vram_budget;   // このエンジンが確保してよい VRAM(バイト)
+  uint64_t pinned_budget; // 転送用に固定してよい RAM(バイト)
+  const densil_layer* layers;        // n_layer 個。呼び出しの間だけ有効ならよい
+  const densil_draft_config* draft;  // NULL ならドラフターなし
+  const float* rope_factors;  // RoPE の周波数を割る値(head_dim / 2 個)。NULL ならそのまま。呼び出しの間だけ有効ならよい
+  uint32_t head_encoding; // 出力ヘッドの形式。INT4_GROUP、Q4_K、Q6_K。BLOCK_WEIGHTS では使わない
+  uint32_t rope_dims;     // ヘッドの先頭から、RoPE で回す要素の数。0 は全部
+  // 線形 Attention。ヘッドの次元は 128。Q と K のヘッドは、V のヘッドが番号の余りで分け合う。なければ 0
+  uint32_t linear_heads, linear_key_heads, linear_kernel;
+  uint32_t states;        // 線形 Attention の状態を、VRAM に置く数
+  uint32_t saved_states;  // RAM に置く数。使い始めるまで確保しない
+  uint32_t reserved;
+} densil_config;
+
+// kind は densil_core::TensorKind。encoding は 0 = F32、1 = INT4_GROUP(docs/FORMAT.md)、2 = BF16、3 = Q4_K、4 = Q6_K(ggml と同じ並び)
+#define DENSIL_ENC_F32 0u
+#define DENSIL_ENC_INT4_GROUP 1u
+#define DENSIL_ENC_BF16 2u
+#define DENSIL_ENC_Q4_K 3u
+#define DENSIL_ENC_Q6_K 4u
+#define DENSIL_NO_LAYER 0xFFFFFFFFu
+// 線形 Attention のテンソルの kind。L = linear_heads、K = linear_key_heads、C = (2K + L) * 128
+#define DENSIL_KIND_LINEAR_IN 26u     // [C + L * 128][d_model] Q、K、V とゲート
+#define DENSIL_KIND_LINEAR_CTL 27u    // [2L][d_model] β と α。形式は Q6_K
+#define DENSIL_KIND_LINEAR_CONV 28u   // [C][linear_kernel] 古い位置から順の係数。F32
+#define DENSIL_KIND_LINEAR_DECAY 29u  // [1][L] 減衰の係数(負の値)。F32
+#define DENSIL_KIND_LINEAR_BIAS 30u   // [1][L] α に足す値。F32
+#define DENSIL_KIND_LINEAR_NORM 31u   // [1][128] F32
+#define DENSIL_KIND_LINEAR_OUT 32u    // [d_model][L * 128]
+
+typedef struct densil_tensor {
+  uint32_t kind, layer, encoding, rows, cols;
+  uint32_t draft;  // 1 ならドラフターのテンソル
+  uint64_t bytes;
+} densil_tensor;
+
+// 1 つの系列の、確定した KV。表の i 番目は、位置 256i〜256i+255 を持つブロックの番号。
+// ローカル層の範囲から外れた位置は DENSIL_NONE でよい。
+typedef struct densil_seq {
+  const uint32_t* global_blocks;
+  const uint32_t* local_blocks;
+  uint32_t n_blocks;
+  uint32_t length;  // 確定したトークン数
+  uint32_t state;   // 線形 Attention の状態の番号(states 未満)。線形 Attention がなければ使わない
+  uint32_t reserved;
+} densil_seq;
+
+typedef struct densil_token {
+  uint32_t id;
+  uint32_t seq;     // seqs の添字
+  uint32_t parent;  // 直前のトークン(tokens の添字。自分より前)。DENSIL_NONE なら、確定した列の続き
+} densil_token;
+
+// temperature が 0 なら greedy。top_k = 0、top_p = 1、min_p = 0 はそれぞれ無効。
+typedef struct densil_sampling {
+  uint64_t seed;
+  float temperature, top_p, min_p;
+  uint32_t top_k;
+} densil_sampling;
+
+// 次のトークンを選ぶ位置
+typedef struct densil_pick {
+  uint32_t token;  // tokens の添字(昇順)
+  uint32_t mask;   // 使うマスクの番号。DENSIL_NONE ならなし
+  densil_sampling sampling;
+} densil_pick;
+
+#define DENSIL_STEP_LOGITS 1u  // ロジットを RAM へ書き出す
+
+typedef struct densil_step {
+  const densil_seq* seqs;
+  const densil_token* tokens;
+  const densil_pick* picks;
+  uint32_t n_seqs, n_tokens, n_picks;
+  uint32_t n_masks;  // 1 以上なら、抽選の前に densil_step_mask を待つ
+  uint32_t flags, reserved;
+} densil_step;
+
+typedef struct densil_output {
+  uint32_t token;
+  float logprob;  // マスクと温度を適用する前の分布での対数確率
+} densil_output;
+
+// 直前のステップのうち、採用したトークン。seq.length の位置から順に KV へ書く。
+typedef struct densil_commit {
+  densil_seq seq;
+  const uint32_t* tokens;  // tokens の添字。親子の順
+  uint32_t n_tokens;
+  uint32_t save_at;  // 先頭から save_at 個まで進めた状態を、save_to に写す
+  uint32_t save_to;  // 状態の番号。DENSIL_NONE なら写さない
+  uint32_t reserved;
+} densil_commit;
+
+typedef struct densil_draft {
+  densil_seq seq;
+  uint32_t token;  // まだ本体に渡していない、確定済みの最後のトークン。位置は seq.length
+  uint32_t reserved;
+} densil_draft;
+
+// 起動時に決まる値
+typedef struct densil_info {
+  char gpu[64], igpu[64];  // UTF-8、0 終端。内蔵 GPU を使わないときは空
+  char note[192];          // 内蔵 GPU を使わない理由など
+  uint64_t vram_used, vram_budget, pinned_used, shared_used;
+  double pcie_peak;        // 単独で測った PCIe の転送速度(バイト/秒)
+  uint32_t threads, avx_vnni;
+} densil_info;
+
+// densil_engine_create からの累積値。差を取って使う。
+typedef struct densil_stats {
+  uint64_t steps, tokens;
+  uint64_t step_ns;       // ステップの所要時間の合計
+  uint64_t gpu_busy_ns;   // NVIDIA GPU が計算していた時間(ドラフトと KV への書き込みを含む)
+  uint64_t gpu_wait_ns;   // CPU が GPU の結果を待った時間
+  uint64_t ram_ns;        // RAM 側の層の計算
+  uint64_t ram_bytes;     // そのうち読んだ重み
+  uint64_t cpu_bytes, igpu_bytes;
+  uint64_t copy_ns;       // PCIe で重みを送っていた時間
+  uint64_t copy_bytes;
+  uint64_t resident_bytes, streamed_bytes;  // GPU が計算した FFN の重み
+  uint64_t drafts, draft_ns;  // ドラフトの回数と時間
+  float igpu_share[2];    // 直近の割合(gate と up、down)
+} densil_stats;
+
+// 直近のステップでの、RAM 側の層ごとの時刻(ステップの開始からのナノ秒)
+typedef struct densil_layer_time {
+  uint32_t layer, reserved;
+  uint64_t begin, cpu_done, igpu_done, end;
+} densil_layer_time;
+
+static_assert(sizeof(densil_layer) == 24, "densil_layer");
+static_assert(sizeof(densil_draft_config) == 72, "densil_draft_config");
+static_assert(sizeof(densil_config) == 160, "densil_config");
+static_assert(sizeof(densil_tensor) == 32, "densil_tensor");
+static_assert(sizeof(densil_seq) == 32, "densil_seq");
+static_assert(sizeof(densil_token) == 12, "densil_token");
+static_assert(sizeof(densil_sampling) == 24, "densil_sampling");
+static_assert(sizeof(densil_pick) == 32, "densil_pick");
+static_assert(sizeof(densil_step) == 48, "densil_step");
+static_assert(sizeof(densil_output) == 8, "densil_output");
+static_assert(sizeof(densil_commit) == 56, "densil_commit");
+static_assert(sizeof(densil_draft) == 40, "densil_draft");
+static_assert(sizeof(densil_info) == 368, "densil_info");
+static_assert(sizeof(densil_stats) == 128, "densil_stats");
+static_assert(sizeof(densil_layer_time) == 40, "densil_layer_time");
+
+DENSIL_API uint32_t densil_abi_version(void);
+// 直前に失敗した呼び出しの説明(UTF-8)。同じスレッドで次に呼ぶまで有効。
+DENSIL_API const char* densil_last_error(void);
+
+DENSIL_API densil_status densil_engine_create(const densil_config* config, densil_engine** out);
+DENSIL_API void densil_engine_destroy(densil_engine* e);
+
+// 重みを 1 つずつ渡す。begin が返す領域に書き、commit で確定する。
+DENSIL_API densil_status densil_tensor_begin(densil_engine* e, const densil_tensor* t, void** dst);
+DENSIL_API densil_status densil_tensor_commit(densil_engine* e);
+// すべての重みがそろったことを確かめ、計算を始められる状態にする。
+DENSIL_API densil_status densil_engine_ready(densil_engine* e);
+
+// 1 ステップを投入してすぐ戻る。同時に投入できるのは 1 つまで。KV は変わらない。
+DENSIL_API densil_status densil_step_submit(densil_engine* e, const densil_step* step, uint64_t* ticket);
+// 語彙のうち選んでよいトークンのビット列を、n_masks 個続けて渡す。n_words = n_masks * ceil(vocab / 32)。
+DENSIL_API densil_status densil_step_mask(densil_engine* e, uint64_t ticket, const uint32_t* bits, uint32_t n_words);
+// 残りの計算をやめる。wait は DENSIL_CANCELLED を返す。すでに終わっていれば何もしない。
+DENSIL_API densil_status densil_step_cancel(densil_engine* e, uint64_t ticket);
+// 完了を待つ。out は n_picks 個、logits(NULL 可)は n_picks * vocab 個。
+DENSIL_API densil_status densil_step_wait(densil_engine* e, uint64_t ticket, densil_output* out, float* logits);
+// 完了したステップのトークンを KV に書く。1 ステップに 1 度だけ、次の投入の前に呼ぶ。
+DENSIL_API densil_status densil_step_commit(densil_engine* e, uint64_t ticket, const densil_commit* commits, uint32_t n);
+
+// 続きの候補を求める。ids は [n][block - 1][top_k]、scores は [n][block - 1][前の候補][候補]。
+// 先頭の位置では、前の候補によらず同じ値になる。
+DENSIL_API densil_status densil_draft_run(densil_engine* e, const densil_draft* d, uint32_t n, uint32_t* ids, float* scores);
+
+// KV のブロックを写す。pairs は (元, 先) の組の列。
+DENSIL_API densil_status densil_kv_copy(densil_engine* e, const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
+
+// 線形 Attention の状態を写す。pairs は (元, 先) の組の列。番号は、VRAM の states 個、RAM の saved_states 個の順。
+// 元が DENSIL_NONE なら、先を系列の初めの状態にする。
+DENSIL_API densil_status densil_state_copy(densil_engine* e, const uint32_t* pairs, uint32_t n);
+
+// FFN の担当を変える。常駐以外へは、copies に含めた場所にだけ移せる。
+DENSIL_API densil_status densil_engine_set_places(densil_engine* e, const uint32_t* places, uint32_t n);
+// 内蔵 GPU が受け持つ行の割合を固定する(0〜1)。負の値で自動調整に戻す。
+DENSIL_API densil_status densil_engine_set_igpu_share(densil_engine* e, float gate_up, float down);
+DENSIL_API densil_status densil_engine_info(densil_engine* e, densil_info* out);
+DENSIL_API densil_status densil_engine_stats(densil_engine* e, densil_stats* out);
+// 最大 cap 個を書き、個数を n に返す。
+DENSIL_API densil_status densil_engine_timeline(densil_engine* e, densil_layer_time* out, uint32_t cap, uint32_t* n);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

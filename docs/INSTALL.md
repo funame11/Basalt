@@ -1,104 +1,108 @@
-# 導入
+<sub><b>English</b> · <a href="ja/INSTALL.md">日本語</a></sub>
 
-Basalt を初めて入れる人、更新する人のための説明です。
+# Install guide
 
-| したいこと | 方法 |
+| To do this | Go to |
 |---|---|
-| すぐに使う | [1 行のコマンドで入れる](#入れる) → `basalt launch` |
-| 手元の GGUF を使う | [変換して使う](#手元の-gguf-を使う) |
-| 新しい版にする | [更新](#更新) |
-| 取り除く | [削除](#削除) |
-| 自分でビルドする | [ソースからのビルド](SETUP.md) |
+| Get started quickly | [Install with one command](#install), then `densil launch` |
+| Use a GGUF you already have | [Convert it](#use-your-own-gguf) |
+| Get a newer version | [Update](#update) |
+| Remove Densil | [Uninstall](#uninstall) |
+| Build it yourself | [Build from source](SETUP.md) |
 
-## 必要なもの
+## What you need
 
-| 項目 | 条件 |
+| | Requirement |
 |---|---|
-| OS | Windows 11(64 bit) |
-| GPU | NVIDIA RTX 20 シリーズ以降、VRAM 8 GB |
-| ドライバ | CUDA 13 に対応するもの(580 以降) |
-| CPU | AVX2、FMA、F16C に対応するもの(2013 年ごろ以降のほとんどの製品) |
+| System | Windows 11 (64-bit) |
+| Graphics card | NVIDIA RTX 20 series or newer, 8 GB of VRAM |
+| Driver | One that supports CUDA 13 (580 or newer) |
+| CPU | AVX2, FMA and F16C (most CPUs since about 2013) |
 | RAM | 32 GB |
-| ディスク | 用意するときに約 40 GB、その後はモデル 1 つにつき約 17 GB。SSD を勧めます |
+| Disk | About 40 GB during setup, then about 17 GB per model. An SSD is recommended |
 
-CUDA Toolkit や Python は要りません。Intel の内蔵 GPU があれば、自動で使います。
+You don't need the CUDA Toolkit or Python. If your PC has an Intel integrated GPU, Densil uses it automatically.
 
-動作を確かめたのは、RTX 4060 Laptop と Core i7-13620H、RAM 32 GB の PC 1 台だけです。Linux ではまだ確かめていません。
+Densil has been tested on one PC only: an RTX 4060 Laptop, a Core i7-13620H and 32 GB of RAM. It has not been tested on Linux yet.
 
-## 入れる
+## Install
 
-PowerShell で実行します。管理者の権限は要りません。
-
-```powershell
-irm https://raw.githubusercontent.com/funame11/Basalt/main/install.ps1 | iex
-```
-
-[Release](https://github.com/funame11/Basalt/releases) から zip を取得し、SHA-256 を確かめて、`%LOCALAPPDATA%\Programs\Basalt` に置きます。そのフォルダを、利用者の PATH に加えます。
-
-続けて、モデルを選んで始めます。
+Run this in PowerShell. You don't need administrator rights.
 
 ```powershell
-basalt launch
+irm https://raw.githubusercontent.com/funame11/Densil/main/install.ps1 | iex
 ```
 
-1. モデルを選びます([どれを選ぶか](MODELS.md))。
-2. 取得する大きさと、ディスクの空きが表示されます。確かめて、Enter を押します。
-3. 取得が終わると、Basalt の形式(`.dnst`)に変換します。変換が済んだ GGUF は消します。
-4. 対話か、API サーバーかを選びます。
+The script downloads the zip from [Releases](https://github.com/funame11/Densil/releases), checks its SHA-256, puts it in `%LOCALAPPDATA%\Programs\Densil`, and adds that folder to your user PATH.
 
-途中で止めても、もう一度 `basalt launch` を実行すれば、続きから取得します。2 回目からは、すぐに起動します。
+> The first release is not out yet. Until then, [build from source](SETUP.md).
 
-### 選ばずに始める
+Then choose a model and start:
 
 ```powershell
-basalt launch qwen3.8 --chat           # すぐ対話を始める
-basalt launch qwen3.8 --serve --yes    # 確認せずに API サーバーを動かす
-basalt launch qwen3.8 --prepare        # 取得と変換だけ
+densil launch
 ```
 
-| 指定 | 内容 |
+1. Pick a model ([which one?](MODELS.md)).
+2. Densil shows the download size and your free disk space. Check them and press Enter.
+3. After the download, Densil converts the model to its own format (`.dnst`) and deletes the GGUF it downloaded.
+4. Choose between a chat and the API server.
+
+If you stop partway, run `densil launch` again to pick up the download where it left off. From the second time on, the model starts right away.
+
+The program's own messages are in Japanese for now.
+
+### Skip the questions
+
+```powershell
+densil launch qwen3.8 --chat           # start chatting right away
+densil launch qwen3.8 --serve --yes    # start the API server without confirming
+densil launch qwen3.8 --prepare        # download and convert only
+```
+
+| Option | What it does |
 |---|---|
-| `--dir <フォルダ>` | モデルを置く場所。環境変数 `BASALT_MODELS` でも指定できます |
-| `--port <番号>` | API サーバーのポート。既定は 8080 |
-| `--keep` | 変換した後も GGUF を残す |
+| `--dir <folder>` | Where to keep models. You can also set the `DENSIL_MODELS` environment variable |
+| `--port <number>` | Port for the API server. The default is 8080 |
+| `--keep` | Keep the GGUF after converting it |
 
-## 速さを合わせる
+## Tune for your PC
 
-最初に 1 回だけ、PC の速さを測っておくと、重みの置き場所をより正しく決められます。数分かかるので、ほかの重い作業をしていないときに実行してください。
-
-```powershell
-basalt doctor "$env:LOCALAPPDATA\basalt\models\qwen3.8.dnst" --calibrate
-```
-
-測らなくても動きます。その場合は、標準の値から始めて、動かしながら合わせます。
-
-## アプリから使う
-
-API サーバーは OpenAI 互換です。接続先に `http://127.0.0.1:8080/v1` を指定し、API キーには適当な文字を入れます。使える項目は [API の説明](API.md) にあります。
-
-認証はないので、外へ公開する場合は手前に置いてください。
-
-## 手元の GGUF を使う
+Measure your PC once so Densil can place the weights better. It takes a few minutes; run it while nothing else heavy is going on.
 
 ```powershell
-basalt convert Qwen3.8-27B-Q4_K_M.gguf --draft dflash-Qwen3.8-27B-Q8_0.gguf -o qwen3.8.dnst
-basalt launch qwen3.8.dnst
+densil doctor "$env:LOCALAPPDATA\densil\models\qwen3.8.dnst" --calibrate
 ```
 
-`--draft` は投機に使う小さなモデル(ドラフター)で、省略できます。使える GGUF は [MODELS.md](MODELS.md) にあります。
+This step is optional. Without it, Densil starts from standard values and adjusts while it runs.
 
-## 更新
+## Connect your apps
 
-Basalt を終わらせてから、最初と同じコマンドをもう一度実行します。モデルはそのまま使えます。
+The API server is OpenAI-compatible. Set the base URL to `http://127.0.0.1:8080/v1` and enter any text as the API key. The [API guide](API.md) lists the supported options.
 
-## ファイルの場所
+There is no authentication. If you expose the server to a network, put authentication in front of it.
 
-| 内容 | 場所 |
+## Use your own GGUF
+
+```powershell
+densil convert Qwen3.8-27B-Q4_K_M.gguf --draft dflash-Qwen3.8-27B-Q8_0.gguf -o qwen3.8.dnst
+densil launch qwen3.8.dnst
+```
+
+`--draft` is the small model used for speculative decoding (the drafter). You can leave it out. See [MODELS.md](MODELS.md) for the GGUF files that work.
+
+## Update
+
+Close Densil, then run the install command again. Your models keep working.
+
+## Where files go
+
+| What | Where |
 |---|---|
-| 本体 | `%LOCALAPPDATA%\Programs\Basalt` |
-| モデル | `%LOCALAPPDATA%\basalt\models` |
-| 速さの測定の結果 | `%LOCALAPPDATA%\basalt` |
+| Densil | `%LOCALAPPDATA%\Programs\Densil` |
+| Models | `%LOCALAPPDATA%\densil\models` |
+| Speed measurements | `%LOCALAPPDATA%\densil` |
 
-## 削除
+## Uninstall
 
-上の 3 つのフォルダを消し、Windows の「環境変数を編集」で、PATH から `Programs\Basalt` の行を消します。レジストリやサービスには、ほかに何も加えていません。
+Delete the folders above. Then open "Edit environment variables for your account" in Windows and remove the `Programs\Densil` entry from PATH. Densil adds nothing else to the registry and installs no services.

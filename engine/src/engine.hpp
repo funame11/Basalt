@@ -13,41 +13,41 @@
 #include <thread>
 #include <vector>
 
-namespace basalt {
+namespace densil {
 
-// basalt_core::TensorKind と同じ番号。
+// densil_core::TensorKind と同じ番号。
 enum Kind : uint32_t {
   TokenEmbd, OutputNorm, Output, AttnNorm, AttnQ, AttnK, AttnV, AttnGate, AttnOutput, AttnQNorm, AttnKNorm, AttnPostNorm,
   FfnNorm, FfnGate, FfnUp, FfnDown, FfnPostNorm, KindCount,
   // ドラフターだけにあるもの
   FeatureProj = KindCount, FeatureNorm, SelectorHidden, SelectorPrev, SelectorNext, AttnConvBase, AttnConvProj, FfnConvBase, FfnConvProj, DraftKindCount,
   // 線形 Attention の層だけにあるもの
-  LinearIn = BASALT_KIND_LINEAR_IN, LinearCtl, LinearConv, LinearDecay, LinearBias, LinearNorm, LinearOut, AllKinds
+  LinearIn = DENSIL_KIND_LINEAR_IN, LinearCtl, LinearConv, LinearDecay, LinearBias, LinearNorm, LinearOut, AllKinds
 };
 
 class Engine {
  public:
-  explicit Engine(const basalt_config& c);
+  explicit Engine(const densil_config& c);
   ~Engine();
 
-  void* tensor_begin(const basalt_tensor& t);
+  void* tensor_begin(const densil_tensor& t);
   void tensor_commit();
   void ready();
 
-  uint64_t submit(const basalt_step& s);
+  uint64_t submit(const densil_step& s);
   void mask(uint64_t ticket, const uint32_t* bits, uint32_t words);
   void cancel(uint64_t ticket);
-  void wait(uint64_t ticket, basalt_output* out, float* logits);
-  void commit(uint64_t ticket, const basalt_commit* commits, uint32_t n);
-  void draft(const basalt_draft* d, uint32_t n, uint32_t* ids, float* scores);
+  void wait(uint64_t ticket, densil_output* out, float* logits);
+  void commit(uint64_t ticket, const densil_commit* commits, uint32_t n);
+  void draft(const densil_draft* d, uint32_t n, uint32_t* ids, float* scores);
   void kv_copy(const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
   void state_copy(const uint32_t* pairs, uint32_t n);
 
   void set_places(const uint32_t* places, uint32_t n);
   void set_igpu_share(float gate_up, float down);
-  basalt_info info() const;
-  basalt_stats stats();
-  std::vector<basalt_layer_time> timeline();
+  densil_info info() const;
+  densil_stats stats();
+  std::vector<densil_layer_time> timeline();
 
  private:
   struct Layer {
@@ -62,7 +62,7 @@ class Engine {
     uint8_t *vram = nullptr, *pinned = nullptr;  // FFN
     HostMem ram;                                 // FFN。CPU 用の並び
     int ram_id = -1;
-    Mat weights[KindCount]{};  // BASALT_MODEL_BLOCK_WEIGHTS のときの行列
+    Mat weights[KindCount]{};  // DENSIL_MODEL_BLOCK_WEIGHTS のときの行列
     // 線形 Attention
     uint8_t* ctl = nullptr;
     float *conv = nullptr, *decay = nullptr, *bias = nullptr, *norm = nullptr;
@@ -101,23 +101,23 @@ class Engine {
   void finish(const Job& j, const Gpu::Vec& last);
   void check_alive() const;
   void check_idle() const;
-  void check_seq(const basalt_seq& s, uint32_t length) const;
+  void check_seq(const densil_seq& s, uint32_t length) const;
   // 系列の表を buf に書く
-  void put_seq(const RefBuf& buf, uint32_t i, const basalt_seq& s, uint32_t length) const;
+  void put_seq(const RefBuf& buf, uint32_t i, const densil_seq& s, uint32_t length) const;
   Refs send(const RefBuf& buf, uint32_t n_seqs);
   // dims 要素を回す表の、t 番目のトークンの分。factors があれば、周波数をその値で割る
   static void fill_rope(float* out, int t, uint32_t position, double theta, int dims, const float* factors = nullptr);
   void move_state(uint32_t from, uint32_t to);
   bool has(uint32_t feature) const { return c_.features & feature; }
   bool has_kind(uint32_t kind, bool linear) const;
-  std::pair<int, int> shape(const basalt_tensor& t) const;
+  std::pair<int, int> shape(const densil_tensor& t) const;
   void commit_draft(const Refs& r, const uint32_t* src, int n);
-  void draft_some(const basalt_draft* d, int n, uint32_t* ids, float* scores);
+  void draft_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
   void start_stream();
   size_t ffn_bytes() const;
   size_t attn_bytes(bool linear) const;
 
-  basalt_config c_;
+  densil_config c_;
   int D_, FF_, HD_, QD_, KD_, V_, rope_dims_;
   int LC_, LV_;  // 線形 Attention の、畳み込みのチャンネルと、V の幅
   Enc enc_, denc_ = Enc::Int4;  // 層の行列の形式。denc_ はドラフターのもの
@@ -126,13 +126,13 @@ class Engine {
   Gpu gpu_;
   std::vector<Layer> layers_;
   // ドラフター。層がなければ使わない
-  basalt_draft_config dc_{};
+  densil_draft_config dc_{};
   std::vector<uint32_t> targets_;
   std::vector<DraftLayer> draft_;
 
   // --- 読み込み ---
   std::set<std::array<uint32_t, 3>> loaded_;
-  std::optional<basalt_tensor> open_;
+  std::optional<densil_tensor> open_;
   HostMem staging_;
   void* dst_ = nullptr;
   bool ready_ = false;
@@ -162,7 +162,7 @@ class Engine {
   std::vector<Shared<float>> rope_;
   Shared<uint32_t> map_, mask_;
   Shared<Draw> draws_;
-  Shared<basalt_output> out_;
+  Shared<densil_output> out_;
   RefBuf step_refs_, commit_refs_, draft_refs_;
   int stride_ = 0;  // 表の 1 系列分の長さ
   Shared<uint32_t> commit_src_, commit_order_, cand_ids_;
@@ -195,9 +195,9 @@ class Engine {
   bool committable_ = false;
   uint64_t step_wait_ns_ = 0, step_ram_ns_ = 0, step_igpu_bytes_ = 0;  // 実行中のステップの分
   std::optional<Error> error_, dead_;
-  basalt_stats stats_{};
-  std::vector<basalt_layer_time> times_, last_times_;
+  densil_stats stats_{};
+  std::vector<densil_layer_time> times_, last_times_;
   std::thread thread_;
 };
 
-}  // namespace basalt
+}  // namespace densil

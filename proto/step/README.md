@@ -1,19 +1,21 @@
-# 1 ステップの試作(P0-09)
+<sub><b>English</b> · <a href="README.ja.md">日本語</a></sub>
 
-実際の重みで、CPU、内蔵 GPU、PCIe 転送、RTX 4060 を同時に動かし、1 ステップの時間を測る。結果は `docs/DESIGN.md` の 3.5 にある。エンジン本体には使わない。
+# One-step prototype (P0-09)
+
+Runs the CPU, the integrated GPU, PCIe transfers and the RTX 4060 at the same time with real weights, and measures how long one step takes. The results are in section 3.5 of [DESIGN.md](../../docs/DESIGN.md). The engine itself does not use this code.
 
 ```powershell
 tools\engine.ps1 -Source proto\step -NoTest
-proto\step\build\step.exe --gguf <本体.gguf> --T 8 --stream 12 --secs 60 --report 20
+proto\step\build\step.exe --gguf <model.gguf> --T 8 --stream 12 --secs 60 --report 20
 ```
 
-| オプション | 意味 |
+| Option | Meaning |
 |---|---|
-| `--T` | 1 回に計算するトークン数(8 か 16) |
-| `--stream` | PCIe で送る FFN の層数。常駐する層数は `--vram`(MiB)から決まり、残りは RAM 側で計算する |
-| `--igpu 0` | 内蔵 GPU を使わない |
-| `--threads` | CPU のスレッド数(最大 10) |
-| `--check <ファイル>` | 既知のトークン列で、次のトークンの予測を llama.cpp の greedy 出力と比べる。ファイルは `tools/drafter/make_sequences.py` の `sequences.txt` と同じ形式 |
-| `--profile 1` | RTX 4060 の処理を 1 つずつ測る |
+| `--T` | Tokens computed at once (8 or 16) |
+| `--stream` | Number of FFN layers sent over PCIe. `--vram` (MiB) decides how many stay in VRAM; the rest run on the RAM side |
+| `--igpu 0` | Don't use the integrated GPU |
+| `--threads` | CPU threads (10 at most) |
+| `--check <file>` | On known token sequences, compare the predicted next tokens with llama.cpp's greedy output. The file has the same format as `sequences.txt` from `tools/drafter/make_sequences.py` |
+| `--profile 1` | Measure each piece of RTX 4060 work separately |
 
-RAM を約 9 GB、VRAM を約 7.2 GB 使う。ドラフターは計算量だけを再現し、候補は作らない。
+It uses about 9 GB of RAM and 7.2 GB of VRAM. The drafter only reproduces the amount of computation and makes no candidates.

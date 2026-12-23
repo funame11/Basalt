@@ -1,330 +1,339 @@
-# Basalt 推論エンジン設計
+<sub><b>English</b> · <a href="ja/DESIGN.md">日本語</a></sub>
 
-- 対象モデル: Muse Glimmer 1.5 30B(テキスト専用、公式 INT4)+ DFlash-2 ドラフター。2026-12-23 に Qwen3.8 27B を加えた(6.10)。ほかの章の数値は Muse Glimmer のもの
-- 対象 PC: RTX 4060 Laptop 8 GB、Core i7-13620H(内蔵 GPU あり)、DDR5-4800 32 GB、Windows 11
-- 目標: 単一リクエストの平均で 20 tok/s(当初の 30 tok/s から変更)
-- 作成日: 2026-12-22。同日に改訂し、未決だった設計判断を確定した。作業の順序は `PLAN.md` にある
-- 1〜5 章の数値は、断りがなければ実装前の測定と試算。エンジン本体で測った値は 3.6 と `BASELINE.md` にある。「実測」はこの PC で測った値、「予測」と「試算」は実測値から計算した値
+# Design of the Densil inference engine
 
-## 1. 結論
+- Model: Muse Glimmer 1.5 30B (text only, official INT4) with the DFlash-2 drafter. Qwen3.8 27B was added on 2026-12-23 (6.10); figures elsewhere are for Muse Glimmer
+- PC: RTX 4060 Laptop 8 GB, Core i7-13620H with integrated GPU, 32 GB of DDR5-4800, Windows 11
+- Goal: 20 tok/s on average for a single request (originally 30 tok/s)
+- Written on 2026-12-22 and revised the same day to settle the open decisions. [PLAN.md](PLAN.md) has the order of work
+- Figures in sections 1–5 come from measurements and estimates made before the engine was built, unless noted. Measurements of the engine itself are in 3.6 and [BASELINE.md](BASELINE.md). "Measured" means measured on this PC; "predicted" and "estimated" mean calculated from measurements
 
-**CPU、内蔵 GPU、PCIe 転送、RTX 4060 の 4 つを同時に働かせ、RAM の帯域を使い切る。** これがこの PC で最も速い構成になる。
+Terms used throughout:
 
-| 構成 | 1 ステップ | 単一・平均 | 単一・JSON | 2 並列の合計 | 4 並列の合計 |
-|---|---|---|---|---|---|
-| llama.cpp、調整後(実測) | 207 ms(投機なし) | 4.6 tok/s | 5.4 tok/s(投機あり) | — | 9.3 tok/s |
-| **本設計(試作からの予測)** | 217〜240 ms(実測) | **約 14〜15 tok/s** | **約 17〜19 tok/s** | **約 20 tok/s** | **約 27〜30 tok/s** |
-
-- **実装後の実測は、単一の平均が 16.4 tok/s、JSON が約 21 tok/s、4 並列の合計(入力処理を含む)が 12.1 tok/s。** 条件は `BASELINE.md` にある。以下は実装前の予測。
-- **単一の平均は約 14〜15 tok/s で、目標の 20 tok/s には届かない見込み。** llama.cpp の約 3 倍にあたる。残る改善(4.1)がすべて成功しても、約 16〜17 tok/s と試算している。
-- 内容による差が大きい。JSON と英語の説明は約 17〜20、コードの編集は約 14、会話と日本語は約 11 tok/s。
-- 4 並列の合計は 20 tok/s を超える見込みで、llama.cpp の約 3 倍になる。
-
-予測は、試作で測った 1 ステップの時間と、実際の候補データで計算した受理数から求めた。サンプリング、文法、ツリー用の Attention マスクの時間は含まない。当初の試算(平均 15〜17)より低いのは、発熱後の RAM 側の帯域が想定を下回り、RTX 4060 だけが働く時間も長かったためだ。
-
-## 2. 仕様の思想への評価
-
-骨格は正しい。直すべき点は「ボトルネックは PCIe である」という前提で、ここから導かれた決定がこの PC では逆効果になる。
-
-### 2.1 正しかった点
-
-| 仕様の考え | 評価 |
+| Term | Meaning |
 |---|---|
-| 1 回の重み読み込みを、投機と相乗りで多くのトークンに割り当てる | **この設計の核心。** 相乗りにより、4 並列の合計速度は単一の約 2 倍になる見込み |
-| ボトルネックの資源を止めない | 正しい。止めてはならない対象が PCIe ではなく RAM だっただけ |
-| Q4 を下限とし、厳密モードを標準にする | 正しい。近似で速くする方法は、実測で品質が保てなかった |
-| 容量を決め打ちせず、コストモデルで配置を決める | 正しい。最適な分担は、同時数や発熱によっても変わる |
-| 高速モードを PoC ゲートで判定する | 正しい。作り込む前に不成立と分かった |
-| 入力埋め込みを CPU で行参照する、WDDM の余裕枠を取る | 正しい。どちらも実測で必要性を確認した |
+| Step | One pass through all layers of the model |
+| T | Number of tokens computed together in one step |
+| Resident, streamed, RAM side | The three ways an FFN layer runs: kept in VRAM, sent over PCIe each step, or computed by the CPU and the integrated GPU |
+| Hot | After the laptop has heated up under sustained load |
 
-### 2.2 直すべき点
+## 1. Conclusion
 
-| 仕様の考え | 問題 | 本設計 |
-|---|---|---|
-| オフロード時は PCIe 律速(§1、§4.2) | PCIe は 12.7 GB/s、RAM は 63 GB/s。PCIe を 100% 使っても、RAM の能力の 8 割が余る | RAM の帯域を使い切ることを目標にする |
-| CPU に行列演算をさせない(§4.2) | 守ると単一で約 4 tok/s となり、llama.cpp に負ける | CPU と内蔵 GPU が RAM 上の重みを直接計算する |
-| 投機ツリーは大きいほどよい(§4.2) | 候補を増やすと計算が追いつかず、発熱時は 8 候補と 16 候補で速度が変わらない | 8 を中心に、状況に応じて 4〜16 で変える |
-| 寄与の小さい FFN を省く高速モード(§4.3) | 17% 省くだけでパープレキシティが 19% 悪化する | 採用しない |
-| タイル単位で VRAM と RAM に分ける(§4.1) | 層の途中で PCIe をまたぐ同期が増えるだけで、読む量は減らない | VRAM の配置は層単位。行単位の分割は、メモリを共有する CPU と内蔵 GPU の間で使う |
+**Keep the CPU, the integrated GPU, PCIe transfers and the RTX 4060 working at the same time, and use all of the RAM's bandwidth.** That is the fastest arrangement for this PC.
 
-Attention を VRAM に常駐させる方針は維持する。ただし理由は「バイトあたりの効果が高い」ではない。どの重みも 1 ステップに 1 回読まれるため、効果はバイト数だけで決まる。KV キャッシュを使う計算を GPU に集められることが、実際の利点である。
-
-## 3. 根拠となる実測
-
-すべてこの PC で 2026-12-22 に測った。各条件はおおむね 1 回の測定で、ばらつきは未評価。
-
-### 3.1 重みを読みながら計算する速さ(単体の測定)
-
-計算だけを取り出した測定で、実際の処理を通した値は 3.5 にある。INT4 × INT8 の行列積を、PCIe 転送と同時に動かした結果。T は 1 回にまとめて計算するトークン数、単位は GB/s。
-
-| 状態 | T | CPU | 内蔵 GPU | PCIe | 合計 |
+| Setup | One step | One request, average | One request, JSON | 2 requests, total | 4 requests, total |
 |---|---|---|---|---|---|
-| 開始直後 | 8 | 29.9 | 24.8 | 7.0 | 61.7 |
-| 開始直後 | 16 | 23.3 | 26.0 | 9.8 | 59.1 |
-| **発熱後** | **8** | **17.9** | **29.0** | **10.5** | **57.3** |
-| **発熱後** | **16** | **11.1** | **26.5** | **11.0** | **48.6** |
-| 発熱後、内蔵 GPU なし | 8 | 31.2 | — | 11.7 | 42.9 |
-| 発熱後、内蔵 GPU なし | 16 | 19.1 | — | 12.0 | 31.1 |
+| llama.cpp, tuned (measured) | 207 ms (no speculation) | 4.6 tok/s | 5.4 tok/s (with speculation) | — | 9.3 tok/s |
+| **This design (predicted from the prototype)** | 217–240 ms (measured) | **About 14–15 tok/s** | **About 17–19 tok/s** | **About 20 tok/s** | **About 27–30 tok/s** |
 
-- 約 40 秒の連続負荷で CPU の速度が半分に落ち、その後は 160 秒まで安定した。CPU と内蔵 GPU は電力枠を分け合っている。
-- 発熱後は内蔵 GPU の効果が大きい。合計が T = 8 で 1.3 倍、T = 16 で 1.6 倍になる。
-- 内蔵 GPU は RAM 上の重みをコピーせずに読める。必要量の 6.4 GB を共有し、さらに 2.6 GB を CUDA 用に固定しても動作し、速度は落ちなかった。空き RAM は 18.3 から 9.6 GiB に減る。
+- **Once built, the engine measured 16.4 tok/s on average for one request, about 21 tok/s for JSON, and 12.1 tok/s in total for 4 requests including reading the input.** The conditions are in [BASELINE.md](BASELINE.md). The points below are the predictions made beforehand.
+- **One request should average about 14–15 tok/s, short of the 20 tok/s goal.** That is about 3 times llama.cpp. Even if every remaining improvement (4.1) works, the estimate is about 16–17 tok/s.
+- Content matters a lot: about 17–20 tok/s for JSON and English explanations, 14 for editing code, and 11 for conversation and Japanese.
+- The total for 4 requests should pass 20 tok/s, about 3 times llama.cpp.
 
-### 3.2 受け渡しの速さ
+The predictions combine the step time measured in the prototype with acceptance counts computed from real candidates. They leave out the time for sampling, grammars and the attention masks for trees. They are lower than the first estimate (15–17 on average) because RAM-side bandwidth when hot was below expectations and the RTX 4060 spent longer working alone.
 
-| 経路 | 中央値 | 99% 点 |
+## 2. Assessment of the specification
+
+The overall structure is right. What needs to change is the assumption that PCIe is the bottleneck: the decisions based on it backfire on this PC.
+
+### 2.1 What was right
+
+| Idea in the specification | Assessment |
+|---|---|
+| Spread one read of the weights over many tokens through speculation and batching | **The core of this design.** Batching should bring the total for 4 requests to about twice that of one |
+| Never let the bottleneck resource sit idle | Right. It was simply RAM, not PCIe, that must not sit idle |
+| Set Q4 as the lower limit and make strict mode the default | Right. Measurements showed that approximations for speed cannot keep the quality |
+| Decide placement with a cost model, not fixed sizes | Right. The best split also changes with the number of requests and with heat |
+| Decide on fast mode at a proof-of-concept gate | Right. It turned out to be unworkable before much was built |
+| Look up input embeddings by row on the CPU; leave headroom for WDDM | Right. Measurements confirmed the need for both |
+
+### 2.2 What needs to change
+
+| Idea in the specification | Problem | This design |
 |---|---|---|
-| RTX 4060 に計算を投入し、CPU が結果を見るまで(負荷中) | 26 µs | 60 µs |
-| 内蔵 GPU に計算を投入し、CPU が結果を見るまで(無負荷) | 43 µs | 105 µs |
+| PCIe limits speed when offloading (§1, §4.2) | PCIe delivers 12.7 GB/s, RAM 63 GB/s. Even with PCIe at 100%, 80% of the RAM's capacity is unused | Aim to use all of the RAM's bandwidth |
+| No matrix work on the CPU (§4.2) | That gives about 4 tok/s for one request, slower than llama.cpp | The CPU and the integrated GPU compute directly on weights in RAM |
+| The bigger the speculation tree, the better (§4.2) | Computation can't keep up with more candidates. When hot, 8 and 16 candidates are equally fast | Around 8, varied between 4 and 16 as needed |
+| A fast mode that skips FFN parts with little effect (§4.3) | Skipping just 17% makes perplexity 19% worse | Not used |
+| Split between VRAM and RAM by tile (§4.1) | Adds PCIe synchronization inside layers without reducing what is read | Whole layers in VRAM. Splitting by row is used between the CPU and the integrated GPU, which share memory |
 
-Windows の遅延投入を心配していたが、問題にならない。CPU と GPU の往復が 1 ステップに約 30 回あっても、合計は数 ms で済む。
+Keeping attention in VRAM still stands, but not because it has "more effect per byte". Every weight is read once per step, so the effect depends only on the number of bytes. The real advantage is that all computation using the KV cache stays on the GPU.
 
-### 3.3 DFlash-2 が 1 ステップで進めるトークン数
+## 3. Measurements behind the design
 
-会話、コード編集、日本語、JSON、長文(入力約 4,000 トークン)、英語の 6 種類、12 系列、1,908 か所で全候補を取り出し、検証方法を比べた。半数は greedy、半数は温度 1.0 で生成した文章を使う。`tools/drafter` で再実行できる。
+All were taken on this PC on 2026-12-22. Most conditions were measured about once, so the variation is unknown.
 
-| 検証する数 T(確定済みの 1 個を含む) | 4 | 8 | 12 | 16 | 24 | 32 |
+### 3.1 Speed of computing while reading the weights (in isolation)
+
+This isolates the computation; 3.5 has figures for the whole process. It is the INT4 × INT8 matrix product running alongside PCIe transfers, in GB/s.
+
+| State | T | CPU | Integrated GPU | PCIe | Total |
+|---|---|---|---|---|---|
+| Just started | 8 | 29.9 | 24.8 | 7.0 | 61.7 |
+| Just started | 16 | 23.3 | 26.0 | 9.8 | 59.1 |
+| **Hot** | **8** | **17.9** | **29.0** | **10.5** | **57.3** |
+| **Hot** | **16** | **11.1** | **26.5** | **11.0** | **48.6** |
+| Hot, no integrated GPU | 8 | 31.2 | — | 11.7 | 42.9 |
+| Hot, no integrated GPU | 16 | 19.1 | — | 12.0 | 31.1 |
+
+- The CPU's speed fell by half after about 40 seconds of continuous load and then stayed steady up to 160 seconds. The CPU and the integrated GPU share a power budget.
+- The integrated GPU helps most when hot: the total rises 1.3 times at T = 8 and 1.6 times at T = 16.
+- The integrated GPU can read weights in RAM without copying them. Sharing the 6.4 GB it needs while pinning another 2.6 GB for CUDA worked with no loss of speed. Free RAM drops from 18.3 to 9.6 GiB.
+
+### 3.2 Handoff speed
+
+| Path | Median | 99th percentile |
+|---|---|---|
+| Submit work to the RTX 4060 until the CPU sees the result (under load) | 26 µs | 60 µs |
+| Submit work to the integrated GPU until the CPU sees the result (idle) | 43 µs | 105 µs |
+
+Delayed submission in Windows was a concern, but it is not a problem. Even with about 30 CPU–GPU round trips per step, the total is only a few milliseconds.
+
+### 3.3 Tokens advanced per step with DFlash-2
+
+All candidates were extracted at 1,908 positions in 12 sequences of 6 kinds: conversation, code editing, Japanese, JSON, long text (about 4,000 input tokens) and English. Different ways of checking them were then compared. Half the texts were generated greedily and half at temperature 1.0. `tools/drafter` can repeat this.
+
+| Tokens checked, T (including the confirmed one) | 4 | 8 | 12 | 16 | 24 | 32 |
 |---|---|---|---|---|---|---|
-| 1 列、平均 | 2.47 | 3.02 | 3.17 | 3.29 | 3.29 | 3.29 |
-| **ツリー、平均** | 2.52 | **3.31** | 3.73 | **3.96** | 4.22 | 4.41 |
-| ツリー、会話 | 2.13 | 2.59 | 2.87 | 2.93 | 3.05 | 3.18 |
-| ツリー、コード編集 | 2.56 | 3.26 | 3.38 | 3.66 | 3.80 | 3.96 |
-| ツリー、日本語 | 2.08 | 2.46 | 2.69 | 2.88 | 2.99 | 3.09 |
-| ツリー、JSON | 3.07 | 4.10 | 4.83 | 5.15 | 5.94 | 6.00 |
-| ツリー、長文 | 2.46 | 3.19 | 3.38 | 3.49 | 3.62 | 3.79 |
-| ツリー、英語 | 2.85 | 4.26 | 5.21 | 5.64 | 5.89 | 6.44 |
-| ツリー、greedy の文章 | 2.76 | 3.72 | 4.31 | 4.61 | 5.01 | 5.23 |
-| ツリー、温度 1.0 の文章 | 2.29 | 2.90 | 3.14 | 3.31 | 3.42 | 3.58 |
+| Single line, average | 2.47 | 3.02 | 3.17 | 3.29 | 3.29 | 3.29 |
+| **Tree, average** | 2.52 | **3.31** | 3.73 | **3.96** | 4.22 | 4.41 |
+| Tree, conversation | 2.13 | 2.59 | 2.87 | 2.93 | 3.05 | 3.18 |
+| Tree, code editing | 2.56 | 3.26 | 3.38 | 3.66 | 3.80 | 3.96 |
+| Tree, Japanese | 2.08 | 2.46 | 2.69 | 2.88 | 2.99 | 3.09 |
+| Tree, JSON | 3.07 | 4.10 | 4.83 | 5.15 | 5.94 | 6.00 |
+| Tree, long text | 2.46 | 3.19 | 3.38 | 3.49 | 3.62 | 3.79 |
+| Tree, English | 2.85 | 4.26 | 5.21 | 5.64 | 5.89 | 6.44 |
+| Tree, greedy texts | 2.76 | 3.72 | 4.31 | 4.61 | 5.01 | 5.23 |
+| Tree, texts at temperature 1.0 | 2.29 | 2.90 | 3.14 | 3.31 | 3.42 | 3.58 |
 
-- 確率の補正値は、評価する種類を除いたデータで選んだ。6 種類のうち 5 種類で 1.7、JSON で 1.4 になった。補正の効果は T = 8 で約 2% と小さい。
-- 種類ごとの系列は 2 つしかなく、種類別の値は目安である。
-- 候補を増やしても伸びは小さい。32 候補でも平均は 4.4 トークンにとどまる。
-- 最初の候補の正解率は、全位置で 71%。初期に見えた「約 60%」は、外れた直後の難しい位置から次のステップが始まるための偏りだった。
-- 本体の特徴を取り出す層を前後に 1 つずらすと正解率が下がるため、llama.cpp の層番号は正しい。
+- The probability correction was chosen on data that excluded the kind being evaluated. It came out as 1.7 for five of the six kinds and 1.4 for JSON. Its effect is small, about 2% at T = 8.
+- There are only two sequences per kind, so the per-kind figures are rough.
+- More candidates bring little. Even 32 give only 4.4 tokens on average.
+- The first candidate is right 71% of the time over all positions. The "about 60%" seen at first was biased: the next step always starts at a hard position, just after a miss.
+- Shifting the layers the drafter's features come from by one in either direction lowers the accuracy, so llama.cpp's layer numbers are correct.
 
-### 3.4 使える VRAM
+### 3.4 Usable VRAM
 
-CUDA が報告する空きは 7,106 MiB。7,424 MiB までは減速なしで確保でき、7,680 MiB で一部が RAM へ退避して急減速した。
+CUDA reports 7,106 MiB free. Up to 7,424 MiB can be allocated without slowing down. At 7,680 MiB, part of it moved to RAM and speed dropped sharply.
 
-### 3.5 試作で測った 1 ステップの時間
+### 3.5 Step time in the prototype
 
-`proto/step` は、実際の重みで 52 層をすべて計算する。4 者が同時に動き、ドラフターは同じ寸法の行列で計算量だけを再現する。過去 2,000 トークンの位置で測った。
+`proto/step` computes all 52 layers with the real weights. All four parts run at the same time; the drafter only reproduces the amount of work, using matrices of the same size. Measured at a position with 2,000 past tokens.
 
-| 状態 | T | 常駐 / 転送 / RAM 側の層数 | 1 ステップ | RTX 4060 待ち | RAM 側の計算 | RAM 側の帯域 | PCIe |
+| State | T | Layers: resident / streamed / RAM side | One step | Waiting for the RTX 4060 | RAM-side work | RAM-side bandwidth | PCIe |
 |---|---|---|---|---|---|---|---|
-| 開始直後 | 8 | 10 / 12 / 30 | **217 ms** | 68 ms | 138 ms | 46.2 GB/s | 11.6 GB/s |
-| 発熱後(5〜7 分) | 8 | 10 / 12 / 30 | **232 ms** | 61 ms | 157 ms | 40.5 GB/s | 10.8 GB/s |
-| 9 分後 | 8 | 10 / 12 / 30 | 256 ms | 58 ms | 174 ms | 36.5 GB/s | 10.0 GB/s |
-| 発熱後、内蔵 GPU なし | 8 | 10 / 12 / 30 | 252〜263 ms | 61 ms | 183 ms | 34 GB/s | 9.8 GB/s |
-| 開始直後 | 16 | 10 / 14 / 28 | 303 ms | 86 ms | 203 ms | 29.3 GB/s | 9.8 GB/s |
-| 発熱後 | 16 | 10 / 16 / 26 | 342 ms | 88 ms | 236 ms | 23.3 GB/s | 9.9 GB/s |
+| Just started | 8 | 10 / 12 / 30 | **217 ms** | 68 ms | 138 ms | 46.2 GB/s | 11.6 GB/s |
+| Hot (5–7 minutes) | 8 | 10 / 12 / 30 | **232 ms** | 61 ms | 157 ms | 40.5 GB/s | 10.8 GB/s |
+| After 9 minutes | 8 | 10 / 12 / 30 | 256 ms | 58 ms | 174 ms | 36.5 GB/s | 10.0 GB/s |
+| Hot, no integrated GPU | 8 | 10 / 12 / 30 | 252–263 ms | 61 ms | 183 ms | 34 GB/s | 9.8 GB/s |
+| Just started | 16 | 10 / 14 / 28 | 303 ms | 86 ms | 203 ms | 29.3 GB/s | 9.8 GB/s |
+| Hot | 16 | 10 / 16 / 26 | 342 ms | 88 ms | 236 ms | 23.3 GB/s | 9.9 GB/s |
 
-- **目標の 220 ms には届かなかった。** 発熱後は約 5〜15% 超える。直前の版(転送 11 層)の 9 分間の測定では 237〜240 ms で安定していた。9 分後の 256 ms が発熱によるものか、他のアプリによるものかは区別できていない。
-- **他のアプリに弱い。** 同じ測定の途中で 1 ステップが一時的に 545 ms まで延びた。CPU だけの処理も大きく遅れたため、他のアプリが CPU を使ったと見られる。1 スレッドでも遅れると全体が待つ構造なので、対策が必要になる。
-- 内蔵 GPU の効果は、発熱が進んだ状態で約 1.1 倍。単体の測定で見込んだ 1.3 倍より小さい。
-- T = 16 は受理数が 20% 増えるが、時間が 47% 延びる。単一では T = 8 のほうが速い。
-- **計算の正しさ:** llama.cpp の greedy 出力 4 系列、637 か所で、次のトークンの予測が 98.3% 一致した。INT8 化の係数をトークンごとに 1 つにすると 94.8% に下がったため、256 要素ごとに 1 つ持つ。
-- GPU 用の重みは 32 行を交互に並べる。CPU と同じ行ごとの並びでは、行列積の速度が約半分(約 100 GB/s)になった。
+- **The goal of 220 ms was missed**, by about 5–15% when hot. A 9-minute run of the previous version (11 streamed layers) held steady at 237–240 ms. It is unclear whether the 256 ms after 9 minutes came from heat or from other apps.
+- **Other apps hurt.** Partway through the same run, a step briefly took 545 ms. CPU-only work was also much slower, so another app was probably using the CPU. If even one thread is late, everything waits, so this needs a fix.
+- When hot, the integrated GPU helps by about 1.1 times, less than the 1.3 times expected from the isolated measurement.
+- T = 16 accepts 20% more tokens but takes 47% longer. For one request, T = 8 is faster.
+- **Correctness:** at 637 positions in 4 sequences of llama.cpp's greedy output, 98.3% of the next-token predictions matched. With one INT8 coefficient per token this fell to 94.8%, so there is one per 256 elements.
+- GPU weights interleave 32 rows. With the row-by-row layout used on the CPU, the matrix products run at about half the speed (about 100 GB/s).
 
-### 3.6 エンジン本体で測った値
+### 3.6 Measurements of the engine
 
-Phase 2 のエンジンで、2026-12-22 に電源モード「バランス」で測った。
+The Phase 2 engine, measured on 2026-12-22 in the "Balanced" power mode.
 
-| T | 1〜8 | 9 | 10 | 12 | 16 | 17 | 24 | 32 |
+| T | 1–8 | 9 | 10 | 12 | 16 | 17 | 24 | 32 |
 |---|---|---|---|---|---|---|---|---|
-| 1 ステップ、ドラフトを除く | 175〜195 ms | 227 | 238 | 273 | 294 | 363 | 419 | 542 |
+| One step, excluding drafting | 175–195 ms | 227 | 238 | 273 | 294 | 363 | 419 | 542 |
 
-- T = 8 は、300 秒の連続負荷のあとで約 208〜214 ms になる。
-- **T = 8 までは時間がほとんど増えない。** RAM の帯域で決まるためで、9 からは CPU の計算が律速になり、段が付く。
-- 1 ステップで進むトークン数は、4 種類の質問の平均で T = 4 が 2.44、T = 8 が 3.03、T = 16 が 3.61、自動調整が 3.10 だった。
-- 発熱後の T = 8 で、CPU、内蔵 GPU、PCIe が読む量の合計は約 44 GB/s。3.1 の上限 57.3 GB/s の約 77% にとどまる。1 ステップのうち、CPU が RTX 4060 を待つ時間が 42 ms、その他が 13 ms あり、その間は RAM を読むのが PCIe だけになる。
-- 転送中の割合は 1 ステップの 76% で、その間は 12 GB/s 近く出る。止まるのはリングバッファが満杯のときで、サンプリングやドラフトの間も空きがあれば送り続ける。
-- リングの枠が空いてから次の転送が始まるまでは中央値 37 µs、GPU が空いているときの投入から計算開始までは 49 µs(99% 点 161 µs、最大 678 µs。トレースの負荷を含む)。事前測定より長いが、1 ステップへの影響は 1% に満たない。
+- After 300 seconds of continuous load, T = 8 takes about 208–214 ms.
+- **Up to T = 8, the time hardly grows**, because RAM bandwidth sets it. From 9 on, the CPU's computation becomes the limit and the time jumps.
+- Averaged over four kinds of prompts, each step advanced 2.44 tokens at T = 4, 3.03 at T = 8, 3.61 at T = 16, and 3.10 with automatic adjustment.
+- At T = 8 when hot, the CPU, the integrated GPU and PCIe together read about 44 GB/s, about 77% of the 57.3 GB/s limit in 3.1. In each step the CPU waits 42 ms for the RTX 4060 and spends 13 ms on other things, and only PCIe reads RAM during that time.
+- Transfers run during 76% of a step, at close to 12 GB/s. They pause when the ring buffer is full. During sampling and drafting, they continue as long as there is room.
+- From a ring slot becoming free to the next transfer starting takes a median of 37 µs. From submission to the start of computation on an idle GPU takes 49 µs (99th percentile 161 µs, maximum 678 µs, including tracing overhead). That is longer than measured beforehand, but adds less than 1% to a step.
 
-## 4. 速度を決める式
-
-```
-速度           = 1 ステップで進むトークン数 ÷ 1 ステップの時間
-1 ステップの時間 ≒ (RAM に置いた重み + RAM を読めない時間の損失) ÷ (CPU + 内蔵 GPU + PCIe の合計帯域)
-```
-
-RAM に置く重みは約 8.5 GB である。RAM の帯域 63 GB/s を完全に使い切っても、1 ステップは 135 ms より短くならない。試作では、発熱後の合計が約 51 GB/s、RAM 側と並行できない時間が約 78 ms だった。`crates/basalt-plan` のコストモデルは、この 2 つから 1 ステップの時間を求める。
-
-### 4.1 平均 20 tok/s に必要な条件
-
-T = 8 では 1 ステップに平均 3.31 トークン進むので、1 ステップを 165 ms 以下にする必要がある。試作は 217〜240 ms で、次の対策が残っている。
-
-| 対策 | 見込み | 注意点 |
-|---|---|---|
-| RTX 4060 だけが働く時間を減らす | 61 ms を約 45 ms に | Attention と正規化の計算をまとめる。未検証 |
-| 命令の投入や埋め込みの処理を、待ち時間に重ねる | 17 ms を約 8 ms に | 未検証 |
-| VRAM を 7,424 MiB まで使い、KV とリングバッファを詰める | RAM から読む量を約 0.4 GB 減 | 他のアプリが VRAM を使うと余裕がなくなる |
-
-すべて成功した場合の 1 ステップは、コストモデルの試算で発熱後が約 207 ms、開始直後が約 189 ms になる。単一の平均は**約 16〜17 tok/s** で、20 tok/s にはまだ足りない。JSON と英語の説明では約 20 tok/s に届く。
-
-残りの差は、RAM の帯域と受理数で決まる。帯域は冷却や Windows の電源モードで改善する可能性があるが、開始直後の帯域を保てても約 17 tok/s にとどまる。
-
-#### 評価の結果(P2-19)
-
-エンジン本体で効果を測った。採用したのは 1 つだけである。
-
-| 対策 | 測った効果 | 判断 |
-|---|---|---|
-| CPU の計算結果を GPU 側へまとめて写してから使う | 1 ステップが T = 12 で 274 → 267 ms(3 組の交互測定)。T = 8 はばらつきの範囲 | **採用** |
-| VRAM の余裕を詰める | 常駐 4 層で約 222 ms、10 層で約 190 ms。1 層で約 5 ms | 採用済み。余裕枠は 128 MiB で、OS が許す予算をほぼ使い切っている |
-| CPU の計算を待つ間に、次の GPU の命令を先に投入しておく | 単体の試験で、合図から結果までが 1 層あたり約 70〜190 µs 短い。30 層で 2〜6 ms(1〜3%) | 見送り。数秒間止める試験でプログラムが応答しなくなり、原因を特定できていない |
-| 重みの可逆圧縮 | 転送量だけを 16% 減らし、展開の手間を 0 とした上限で、T = 8 が 191 → 184 ms(3.4%)、T = 16 が 268 → 247 ms(7.7%) | 見送り。単一で多い T = 8 では、上限でも小さい |
-
-単一の平均は 16.4 tok/s(`BASELINE.md`)で、上の試算とほぼ同じになった。1 ステップに残る損失は、CPU が RTX 4060 を待つ約 33〜42 ms が最も大きい。
-
-平均 30 tok/s には、1 ステップ 200 ms なら 6.0 トークンが必要になる。T = 64 でも 4.3 なので、実装の工夫だけでは埋まらない。全体の約 16 GB が載る 24 GB 級の GPU なら、RAM の制約がなくなる。
-
-## 5. メモリ配置
-
-公式 INT4 は、256 個の重みごとにスケールとゼロ点を 1 つ持つ。GGUF の Q4_K は同じ値を 8 回繰り返して 4.5 bit になっている。32 万ブロックを調べ、すべてで繰り返しを確認した。`.dnst` では重複を省き、**情報を失わずに 4.156 bit(7.6% 減)** で格納する。下限の値は f16 と 6 bit 整数の積で、f16 1 つでは表せないため、1 群に 5 バイトの係数を持つ(`FORMAT.md`)。
-
-| 置き場所 | 内容 | 容量 |
-|---|---|---|
-| **VRAM**(計 7.58 GB) | Attention 全 52 層 | 2.28 GB |
-| | 出力ヘッド(本体とドラフターで共用) | 0.69 GB |
-| | DFlash-2 ドラフター | 1.54 GB |
-| | KV キャッシュ(16k コンテキスト)と作業領域 | 0.44 GB |
-| | 転送用リングバッファ(FFN 2 層分) | 0.41 GB |
-| | FFN 約 10〜11 層分を常駐 | 2.21 GB |
-| **RAM、内蔵 GPU と共有** | CPU と内蔵 GPU で計算する FFN 約 30 層分 | 約 6.4 GB |
-| **RAM、CUDA 用に固定** | RTX 4060 へ転送する FFN 約 12 層分 | 約 2.5 GB(T = 16 では 16 層、3.4 GB まで動作を確認) |
-| **RAM、通常** | 入力埋め込み、ドラフターの候補選択表 | 約 0.9 GB |
-
-- KV ヘッドが 2 つしかなく、52 層中 39 層は直近 2,048 トークンしか見ない。KV は 16k でも約 0.2 GB で済む。
-- 転送する層だけを固定メモリに直接置く。ステージングへのコピーは RAM の帯域を二重に使うためだ。
-- 担当の境界にある数層は、両方のメモリから使えるように置き、発熱に応じて担当を移せるようにする。GPU 用と CPU 用では重みの並びが違うため、この数層だけは両方の並びで持つ。
-
-## 6. 1 ステップの動き
+## 4. What determines speed
 
 ```
-RTX 4060 : [ドラフト][Attn][FFN常駐][Attn]............[Attn][FFN転送分]...[出力ヘッド][検証]
-CPU      : ...........................[FFN の行 4 割]........................[文法マスク]
-内蔵 GPU : ...........................[FFN の行 6 割]........................
-PCIe     : [====== 次に使う FFN を、止めずにリングバッファへ送り続ける ======]
+speed     = tokens advanced per step ÷ step time
+step time ≈ (weights in RAM + loss while RAM cannot be read) ÷ (combined bandwidth of CPU + integrated GPU + PCIe)
 ```
 
-### 6.1 FFN の担当
+About 8.5 GB of weights sit in RAM. Even using all 63 GB/s of RAM bandwidth, a step cannot take less than 135 ms. In the prototype when hot, the combined bandwidth was about 51 GB/s, and about 78 ms could not overlap with the RAM side. The cost model in `crates/densil-plan` calculates the step time from these two values.
 
-FFN は層ごとに 3 つの担当へ割り当て、等間隔に混ぜる。
+### 4.1 What a 20 tok/s average would take
 
-- **常駐**: VRAM にあり、RTX 4060 が計算する。約 10〜11 層。
-- **転送**: PCIe で送り、RTX 4060 が計算する。T = 8 で約 12 層。
-- **RAM 側**: CPU と内蔵 GPU が、1 つの層の行を分け合って計算する。約 30 層。
+At T = 8 each step advances 3.31 tokens on average, so a step must take 165 ms or less. The prototype takes 217–240 ms. These ideas remain:
 
-RAM 側の層を計算している間に、次の転送担当の層を送る。RAM を読む 3 者が同時に動く時間を最大にするためだ。
-
-### 6.2 CPU と内蔵 GPU の分担
-
-1 つの層を次の順で計算する。
-
-1. gate と up の行を分け合い、整数の内積を求める。内蔵 GPU は結果を共有メモリに書く。
-2. 活性化関数と INT8 への変換は、すべて CPU が行う。係数は 256 要素ごとに決める。
-3. down の行を分け合い、結果を RTX 4060 へ送る。
-
-分ける割合は、直前の層で両者が終わった時刻の差から補正する。試作では、発熱後に内蔵 GPU が約 5 割を受け持った。
-
-CPU の仕事は小さな区間に分け、手の空いたスレッドが順に取る。**すべての区間が終わった時点で次へ進み、参加が遅れたスレッドは待たない。** 全スレッドがそろうのを待つ作りでは、OS が 1 本の開始を遅らせただけで 1 層が 50〜500 ms 延びた。スレッドは 1 つの論理プロセッサに固定せず、P コアは同じ物理コアの 2 スレッド、E コアは E コア全体の中で動けるようにする。
-
-内蔵 GPU は OpenCL で動かす。ドライバに同梱されており、追加の導入は要らない。使えない PC では CPU だけで計算する。
-
-### 6.3 どこで計算しても同じ結果にする
-
-公式の INT4 方式は活性値も INT8 で、行列積は整数の足し算になる。CPU、内蔵 GPU、RTX 4060 のどれで計算しても、同じ値が得られる。群ごとの係数を掛けて足す部分は浮動小数点なので、式と順序をすべての機器で固定する。
-
-これにより、**担当や割合を実行中に変えても、出力がビット単位で変わらない**。実際のモデルでも一致を確かめた(`QUALITY.md`)。発熱に応じて分担を調整しても品質に影響せず、不具合の切り分けも容易になる。順序と丸めの規約は `NUMERICS.md` にある。試作では固定していなかったため、ごく小さな丸め差が INT8 化のときに広がり、分担を変えると 160 か所中数か所で予測が変わった。
-
-### 6.4 投機
-
-- DFlash-2 は 1 回で 15 位置分、各 16 候補を出す。隣り合う候補の相性スコアから、確率の高い順に枝を伸ばしてツリーを作る。
-- 検証する数 T は、ステップごとに「見込みトークン数 ÷ 見込み時間」が最大になる値を選ぶ。エンジン本体では、T = 8 を境に時間が段になるため、多くのステップで 8 前後が選ばれる。
-- 候補の確率は実際の正解率より高めに出る(平均 80% に対し 71%)。温度 1.7 前後で補正すると、ツリーの成績がわずかに上がった。補正値は実行中の受理結果から更新する。
-- 会話に同じ文字列が繰り返し現れる場合は、過去の文から候補を作る n-gram も併用する。
-- 検証は「本体の確率分布から先に抽選し、候補と一致すれば進む」方式とする。出力の分布は投機なしと変わらない。
-
-### 6.5 複数リクエスト
-
-複数のリクエストを必ず同じステップに乗せ、重みの読み込みを共有する。合計の T が 16 前後に収まるよう、リクエストごとの候補数を減らす。
-
-長文の入力も小さく分けて同じステップに乗せる。その長さは、他のリクエストの待ち時間を守れる範囲でコストモデルが決める。
-
-### 6.6 KV キャッシュ
-
-- 全層を 256 位置のブロック単位で管理する。グローバル 13 層は Q8、ローカル 39 層は f16 で持つ。
-- ローカル層は、直近 2,048 トークンから外れたブロックを返す。当初は循環バッファとしたが、系列どうしの共有と相乗りを同じ仕組みで扱えるよう、ブロックにそろえた。
-- ステップは KV を書き換えず、採用したトークンだけを後から書く。棄却した候補の巻き戻しは要らない。
-- いっぱいになったブロックは参照数を数えて共有し、書きかけのブロックは写す。終わった会話は、空きが足りなくなるまで残して使い回す。
-- リクエストは、最後まで進んだときに要るブロック数を確保できるときにだけ始める。途中で足りなくなることはない。
-
-### 6.7 出力の制約
-
-JSON Schema とツールの書式は、応答全体を表す 1 つの文法にまとめ、llguidance で処理する。推論の部分は自由に書かせ、返答とツールの引数だけを縛る。
-
-- **候補をふるう。** ドラフターの候補のうち、文法に合わないものは計算する前に除き、残りで確率を分け直す。候補に正解が残りやすくなり、計算も無駄にならない。
-- **節ごとにマスクを作る。** 確かめる候補ごとに文法の状態が違うため、木をたどりながら、節の数だけマスクを作る。計算は GPU への投入のあとに行い、抽選の直前に渡す。
-- **状態は巻き戻す。** 候補を試すたびに文法を進め、終わったら戻す。確定したトークンだけを残す。
-- 制約の処理に失敗したリクエストだけを終え、同じステップのほかのリクエストは続ける。
-
-### 6.8 API サーバー
-
-推論はメインスレッドで進め、HTTP は別のスレッドで受ける。両者はチャネルだけでつながる。トークン列から文章への変換や JSON の組み立ては HTTP の側で行い、推論を待たせない。接続が切れると受け取り口が捨てられ、それを合図に推論を取り消す。使い方は `API.md`。
-
-### 6.9 発熱への対応
-
-起動時の測定だけに頼らない。ステップごとの実測で RAM 側の帯域、PCIe の帯域、直列時間を更新し、次のステップの T に合う「転送する層の数」を選ぶ。行の割合は、層ごとの完了時刻の差から直す。公表する速度は、発熱後の持続値とする。
-
-- 最適な層の数は T で変わる。T = 1 では 3〜9 層、T = 8 では 11 層、T = 14 以上では 16 層(固定メモリの上限)だった。
-- T が 8 以下では RAM の帯域が律速になり、転送も RAM を読むため、RAM 側の計算がその分遅れる。コストモデルは、この取り合いを「1 GB 送る間に何 GB 分遅れるか」という係数で表す。
-- 担当を変えると先読みした 2 層分を捨てるので、変えないことで失う時間の合計がその手間(約 40 ms)を超えたときにだけ変える。
-
-### 6.10 線形 Attention を含むモデル(Qwen3.8)
-
-Qwen3.8 27B は、64 層のうち 48 層が線形 Attention(Gated DeltaNet)、16 層が通常の Attention である。FFN の分担と投機は、ほかのモデルと同じ仕組みで動く。違いは次のとおり。
-
-- **状態は途中の長さに戻せない。** KV は後ろを捨てれば短い長さに戻るが、線形 Attention の状態には、そこまでのすべてのトークンが混ざっている。ステップでは状態を変えず、採用したトークンが決まってから進める。投機が外れても、巻き戻しは要らない。
-- **書き出しの使い回しは、控えのある長さからだけできる。** 控えは RAM に 8 個まで置き、1 個は約 157 MB。入力の終わりの 8 トークン前、ほかの入力との分かれ目、終わったときの全長で残す。
-- **系列ごとの VRAM が大きい。** 8 GB では、同時数を増やすとドラフターか転送用の場所が足りなくなる。サーバーの既定の同時数は、1 件のときと比べて失うものがない最大の数にする。
-- **Attention を 4 bit に落とす。** 元の GGUF の 8 bit のままでは、GPU に置く部分だけで 8.6 GB になる。品質への影響は `QUALITY.md` にある。
-
-## 7. 確定した設計判断
-
-| 判断 | 決定 | 理由 |
+| Idea | Expected gain | Caution |
 |---|---|---|
-| CPU に行列演算をさせるか | **させる** | させないと単一で約 4 tok/s になる |
-| 内蔵 GPU を使うか | **使う** | 発熱が進んだときの 1 ステップが約 1 割短くなる(試作で実測)。NVIDIA GPU が主役である点は変わらず、なくても動く |
-| 高速モード | **やめる** | 品質が保てない。関連タスクも計画から外す |
-| 目標速度 | **単一の平均 20 tok/s** | ユーザーの決定(2026-12-22)。開始直後と発熱後の両方を測り、分けて示す |
-| Linux | **Windows の完成後に対応** | 使う環境は Windows で、懸念だった遅延も小さい |
-| 厳密モードの基準 | 公式の INT4 重み + INT8 活性値 | モデルがこの方式で学習されている。公式カードは精度低下を平均 2.0% としている |
+| Shorten the time the RTX 4060 works alone | 61 ms to about 45 ms | Merge the attention and normalization work. Untested |
+| Overlap command submission and embedding work with waiting | 17 ms to about 8 ms | Untested |
+| Use up to 7,424 MiB of VRAM and shrink the KV cache and ring buffer | About 0.4 GB less to read from RAM | No headroom if another app uses VRAM |
 
-Basalt 自体のライセンスは設計に影響しないため、公開前に決める。
+If all of them work, the cost model puts a step at about 207 ms when hot and 189 ms just after starting. One request would average **about 16–17 tok/s**, still short of 20. JSON and English explanations would reach about 20 tok/s.
 
-## 8. 検討して採用しなかった案
+RAM bandwidth and acceptance counts make up the rest of the gap. Better cooling or a different Windows power mode might raise the bandwidth, but even holding the initial bandwidth gives only about 17 tok/s.
 
-| 案 | 採用しない理由 |
+#### What the evaluation found (P2-19)
+
+The effects were measured in the engine itself. Only one new idea was adopted.
+
+| Idea | Measured effect | Decision |
+|---|---|---|
+| Copy the CPU's results to the GPU in one go before using them | At T = 12, a step went from 274 to 267 ms (3 alternating pairs). At T = 8, within normal variation | **Adopted** |
+| Shrink the VRAM headroom | About 222 ms with 4 resident layers and 190 ms with 10; about 5 ms per layer | Already in use. The headroom is 128 MiB, and nearly all of the budget the OS allows is used |
+| Submit the next GPU commands early, while waiting for the CPU | In an isolated test, about 70–190 µs less per layer from signal to result: 2–6 ms (1–3%) over 30 layers | Not adopted. The program stopped responding in a test that paused it for a few seconds, and the cause was not found |
+| Lossless compression of the weights | An upper bound, with 16% less to transfer and free decompression: 191 to 184 ms (3.4%) at T = 8, 268 to 247 ms (7.7%) at T = 16 | Not adopted. Even the upper bound is small at T = 8, the usual case for one request |
+
+One request averages 16.4 tok/s ([BASELINE.md](BASELINE.md)), close to the estimate above. The largest remaining loss in a step is the 33–42 ms the CPU waits for the RTX 4060.
+
+An average of 30 tok/s would take 6.0 tokens per step at 200 ms. Even T = 64 gives only 4.3, so better engineering alone cannot close that gap. On a 24 GB GPU, which fits the whole model (about 16 GB), RAM would no longer be the limit.
+
+## 5. Memory layout
+
+The official INT4 has one scale and one zero point per 256 weights. Q4_K in GGUF repeats the same values 8 times, which makes it 4.5 bits. A check of 320,000 blocks found the repetition in every one. `.dnst` drops the duplicates and stores the weights in **4.156 bits (7.6% less) without losing any information**. The minimum is the product of an f16 and a 6-bit integer, which one f16 cannot represent, so each group has 5 bytes of coefficients ([FORMAT.md](FORMAT.md)).
+
+| Location | Contents | Size |
+|---|---|---|
+| **VRAM** (7.58 GB in total) | Attention for all 52 layers | 2.28 GB |
+| | Output head (shared by the main model and the drafter) | 0.69 GB |
+| | DFlash-2 drafter | 1.54 GB |
+| | KV cache (16k context) and working memory | 0.44 GB |
+| | Ring buffer for transfers (2 FFN layers) | 0.41 GB |
+| | About 10–11 resident FFN layers | 2.21 GB |
+| **RAM, shared with the integrated GPU** | About 30 FFN layers computed by the CPU and the integrated GPU | About 6.4 GB |
+| **RAM, pinned for CUDA** | About 12 FFN layers sent to the RTX 4060 | About 2.5 GB (tested up to 16 layers and 3.4 GB, for T = 16) |
+| **RAM, ordinary** | Input embeddings, the drafter's candidate table | About 0.9 GB |
+
+- There are only 2 KV heads, and 39 of the 52 layers see only the last 2,048 tokens. Even at 16k, the KV cache needs only about 0.2 GB.
+- Only the streamed layers go directly into pinned memory, because copying through a staging buffer would use RAM bandwidth twice.
+- A few layers at the boundary between roles are stored so that either side can use them, which lets them change roles as the laptop heats up. The GPU and the CPU order weights differently, so only these layers are stored in both layouts.
+
+## 6. How one step runs
+
+```
+RTX 4060       : [draft][attn][resident FFN][attn]..........[attn][streamed FFN]...[output head][check]
+CPU            : ...........................[40% of FFN rows].......................[grammar mask]
+Integrated GPU : ...........................[60% of FFN rows].......................
+PCIe           : [====== keeps sending the next FFN layers to the ring buffer without a break ======]
+```
+
+### 6.1 Where FFN layers run
+
+Each FFN layer has one of three roles, spread evenly through the model:
+
+- **Resident**: stays in VRAM, computed by the RTX 4060. About 10–11 layers.
+- **Streamed**: sent over PCIe, computed by the RTX 4060. About 12 layers at T = 8.
+- **RAM side**: the CPU and the integrated GPU share the rows of a layer. About 30 layers.
+
+While a RAM-side layer is being computed, the next streamed layer is sent. This maximizes the time all three readers of RAM are active together.
+
+### 6.2 Sharing work between the CPU and the integrated GPU
+
+One layer is computed in this order:
+
+1. The gate and up rows are divided, and each side computes integer dot products. The integrated GPU writes its results to shared memory.
+2. The CPU does all of the activation function and the conversion to INT8, with coefficients per 256 elements.
+3. The down rows are divided, and the results go to the RTX 4060.
+
+The split is corrected using the difference in finishing times on the previous layer. In the prototype, the integrated GPU took about half the work when hot.
+
+CPU work is cut into small pieces that free threads pick up in order. **The engine moves on once every piece is done, without waiting for threads that join late.** When it waited for every thread, one slow start by the OS stretched a layer by 50–500 ms. Threads are not pinned to a single logical processor: on P-cores they may use both threads of the same physical core, and on E-cores any E-core.
+
+The integrated GPU runs through OpenCL, which comes with its driver, so nothing extra needs installing. PCs without one use only the CPU.
+
+### 6.3 The same result everywhere
+
+In the official INT4 scheme, activations are INT8 too, so a matrix product is a sum of integers. The CPU, the integrated GPU and the RTX 4060 all get the same value. Multiplying by the group coefficients and adding is floating-point, so its formula and order are fixed on every device.
+
+As a result, **the output stays bit-for-bit the same even if roles and shares change while running**. This was confirmed with a real model ([QUALITY.md](QUALITY.md)). Rebalancing for heat therefore never affects quality, and faults are easier to isolate. [NUMERICS.md](NUMERICS.md) has the rules for order and rounding. The prototype did not fix them, so tiny rounding differences grew during the conversion to INT8, and a different split changed a few predictions out of 160.
+
+### 6.4 Speculation
+
+- DFlash-2 produces 16 candidates for each of 15 positions at once. Using scores for how well neighboring candidates fit together, branches grow from the most likely ones to form a tree.
+- The number of tokens to check, T, is chosen at each step to maximize expected tokens ÷ expected time. In the engine the time jumps after T = 8, so most steps use about 8.
+- Candidate probabilities are higher than the actual accuracy (80% on average against 71%). Correcting them with a temperature of about 1.7 improved the tree slightly. The correction is updated from acceptance results while running.
+- When the same text keeps recurring in a conversation, n-gram candidates from earlier text are used as well.
+- To check, the engine first samples from the main model's distribution and advances if a candidate matches. The output distribution is the same as without speculation.
+
+### 6.5 Several requests
+
+Requests always share the same step, and so one read of the weights. Each gets fewer candidates, to keep the total T around 16.
+
+Long inputs are also cut into pieces that share steps. The cost model chooses their length so that other requests are not kept waiting too long.
+
+### 6.6 KV cache
+
+- All layers use blocks of 256 positions. The 13 global layers use Q8, the 39 local layers f16.
+- Local layers release blocks that fall outside the last 2,048 tokens. The first design was a circular buffer; blocks were chosen so that sharing and batching could work the same way for every layer.
+- A step does not write to the KV cache; only accepted tokens are written afterwards. Rejected candidates need no rollback.
+- Full blocks are shared with reference counts, and partly filled blocks are copied. Finished conversations stay for reuse until space runs out.
+- A request starts only when all the blocks it needs to finish can be reserved, so it never runs out partway.
+
+### 6.7 Constrained output
+
+A JSON Schema or tool format becomes one grammar describing the whole reply, processed by llguidance. Reasoning is unrestricted; only the reply and the tool arguments are constrained.
+
+- **Filter candidates.** Drafted candidates that break the grammar are removed before computation, and the probabilities are redistributed over the rest. The right answer is more likely to remain, and no work is wasted.
+- **One mask per node.** Every candidate to check has its own grammar state, so masks are built node by node along the tree. This happens after the work is submitted to the GPU, and the masks are delivered just before sampling.
+- **Roll the state back.** The grammar advances to try each candidate and then returns. Only confirmed tokens stay.
+- If constraint processing fails, only that request ends. Others in the same step continue.
+
+### 6.8 API server
+
+Inference runs on the main thread, and HTTP on others; only channels connect them. Turning tokens into text and building JSON happen on the HTTP side, so inference never waits for them. When a connection closes, its receiver is dropped, which signals the engine to cancel the request. See the [API guide](API.md) for usage.
+
+### 6.9 Adapting to heat
+
+The engine does not rely on measurements at startup alone. Each step updates the measured RAM-side bandwidth, PCIe bandwidth and serial time, and the number of layers to stream is chosen for the next step's T. The row split is corrected from the finishing times of each layer. Published speeds are sustained speeds when hot.
+
+- The best number of streamed layers depends on T: 3–9 at T = 1, 11 at T = 8, and 16 (the pinned-memory limit) at T = 14 and above.
+- At T = 8 and below, RAM bandwidth is the limit, and since transfers also read RAM, the RAM side slows down accordingly. The cost model expresses this as a coefficient: how many GB of RAM-side work are lost per GB sent.
+- Changing roles throws away two prefetched layers. So a change is made only once the time lost by not changing adds up to more than that cost (about 40 ms).
+
+### 6.10 Models with linear attention (Qwen3.8)
+
+In Qwen3.8 27B, 48 of the 64 layers use linear attention (Gated DeltaNet) and 16 use ordinary attention. FFN placement and speculation work the same as for other models. The differences:
+
+- **The state cannot return to an earlier length.** A KV cache goes back to a shorter length by dropping its end, but a linear attention state mixes together every token so far. A step does not change the state; it advances only after the accepted tokens are known. Nothing needs rolling back when speculation misses.
+- **A prefix can be reused only from a saved length.** Up to 8 copies of about 157 MB each are kept in RAM: 8 tokens before the end of an input, where it diverges from other inputs, and at the full length when a request ends.
+- **Each sequence needs a lot of VRAM.** On 8 GB, more simultaneous requests leave too little room for the drafter or for streaming. The server's default is the highest number that loses nothing compared with one request.
+- **Attention is reduced to 4-bit.** At the original GGUF's 8-bit, the part on the GPU alone would be 8.6 GB. [QUALITY.md](QUALITY.md) shows the effect.
+
+## 7. Settled decisions
+
+| Question | Decision | Reason |
+|---|---|---|
+| Matrix work on the CPU? | **Yes** | Without it, one request runs at about 4 tok/s |
+| Use the integrated GPU? | **Yes** | A step is about 10% shorter when hot (measured in the prototype). The NVIDIA GPU still leads, and the engine works without the integrated one |
+| Fast mode | **Dropped** | It cannot keep the quality. Its tasks are removed from the plan |
+| Speed goal | **20 tok/s on average for one request** | The project owner's decision (2026-12-22). Measured both just after starting and when hot, and reported separately |
+| Linux | **After the Windows version is finished** | Windows is the environment in use, and the delays feared there are small |
+| Baseline for strict mode | Official INT4 weights + INT8 activations | The model was trained with this scheme. The official model card puts the average accuracy loss at 2.0% |
+
+## 8. Ideas considered and rejected
+
+| Idea | Why not |
 |---|---|
-| 0 になる FFN 中間値を飛ばす(厳密) | 1 トークンでは 33% が 0 だが、8 トークンをまとめると 99% のニューロンが必要になる |
-| 小さい中間値を切り捨てる(高速モード) | 17% 減でパープレキシティ 19% 悪化、最有力トークンの一致率 85%。37% 減では約 2 倍に悪化。768 トークンでの測定 |
-| 前半の層で候補を絞り、後半を軽くする | 10〜34 層目の状態を使っても、候補を見分ける精度が上がらない(71.7% が 70.9〜71.8%) |
-| 前半の層を GPU、後半を CPU にまとめる | 往復を減らす案だったが、往復は 26 µs と短い。Attention の CPU 版が必要になる分だけ損になる |
-| 2 組のリクエストを交互に流す | 重みを 2 回読むことになり、同じステップに乗せるより遅い |
-| 重みの可逆圧縮を強める | 情報量は 3.48 bit で減らす余地はあるが、試算の効果は約 5%。展開処理も重くなるため後回しにする |
+| Skip FFN intermediate values that become 0 (exact) | 33% are 0 for one token, but computing 8 tokens together needs 99% of the neurons |
+| Drop small intermediate values (fast mode) | Dropping 17% makes perplexity 19% worse, and the top token matches 85% of the time. Dropping 37% makes it about twice as bad. Measured on 768 tokens |
+| Narrow down candidates in the early layers to lighten the later ones | Using states from layers 10–34 does not help tell candidates apart (71.7% became 70.9–71.8%) |
+| Put the first layers on the GPU and the rest on the CPU | Meant to reduce round trips, but those take only 26 µs. It would lose time by needing attention on the CPU |
+| Alternate between two groups of requests | The weights would be read twice, which is slower than sharing a step |
+| Stronger lossless compression of the weights | The information content is 3.48 bits, so there is room, but the estimated gain is about 5% and decompression adds work. Postponed |
 
-## 9. 残る確認事項
+## 9. What the prototype had to confirm
 
-試作で確かめ、ゲート G0 で続行を決める。
+The prototype checked these points before gate G0 decided whether to continue.
 
-| # | 確かめること | 状態 | 続行の目安 |
+| # | To confirm | Status | Needed to continue |
 |---|---|---|---|
-| H1 | 実際の重みで 4 者を同時に動かした 1 ステップの時間 | **未達。** T = 8 で開始直後 217 ms、発熱後 232〜240 ms | 発熱後、T = 8 で 220 ms 以下 |
-| H2 | CPU と GPU の往復時間 | 確認済み。負荷中の中央値 26 µs | 200 µs 以下 |
-| H3 | 発熱による低下 | **未達。** 9 分間の連続動作で約 1 割延びる。冷却台と電源モードの効果は未測定 | 10 分間の持続値で H1 を満たす |
-| H4 | ツリー検証で進むトークン数 | 達成。T = 8 で平均 3.31 | 平均 3.0 以上 |
-| H5 | 正解率が約 60% にとどまる原因 | 確認済み。測る位置の偏りで、不具合ではない | — |
-| H6 | 長い会話や多様な内容でのトークン数 | 達成。6 種類の平均 3.31。会話(2.59)と日本語(2.46)は 3.0 を下回る | T = 8 で平均 3.0 以上 |
+| H1 | Step time with real weights and all four parts running together | **Not met.** At T = 8, 217 ms just after starting and 232–240 ms when hot | 220 ms or less at T = 8 when hot |
+| H2 | CPU–GPU round-trip time | Confirmed. Median 26 µs under load | 200 µs or less |
+| H3 | Slowdown from heat | **Not met.** About 10% longer in 9 minutes of continuous load. Effects of a cooling pad and power modes not measured | H1 holds over 10 minutes |
+| H4 | Tokens advanced with tree checking | Met. 3.31 on average at T = 8 | 3.0 or more on average |
+| H5 | Why accuracy stays at about 60% | Confirmed. A bias in where it was measured, not a fault | — |
+| H6 | Tokens per step in long conversations and varied content | Met. 3.31 on average over 6 kinds. Conversation (2.59) and Japanese (2.46) are below 3.0 | 3.0 or more on average at T = 8 |
 
-H1 と H3 が外れたため、単一の平均 20 tok/s は届かない見込みになった。続行、方針変更、中止の判断はゲート G0(`PLAN.md` の P0-11)で行い、続行と決まった。
+With H1 and H3 missed, a 20 tok/s average for one request looked out of reach. Gate G0 (P0-11 in [PLAN.md](PLAN.md)) weighed continuing, changing course or stopping, and decided to continue.

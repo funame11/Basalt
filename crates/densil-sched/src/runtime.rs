@@ -1,0 +1,523 @@
+//! モデルを開き、配置を決め、計算エンジンを起動するまでの手順と、実行中の調整。
+
+use crate::pressure::{Level, Memory, Pressure};
+use crate::sched::{Config, Event, Request, Scheduler, Summary};
+use crate::timing::StepTimes;
+use crate::tuner::Tuner;
+use densil_core::{Error, ModelConfig, Result};
+use densil_engine::{
+    Backend, LayerTime, NONE, Native, NativeConfig, Output, Pick, Sampling, SeqView, Stats, Step,
+    Token,
+};
+use densil_format::dnst::Dnst;
+use densil_plan::layout::MAX_BATCH;
+use densil_plan::{Calibration, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, plan};
+use densil_text::chat::ChatTemplate;
+use densil_text::tokenizer::Tokenizer;
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// 1 つのリクエストの長さの上限。0 ならモデルの上限と 8192 の小さいほう。
+    pub context: u32,
+    /// 同時に進めるリクエストの数。
+    pub parallel: u32,
+    /// すべてのリクエストを合わせて KV に置くトークン数。0 なら自動。
+    pub kv_tokens: u32,
+    pub vram_limit: Option<u64>,
+    pub ram_limit: Option<u64>,
+    /// 転送する層数。`None` なら自動。
+    pub streamed: Option<u32>,
+    pub no_igpu: bool,
+    pub threads: u32,
+    /// ドラフターがあれば使う。
+    pub draft: bool,
+    /// 担当とメモリの使い方を、実行中に見直す。
+    pub adapt: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            context: 0,
+            parallel: 1,
+            kv_tokens: 0,
+            vram_limit: None,
+            ram_limit: None,
+            streamed: None,
+            no_igpu: false,
+            threads: 0,
+            draft: true,
+            adapt: true,
+        }
+    }
+}
+
+/// 起動の前に分かること。ここまでは GPU で何も確保しない。
+pub struct Prepared {
+    pub file: Dnst,
+    pub machine: Machine,
+    pub shape: Shape,
+    pub sizes: Sizes,
+    pub calibration: Calibration,
+    /// 係数がこの PC で測ったものか。
+    pub calibrated: bool,
+    pub plan: Plan,
+    options: Options,
+}
+
+impl Prepared {
+    pub fn new(path: &Path, o: &Options) -> Result<Self> {
+        Self::on(Machine::detect()?, path, o)
+    }
+
+    pub fn on(machine: Machine, path: &Path, o: &Options) -> Result<Self> {
+        let file = Dnst::open(path)?;
+        if machine.gpu.is_none() {
+            return Err(Error::unsupported("NVIDIA の GPU が見つかりません"));
+        }
+        let model = &file.index.model;
+        let context = match o.context {
+            0 => model.context.min(8192),
+            n => n,
+        };
+        // 使えないドラフターは外して、投機なしで続ける
+        let mut notes = Vec::new();
+        let draft = file.index.draft.as_ref().filter(|_| o.draft);
+        let draft = draft.filter(|d| match d.check(model) {
+            Ok(()) => true,
+            Err(e) => {
+                notes.push(format!("ドラフターを使わずに動かします({e})"));
+                false
+            }
+        });
+        let draft = draft.filter(|_| file.index.encodings().is_some());
+        if draft.is_none() && file.index.draft.is_some() && o.draft && notes.is_empty() {
+            notes.push(
+                "行列の形式がそろっていないモデルなので、ドラフターを使わずに動かします".into(),
+            );
+        }
+        if o.draft && file.index.draft.is_none() {
+            notes.push("このモデルにはドラフターがないため、使わずに動かします".into());
+        }
+        let config = draft.map(|d| &d.config);
+        let shape = Shape::new(model, config, context, o.parallel, o.kv_tokens)?;
+        let sizes = Sizes::new(&file.index, draft, shape);
+        let saved = Calibration::path(&name(model))
+            .and_then(|p| Calibration::load(&p, &key(&machine, o, model)));
+        let calibrated = saved.is_some();
+        let calibration = saved.unwrap_or_default();
+        let budget = machine.budget(Reserve::default(), o.vram_limit, o.ram_limit);
+        let each = if draft.is_some() { 8 } else { 1 };
+        let request = densil_plan::Request {
+            // 投機ありの単一は 8 前後、相乗りでは合計 16 前後になる(docs/DESIGN.md 6.4、6.5)
+            tokens: f64::from((each * o.parallel).min(16)),
+            // 入力と出力が同じ長さで、投機ありなら 1 ステップに 3 トークンほど進むと見込む
+            prefill: if draft.is_some() { 3.0 } else { 1.0 } / 64.0,
+            draft: draft.is_some(),
+            streamed: o.streamed,
+            ..Default::default()
+        };
+        let mut plan = plan(&sizes, budget, request, &calibration)?;
+        plan.notes.splice(0..0, notes);
+        // 外したドラフターの分は、KV と作業領域も小さくする
+        if !plan.draft && draft.is_some() {
+            let o = Options {
+                draft: false,
+                ..o.clone()
+            };
+            let notes = plan.notes;
+            let mut p = Self::on(machine, path, &o)?;
+            p.plan.notes = notes;
+            return Ok(p);
+        }
+        Ok(Self {
+            file,
+            machine,
+            shape,
+            sizes,
+            calibration,
+            calibrated,
+            plan,
+            options: o.clone(),
+        })
+    }
+
+    /// 読み込む重みのバイト数。
+    pub fn total_bytes(&self) -> u64 {
+        let i = &self.file.index;
+        let draft = i.draft.iter().filter(|_| self.plan.draft);
+        let all = i.tensors.iter().chain(draft.flat_map(|d| &d.tensors));
+        all.map(|t| t.blob.len).sum()
+    }
+
+    fn tuner(&self) -> Tuner {
+        let p = &self.plan;
+        let o = &self.options;
+        let fixed = o.streamed.is_some() || !o.adapt;
+        let fixed = fixed.then(|| p.count(Place::Streamed));
+        Tuner::new(&self.calibration, p, &self.sizes, fixed)
+    }
+
+    /// 重みを読み込み、計算できる状態にする。`progress` には読み込んだバイト数を渡す。
+    pub fn start(self, config: Config, progress: &mut dyn FnMut(u64)) -> Result<Runtime> {
+        let spec = self.file.tokenizer()?;
+        let tokenizer = Tokenizer::new(&spec)?;
+        let chat = match &spec.chat_template {
+            Some(t) => Some(ChatTemplate::new(t, tokenizer.bos_text())?),
+            None => None,
+        };
+        let (s, p) = (self.shape, &self.plan);
+        let native = NativeConfig {
+            context: s.context,
+            max_batch: MAX_BATCH.min(s.context),
+            max_picks: s.picks,
+            max_seqs: s.sequences,
+            global_blocks: s.global_blocks,
+            local_blocks: s.local_blocks,
+            threads: self.options.threads,
+            igpu: !self.options.no_igpu,
+            vram_budget: p.vram.total(),
+            pinned_budget: p.pinned_pool + p.ram.attn,
+            places: p.layers.iter().map(|&p| p as u32).collect(),
+            copies: p.copies(),
+            attn_streamed: p.attn_streamed.clone(),
+            draft: p.draft,
+            states: s.sequences,
+            saved_states: p.saved_states,
+        };
+        let engine = Native::load(&self.file, &native, progress)?;
+        let config = Config {
+            max_active: s.sequences as usize,
+            ..config
+        };
+        let tuner = self.tuner();
+        let times = StepTimes::new(tuner.predict(MAX_BATCH), 0.02);
+        let mut sched = Scheduler::new(&engine, config, times);
+        sched.tuner = Some(tuner);
+        let now = Instant::now();
+        Ok(Runtime {
+            pcie_peak: engine.info()?.pcie_peak,
+            adapt: Adapt {
+                start: now,
+                checked: now,
+                pressure: Pressure::default(),
+                log: Vec::new(),
+            },
+            probe: Box::new(|| {
+                let m = Machine::detect()?;
+                Ok((m.gpu.map_or(0, |g| g.vram_available), m.ram_available))
+            }),
+            engine,
+            sched,
+            tokenizer,
+            chat,
+            prepared: self,
+        })
+    }
+}
+
+/// 計算の量が同じモデルに、同じ名前を付ける。
+fn name(c: &ModelConfig) -> String {
+    format!("{}-{}x{}", c.arch, c.n_layer(), c.d_model)
+}
+
+/// 較正した値を使い回せる条件。
+fn key(m: &Machine, o: &Options, c: &ModelConfig) -> String {
+    let gpu = m.gpu.as_ref().map_or("", |g| &g.name);
+    format!(
+        "v5 / {} / {gpu} / threads {} / igpu {}",
+        name(c),
+        o.threads,
+        !o.no_igpu
+    )
+}
+
+/// 空きメモリ(VRAM、RAM)のバイト数を調べる関数。
+pub type Probe = Box<dyn FnMut() -> Result<(u64, u64)>>;
+
+/// 実行中の見直し。
+struct Adapt {
+    start: Instant,
+    checked: Instant,
+    pressure: Pressure,
+    log: Vec<String>,
+}
+
+pub struct Runtime {
+    pub engine: Native,
+    pub sched: Scheduler,
+    pub tokenizer: Tokenizer,
+    pub chat: Option<ChatTemplate>,
+    pub prepared: Prepared,
+    /// 単独で測った PCIe の転送速度(バイト/秒)。
+    pub pcie_peak: f64,
+    /// 差し替えると、メモリの逼迫を試せる。
+    pub probe: Probe,
+    adapt: Adapt,
+}
+
+/// ある T での、予測と実測。
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub tokens: u32,
+    pub predicted_s: f64,
+    /// 測ったステップの中央値、最小、最大。
+    pub measured_s: [f64; 3],
+}
+
+impl Runtime {
+    pub fn engine_stats(&self) -> Result<Stats> {
+        self.engine.stats()
+    }
+
+    /// 受け付けたリクエストを 1 ステップ進める。
+    pub fn step(&mut self) -> Result<Vec<Event>> {
+        if self.prepared.options.adapt {
+            self.watch_memory()?;
+        }
+        self.sched.step(&mut self.engine)
+    }
+
+    /// 1 つのリクエストを最後まで進める。`on_token` が Break を返せば取り消す。
+    pub fn generate(
+        &mut self,
+        r: Request,
+        on_token: &mut dyn FnMut(Output) -> ControlFlow<()>,
+    ) -> Result<Summary> {
+        let me = self.sched.submit(r)?;
+        let mut open = true;
+        loop {
+            for e in self.step()? {
+                match e {
+                    Event::Token { id, output } if id == me && open => {
+                        if on_token(output).is_break() {
+                            open = false;
+                            self.sched.canceller().cancel(me);
+                        }
+                    }
+                    Event::Done { id, summary } if id == me => return Ok(summary),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// 前回呼んでからの、担当と縮退の変更の記録。
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.adapt.log)
+    }
+
+    /// `layers` 層を VRAM から外した担当にする。0 で元に戻る。
+    pub fn evict(&mut self, layers: u32) -> Result<()> {
+        let Some(t) = &mut self.sched.tuner else {
+            return Ok(());
+        };
+        t.evict(layers);
+        let ids: Vec<u32> = t.places().iter().map(|&p| p as u32).collect();
+        let times = t.predict(MAX_BATCH);
+        self.engine.set_places(&ids)?;
+        self.sched.times.replace(times);
+        Ok(())
+    }
+
+    /// 空きメモリを 1 秒ごとに調べ、足りなければ段階的に縮小し、余裕が戻れば元に戻す。
+    pub fn watch_memory(&mut self) -> Result<()> {
+        if self.adapt.checked.elapsed().as_secs_f64() < 1.0 {
+            return Ok(());
+        }
+        self.adapt.checked = Instant::now();
+        let (vram, ram) = (self.probe)()?;
+        self.react(vram, ram)
+    }
+
+    /// 空きの量に応じて、縮退の段階を進めるか戻す。
+    fn react(&mut self, vram: u64, ram: u64) -> Result<()> {
+        const MIB: u64 = 1 << 20;
+        let layer = self.prepared.sizes.ffn_layer;
+        let evicted = self.sched.tuner.as_ref().map_or(0, Tuner::evicted);
+        let back = u64::from(evicted) * layer;
+        let state = if vram < 32 * MIB || ram < 512 * MIB {
+            Memory::Tight
+        } else if vram >= 64 * MIB + back && ram >= 1024 * MIB {
+            Memory::Ample
+        } else {
+            Memory::Fair
+        };
+        let changed = self
+            .adapt
+            .pressure
+            .update(self.adapt.start.elapsed(), state);
+        let level = self.adapt.pressure.level();
+        if let Some(l) = changed {
+            self.sched.set_level(l);
+            self.adapt.log.push(format!(
+                "メモリの空きが VRAM {} MiB、RAM {} MiB になり、縮退の段階を {l:?} に変更",
+                vram / MIB,
+                ram / MIB
+            ));
+        }
+        let plan = &self.prepared.plan;
+        let resident = plan.count(Place::Resident);
+        let want = match state {
+            // 不足が RAM だけなら、VRAM を空けても意味がない
+            Memory::Tight if level == Level::ShrinkVram && plan.backed && vram < 32 * MIB => {
+                (evicted + 1).min(resident)
+            }
+            _ if level < Level::ShrinkVram => 0,
+            _ => evicted,
+        };
+        if want != evicted {
+            if let Err(e) = self.evict(want) {
+                // 戻せるだけの空きがなかった。減らしたまま続ける
+                self.evict(evicted)?;
+                self.adapt.log.push(format!("VRAM の層を戻せません({e})"));
+            } else {
+                self.adapt.log.push(format!(
+                    "VRAM に常駐する層を {} から {} に変更",
+                    resident - evicted,
+                    resident - want
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 決まった内容の T トークンのステップを 1 回計算し、かかった秒数を返す。KV は変わらない。
+    pub fn time_once(&mut self, t: u32) -> Result<f64> {
+        let tokens: Vec<_> = (0..t)
+            .map(|i| Token {
+                id: 1000 + i * 37,
+                seq: 0,
+                parent: i.checked_sub(1).unwrap_or(NONE),
+            })
+            .collect();
+        let step = Step {
+            seqs: &[SeqView::default()],
+            tokens: &tokens,
+            picks: &[Pick {
+                token: t - 1,
+                mask: NONE,
+                sampling: Sampling::GREEDY,
+            }],
+            masks: 0,
+            logits: false,
+        };
+        if self.engine.limits().states > 0 {
+            self.engine.copy_states(&[[NONE, 0]])?;
+        }
+        let before = self.engine.stats()?.step_ns;
+        self.engine.run(&step)?;
+        Ok((self.engine.stats()?.step_ns - before) as f64 / 1e9)
+    }
+
+    /// `streamed` 層を転送する配置で、T トークンのステップを測る。
+    fn sample(&mut self, streamed: u32, t: u32) -> Result<Sample> {
+        let places = self.prepared.plan.rebalanced(streamed);
+        let ids: Vec<u32> = places.iter().map(|&p| p as u32).collect();
+        self.engine.set_places(&ids)?;
+        let (_, mut s) = self.time_step(t, 4)?;
+        let in_ram = places.iter().filter(|&&p| p == Place::Ram).count();
+        s.gpu_ffn = (places.len() - in_ram) as u32;
+        Ok(s)
+    }
+
+    /// T トークンのステップを `rounds` 回計算する。最初の 4 回は分担の調整に使い、結果に入れない。
+    pub fn time_step(&mut self, t: u32, rounds: u32) -> Result<(Vec<f64>, Sample)> {
+        for _ in 0..4 {
+            self.time_once(t)?;
+        }
+        let first = self.engine.stats()?;
+        let mut times = (0..rounds)
+            .map(|_| self.time_once(t))
+            .collect::<Result<Vec<_>>>()?;
+        times.sort_by(f64::total_cmp);
+        let last = self.engine.stats()?;
+        let p = &self.prepared.plan;
+        let gpu_ffn = p.layers.len() as u32 - p.count(Place::Ram);
+        Ok((times, sample(&last.since(&first), gpu_ffn)))
+    }
+
+    /// 転送が少ない配置と多い配置で時間を測り、係数を求めて保存する。
+    pub fn calibrate(&mut self) -> Result<Vec<Timing>> {
+        let most = self.prepared.plan.movable.iter().filter(|&&m| m).count() as u32;
+        let layer = self.prepared.sizes.ffn_layer as f64;
+        let mut samples = Vec::new();
+        // CPU は 8 トークン、GPU は 16 トークンずつ計算するので、時間は T に対して段になる
+        for t in [1, 4, 8, 9, 10, 11, 16, 17, 24, 25, 32, 33, 64] {
+            let few = self.sample(2.min(most), t)?;
+            // 転送が律速にならない範囲で、最も多くする
+            let step = few.step_s / few.steps as f64;
+            let pcie = few.copy_bytes as f64 / few.copy_s.max(1e-9);
+            let many = (0.75 * step * pcie / layer) as u32;
+            samples.push((f64::from(t), [few, self.sample(many.min(most), t)?]));
+        }
+        let start: Vec<u32> = self
+            .prepared
+            .plan
+            .layers
+            .iter()
+            .map(|&p| p as u32)
+            .collect();
+        self.engine.set_places(&start)?;
+        let p = &self.prepared;
+        let c = Calibration::measured(
+            key(&p.machine, &p.options, &p.file.index.model),
+            &samples,
+            &p.calibration,
+        )?;
+        if let Some(path) = Calibration::path(&name(&p.file.index.model)) {
+            c.save(&path)?;
+        }
+        self.prepared.calibration = c;
+        self.prepared.calibrated = true;
+        self.verify(&[1, 8, 64])
+    }
+
+    /// 予測と実測を比べる。
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<Timing>> {
+        let predicted = self.predicted()?;
+        let mut v = Vec::new();
+        for &t in tokens {
+            let (m, _) = self.time_step(t, 9)?;
+            v.push(Timing {
+                tokens: t,
+                predicted_s: predicted[t as usize - 1],
+                measured_s: [m[m.len() / 2], m[0], m[m.len() - 1]],
+            });
+        }
+        Ok(v)
+    }
+
+    /// 起動時の配置のまま動かすときの、T = 1 から順の予測。
+    fn predicted(&self) -> Result<Vec<f64>> {
+        let (p, s) = (&self.prepared.plan, &self.prepared.sizes);
+        let count = |x| u64::from(p.count(x));
+        let ram = count(Place::Ram) * s.ffn_layer;
+        let sent = count(Place::Streamed) * s.ffn_layer + p.ram.attn;
+        let gpu = p.layers.len() as u32 - p.count(Place::Ram);
+        let c = &self.prepared.calibration;
+        (1..=MAX_BATCH)
+            .map(|t| Ok(c.predict(ram, sent, gpu, t.into())?.step_s))
+            .collect()
+    }
+
+    pub fn timeline(&self) -> Result<Vec<LayerTime>> {
+        self.engine.timeline()
+    }
+}
+
+fn sample(s: &Stats, gpu_ffn: u32) -> Sample {
+    let sec = |ns: u64| ns as f64 / 1e9;
+    Sample {
+        steps: s.steps,
+        step_s: sec(s.step_ns),
+        ram_s: sec(s.ram_ns),
+        ram_bytes: s.ram_bytes,
+        copy_s: sec(s.copy_ns),
+        copy_bytes: s.copy_bytes,
+        gpu_ffn,
+    }
+}

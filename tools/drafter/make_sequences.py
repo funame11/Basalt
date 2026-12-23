@@ -29,7 +29,7 @@ def a(text):
 
 def tasks():
     design = (ROOT / "docs" / "DESIGN.md").read_text(encoding="utf-8")
-    code = (ROOT / "crates" / "basalt-plan" / "src" / "cost.rs").read_text(encoding="utf-8").split("#[cfg(test)]")[0]
+    code = (ROOT / "crates" / "densil-plan" / "src" / "cost.rs").read_text(encoding="utf-8").split("#[cfg(test)]")[0]
     trip = [u("来月、友人と3人で金沢に2泊3日で行きます。どこを回るのがよいですか?"),
             a("1日目は兼六園と金沢城公園、2日目は近江町市場と21世紀美術館、3日目はひがし茶屋街がおすすめです。移動は周遊バスが便利です。"),
             u("1人は足が悪いので、あまり歩けません。"),

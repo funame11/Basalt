@@ -1,55 +1,57 @@
-# モデルを選ぶ
+<sub><b>English</b> · <a href="ja/MODELS.md">日本語</a></sub>
 
-| こう使いたい | 選ぶもの |
+# Choose a model
+
+| If you want | Use |
 |---|---|
-| 迷っている、日本語やツールを使う | `basalt launch qwen3.8` |
-| 速さを優先する | `basalt launch muse` |
-| 手元の GGUF を使う | [ほかの GGUF](#ほかの-gguf) |
+| A safe default, Japanese, or tools | `densil launch qwen3.8` |
+| Speed first | `densil launch muse` |
+| A GGUF you already have | [Other GGUF files](#other-gguf-files) |
 
-## 一覧にあるモデル
+## Built-in models
 
-`basalt launch` が、取得、検査、変換まで行います。どちらも、VRAM 8 GB と RAM 32 GB の PC で動くことを確かめました。
+`densil launch` downloads, checks and converts these for you. Both have been confirmed to work on a PC with 8 GB of VRAM and 32 GB of RAM.
 
 | | Qwen3.8 27B | Muse Glimmer 1.5 30B |
 |---|---|---|
-| 指定 | `qwen3.8` | `muse` |
-| 取得する大きさ | 21.5 GB | 17.6 GB |
-| 変換後の大きさ | 16.8 GB | 16.2 GB |
-| 重みの精度 | 4 bit(出力ヘッドは 6 bit) | 4 bit |
-| 投機(DFlash-2) | あり | あり |
-| 同時に進めるリクエスト(既定) | 1 件 | 4 件まで |
-| 推論の強さ | `none`、`low`、`medium`、`xhigh` | `low`、`medium`、`high`、`xhigh` |
-| ツール呼び出し、JSON Schema | あり | あり |
-| 画像の入力 | なし | なし |
-| 速さ(単一、平均) | 13.8 tok/s | 16.4 tok/s |
-| 配布元 | [ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) | [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
+| Name to use | `qwen3.8` | `muse` |
+| Download | 21.5 GB | 17.6 GB |
+| Size after conversion | 16.8 GB | 16.2 GB |
+| Weight precision | 4-bit (6-bit output head) | 4-bit |
+| Speculative decoding (DFlash-2) | Yes | Yes |
+| Requests at once (default) | 1 | Up to 4 |
+| Reasoning effort | `none`, `low`, `medium`, `xhigh` | `low`, `medium`, `high`, `xhigh` |
+| Tool calls, JSON Schema | Yes | Yes |
+| Image input | No | No |
+| Speed (one request, average) | 13.8 tok/s | 16.4 tok/s |
+| Publisher | [ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) | [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
 
-モデルには、それぞれの配布元の利用条件が適用されます。
+Each model comes under its publisher's own terms.
 
-### Qwen3.8 の精度
+### Qwen3.8 precision
 
-配布されている GGUF は、FFN が 4 bit、Attention と出力ヘッドが 8 bit です。そのままでは 8 GB の VRAM に載らないため、変換のときに Attention を 4 bit、出力ヘッドを 6 bit に落とします。元の GGUF と最も確率の高いトークンが一致した割合は 96.7 % で、llama.cpp を同じ精度にした場合(96.1 %)と同じくらいです([測定](QUALITY.md#qwen38-27b))。
+The published GGUF stores the FFN in 4-bit, but attention and the output head in 8-bit. That does not fit in 8 GB of VRAM, so Densil converts attention to 4-bit and the output head to 6-bit. The most likely token still matches the original GGUF 96.7% of the time, about the same as llama.cpp at the same precision (96.1%). [Measurements](QUALITY.md#qwen38-27b)
 
-### 同時に進める数
+### Requests at once
 
-API サーバーは、速さを保てる範囲で同時数を決めます。Qwen3.8 はリクエストごとに使う VRAM が多く、8 GB では 1 件です。残りは順番を待ちます。`basalt serve <モデル.dnst> --parallel 4` のように指定すると、投機に使うドラフターが VRAM に載らなくなることがあります。
+The API server picks the highest number of simultaneous requests that costs no speed. Qwen3.8 needs a lot of VRAM per request, so on 8 GB that number is 1, and other requests wait their turn. You can raise it with, for example, `densil serve <model.dnst> --parallel 4`, but the drafter may then no longer fit in VRAM.
 
-### 会話の続き
+### Continuing a conversation
 
-どちらのモデルも、同じ書き出しの 2 回目からは、読み終えた部分を使い回します。Qwen3.8 は、途中の好きな位置には戻れない仕組み(線形 Attention)を含むため、使い回せる位置が限られます。控えは 8 か所までで、RAM を約 1.2 GB 使います。
+With both models, Densil reuses what it has already read when a new request starts with the same text. Qwen3.8 contains linear attention, which cannot return to an arbitrary earlier position, so it can resume only from saved points. Densil keeps up to 8 of them, using about 1.2 GB of RAM.
 
-## ほかの GGUF
+## Other GGUF files
 
 ```powershell
-basalt convert <本体.gguf> --draft <ドラフター.gguf> -o <名前>.dnst
-basalt doctor <名前>.dnst     # この PC で動くかと、置き場所の計画
+densil convert <model.gguf> --draft <drafter.gguf> -o <name>.dnst
+densil doctor <name>.dnst     # will it run on this PC, and where will the weights go?
 ```
 
-| 種類 | 状態 |
+| Kind | Status |
 |---|---|
-| Qwen3.5〜3.8 の Dense モデル、Q4_K 以上 | 動きます。確かめたのは Qwen3.8 27B だけです |
-| Muse Glimmer 1.5 の INT4 | 動きます |
-| Llama 系、Qwen3(Q4_K か Q6_K) | **すべて VRAM に載る場合だけ。実物では未検証。** 投機はなし |
-| MoE、画像や音声の入力、4 bit 未満の量子化 | 対応していません |
+| Qwen3.5–3.8 dense models, Q4_K or higher | Supported. Only Qwen3.8 27B has been tested |
+| Muse Glimmer 1.5 INT4 | Supported |
+| Llama family and Qwen3 (Q4_K or Q6_K) | **Only if the whole model fits in VRAM. Not tested with real models.** No speculative decoding |
+| MoE, image or audio input, quantization below 4-bit | Not supported |
 
-`--draft` には、そのモデル用に作られた DFlash-2 のドラフターを指定します。別のモデルのものは使えません。
+`--draft` takes a DFlash-2 drafter made for that exact model. A drafter for another model will not work.

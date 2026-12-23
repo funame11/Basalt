@@ -9,13 +9,13 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
-basalt-core = { path = "crates/basalt-core" }
-basalt-format = { path = "crates/basalt-format" }
-basalt-plan = { path = "crates/basalt-plan" }
-basalt-engine = { path = "crates/basalt-engine" }
-basalt-sched = { path = "crates/basalt-sched" }
-basalt-text = { path = "crates/basalt-text" }
-basalt-server = { path = "crates/basalt-server" }
+densil-core = { path = "crates/densil-core" }
+densil-format = { path = "crates/densil-format" }
+densil-plan = { path = "crates/densil-plan" }
+densil-engine = { path = "crates/densil-engine" }
+densil-sched = { path = "crates/densil-sched" }
+densil-text = { path = "crates/densil-text" }
+densil-server = { path = "crates/densil-server" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4.6", features = ["derive"] }
 blake3 = { version = "1.8", features = ["rayon"] }

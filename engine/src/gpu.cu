@@ -25,12 +25,12 @@
 #include <immintrin.h>
 #include <type_traits>
 
-namespace basalt {
+namespace densil {
 namespace {
 
 void check(cudaError_t e, const char* what) {
   if (e == cudaSuccess) return;
-  const auto s = e == cudaErrorMemoryAllocation ? BASALT_NO_MEMORY : BASALT_DEVICE;
+  const auto s = e == cudaErrorMemoryAllocation ? DENSIL_NO_MEMORY : DENSIL_DEVICE;
   fail(s, std::string(what) + ": " + cudaGetErrorString(e));
 }
 #define CK(x) check((x), #x)
@@ -388,7 +388,7 @@ __global__ void k_kv_store(KvArgs c, size_t layer_rows, const TokenRef* token, c
   const int d = threadIdx.x, i = blockIdx.x % n, h = blockIdx.x / n % c.kv_heads, l = blockIdx.x / n / c.kv_heads;
   const int p = token[i].pos;
   const uint32_t b = table[size_t(token[i].seq) * stride + p / KV_BLOCK];
-  if (b == BASALT_NONE) return;
+  if (b == DENSIL_NONE) return;
   const size_t from = (size_t(l) * c.kv_heads + h) * MAX_BATCH + src[i], to = l * layer_rows + (size_t(b) * c.kv_heads + h) * KV_BLOCK + p % KV_BLOCK;
   using E = std::conditional_t<Q8, int, int2>;  // 1 スレッドが 4 要素
   reinterpret_cast<E*>(c.k + to * HD * (Q8 ? 1 : 2))[d] = reinterpret_cast<const E*>(c.tk + from * HD * (Q8 ? 1 : 2))[d];
@@ -805,7 +805,7 @@ struct Pick {
 constexpr int SEG = 64;
 __device__ unsigned long long fixed(float x) { return static_cast<unsigned long long>(double(expf(x)) * 1099511627776.0); }
 __device__ bool allowed(const uint32_t* mask, int i) { return !mask || (mask[i / 32] >> (i % 32) & 1); }
-__device__ const uint32_t* mask_of(const uint32_t* masks, const Draw* d, int V) { return d->mask == BASALT_NONE ? nullptr : masks + size_t(d->mask) * (V / 32); }
+__device__ const uint32_t* mask_of(const uint32_t* masks, const Draw* d, int V) { return d->mask == DENSIL_NONE ? nullptr : masks + size_t(d->mask) * (V / 32); }
 
 __global__ void k_top_segment(const float* logits, int V, int k, const uint32_t* masks, const Draw* draws, Key* out) {
   __shared__ float v[TOP_SEG];
@@ -876,7 +876,7 @@ __global__ void k_sum(const float* logits, int V, Pick* p) {
   for (int i = r0 + threadIdx.x; i < r1; i += blockDim.x) s += fixed(logits[size_t(o) * V + i] - p[o].top);
   atomicAdd(&p[o].sum, s);
 }
-__global__ void k_emit(const float* logits, int V, const Pick* p, const int* token, basalt_output* out) {
+__global__ void k_emit(const float* logits, int V, const Pick* p, const int* token, densil_output* out) {
   const int o = blockIdx.x, id = token[o];
   out[o].token = uint32_t(id);
   out[o].logprob = id < 0 ? 0.f : float(double(logits[size_t(o) * V + id]) - p[o].top - log(double(p[o].sum) / 1099511627776.0));
@@ -929,7 +929,7 @@ __global__ void k_set(int* p, int v) { *p = v; }
 __global__ void k_choose(const Key* keys, int K, const Pick* p, const Draw* draws, int* token) {
   const int o = blockIdx.x;
   const Draw d = draws[o];
-  const basalt_sampling s = d.sampling;
+  const densil_sampling s = d.sampling;
   token[o] = p[o].id;
   if (s.temperature == 0 || p[o].id < 0 || !s.top_k || s.top_k > TOP_MAX) return;
   float key[TOP_MAX];
@@ -1028,10 +1028,10 @@ constexpr size_t STAGE = 16 << 20;
 Gpu::Gpu() : d(new Impl) {
   int n = 0;
   if (const auto e = cudaGetDeviceCount(&n); e != cudaSuccess || !n)
-    fail(BASALT_UNSUPPORTED, std::string("CUDA に対応した NVIDIA GPU が見つかりません(") + cudaGetErrorString(e) + ")");
+    fail(DENSIL_UNSUPPORTED, std::string("CUDA に対応した NVIDIA GPU が見つかりません(") + cudaGetErrorString(e) + ")");
   cudaDeviceProp p;
   CK(cudaGetDeviceProperties(&p, 0));
-  if (p.major < 7) fail(BASALT_UNSUPPORTED, std::string(p.name) + " は対応していません(RTX 20 シリーズ以降が必要です)");
+  if (p.major < 7) fail(DENSIL_UNSUPPORTED, std::string(p.name) + " は対応していません(RTX 20 シリーズ以降が必要です)");
   d->dev = {p.name, p.totalGlobalMem};
   CK(cudaSetDevice(0));
   CK(cudaStreamCreate(&d->s));
@@ -1069,9 +1069,9 @@ size_t Gpu::commit(size_t budget) {
   size_t total = 0;
   for (const Want& w : wants_) total += pages(w.n);
   if (total > budget)
-    fail(BASALT_NO_MEMORY, "VRAM の予算を超えます(必要 " + std::to_string(total >> 20) + " MiB、予算 " + std::to_string(budget >> 20) + " MiB)");
+    fail(DENSIL_NO_MEMORY, "VRAM の予算を超えます(必要 " + std::to_string(total >> 20) + " MiB、予算 " + std::to_string(budget >> 20) + " MiB)");
   if (const auto e = cudaMalloc(&d->arena, total); e != cudaSuccess)
-    fail(BASALT_NO_MEMORY, "VRAM を " + std::to_string(total >> 20) + " MiB 確保できません(" + cudaGetErrorString(e) + ")");
+    fail(DENSIL_NO_MEMORY, "VRAM を " + std::to_string(total >> 20) + " MiB 確保できません(" + cudaGetErrorString(e) + ")");
   uint8_t* p = d->arena;
   for (const Want& w : wants_) *w.p = p, p += pages(w.n);
   wants_.clear();
@@ -1079,7 +1079,7 @@ size_t Gpu::commit(size_t budget) {
 }
 uint8_t* Gpu::alloc(size_t n) {
   uint8_t* p;
-  if (const auto e = cudaMalloc(&p, pages(n)); e != cudaSuccess) fail(BASALT_NO_MEMORY, "VRAM を " + std::to_string(n >> 20) + " MiB 確保できません(" + cudaGetErrorString(e) + ")");
+  if (const auto e = cudaMalloc(&p, pages(n)); e != cudaSuccess) fail(DENSIL_NO_MEMORY, "VRAM を " + std::to_string(n >> 20) + " MiB 確保できません(" + cudaGetErrorString(e) + ")");
   d->single.push_back(p);
   return p;
 }
@@ -1090,9 +1090,9 @@ void Gpu::free(uint8_t* p) {
 }
 uint8_t* Gpu::pinned(size_t n, size_t budget) {
   if (pinned_used_ + n > budget)
-    fail(BASALT_NO_MEMORY, "固定メモリの上限を超えます(必要 " + std::to_string((pinned_used_ + n) >> 20) + " MiB、上限 " + std::to_string(budget >> 20) + " MiB)");
+    fail(DENSIL_NO_MEMORY, "固定メモリの上限を超えます(必要 " + std::to_string((pinned_used_ + n) >> 20) + " MiB、上限 " + std::to_string(budget >> 20) + " MiB)");
   uint8_t* p;
-  if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) fail(BASALT_NO_MEMORY, "固定メモリを " + std::to_string(n >> 20) + " MiB 確保できません");
+  if (cudaHostAlloc(&p, n, cudaHostAllocDefault) != cudaSuccess) fail(DENSIL_NO_MEMORY, "固定メモリを " + std::to_string(n >> 20) + " MiB 確保できません");
   d->pinned.push_back(p);
   pinned_used_ += n;
   return p;
@@ -1296,7 +1296,7 @@ void Gpu::convolve(const float* x, const float* dynamic, const float* base, int 
 size_t Gpu::top_k_bytes(int O, int k) { return size_t(O) * (TOP_SEG + k) * sizeof(Key); }
 void Gpu::top_k(const float* logits, int V, int O, int k, uint8_t* work, uint32_t* ids, float* values) {
   const int S = top_segments(V);
-  if (k > TOP_MAX || S * k > TOP_SEG) fail(BASALT_UNSUPPORTED, "候補の数");
+  if (k > TOP_MAX || S * k > TOP_SEG) fail(DENSIL_UNSUPPORTED, "候補の数");
   auto* keys = reinterpret_cast<Key*>(work);
   auto* top = keys + size_t(O) * TOP_SEG;
   k_top_segment<<<O * S, 256, 0, d->s>>>(logits, V, k, nullptr, nullptr, keys);
@@ -1344,7 +1344,7 @@ struct Work {
 }  // namespace
 size_t Gpu::sampler_bytes(int V, int O) { return Work(nullptr, V, O).total; }
 
-void Gpu::sample(const Head& h, const float* logits, uint8_t* work, basalt_output* out) {
+void Gpu::sample(const Head& h, const float* logits, uint8_t* work, densil_output* out) {
   const int V = h.vocab, O = h.outputs, S = top_segments(V);
   auto s = d->s;
   Work k(work, V, O);
@@ -1353,7 +1353,7 @@ void Gpu::sample(const Head& h, const float* logits, uint8_t* work, basalt_outpu
   k_sum<<<O * SEG, 256, 0, s>>>(logits, V, k.pick);
   // 候補が少ない抽選は、語彙全体を整列せずに済ませる
   int few = 0;
-  const auto is_few = [&](const basalt_sampling& p) { return p.top_k && p.top_k <= TOP_MAX && int(p.top_k) * S <= TOP_SEG; };
+  const auto is_few = [&](const densil_sampling& p) { return p.top_k && p.top_k <= TOP_MAX && int(p.top_k) * S <= TOP_SEG; };
   for (int o = 0; o < O; ++o)
     if (const auto& p = h.draws.host[o].sampling; p.temperature != 0 && is_few(p)) few = std::max(few, int(p.top_k));
   if (few) {
@@ -1372,7 +1372,7 @@ void Gpu::sample(const Head& h, const float* logits, uint8_t* work, basalt_outpu
       size_t n = k.tmp_bytes;
       CK(cub::DeviceScan::InclusiveSum(k.tmp, n, k.w, k.cum, V, s));
     };
-    k_keys<<<128, 256, 0, s>>>(l, V, w.mask == BASALT_NONE ? nullptr : h.masks + size_t(w.mask) * (V / 32), k.key[0], k.ids[0]);
+    k_keys<<<128, 256, 0, s>>>(l, V, w.mask == DENSIL_NONE ? nullptr : h.masks + size_t(w.mask) * (V / 32), k.key[0], k.ids[0]);
     k_set<<<1, 1, 0, s>>>(k.n, p.top_k ? int(std::min<uint32_t>(p.top_k, V)) : V);
     size_t n = k.tmp_bytes;
     CK(cub::DeviceRadixSort::SortPairsDescending(k.tmp, n, k.key[0], k.key[1], k.ids[0], k.ids[1], V, 0, 32, s));
@@ -1401,7 +1401,7 @@ void Gpu::wait() {
     if (n % (1 << 20)) continue;  // 応答がなければ、GPU 側のエラーを確かめる
     const auto e = cudaStreamQuery(d->s);
     if (e != cudaErrorNotReady) CK(e);
-    if (ns(t, Clock::now()) > 30'000'000'000ull) fail(BASALT_DEVICE, "GPU が 30 秒間応答しません");
+    if (ns(t, Clock::now()) > 30'000'000'000ull) fail(DENSIL_DEVICE, "GPU が 30 秒間応答しません");
   }
   std::atomic_thread_fence(std::memory_order_acquire);
 }
@@ -1443,4 +1443,4 @@ void Gpu::stream_release() {
 }
 void Gpu::take_copied(uint64_t& t, uint64_t& b) { d->copy.take(t, b); }
 
-}  // namespace basalt
+}  // namespace densil

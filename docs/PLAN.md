@@ -1,558 +1,562 @@
-# Basalt 開発計画
+<sub><b>English</b> · <a href="ja/PLAN.md">日本語</a></sub>
 
-- 対象仕様: 「Dense LLM 専用高速推論エンジン 仕様書」v2.4.0(以下「仕様」。§ は仕様の節番号)
-- 作成日: 2026-12-22
-- 更新日: 2026-12-23(Qwen3.8 27B を対象に加え、導入を簡単にする。Linux と 8 時間の試験は保留)
-- 設計: `DESIGN.md`
-- 状態: ゲート G2 は続行と決まり、Phase 3 を進めている。完了状況は 5 章のチェックを参照
+# Densil development plan
 
-## 1. 最初に読むこと
+- Specification: "High-speed inference engine for dense LLMs" v2.4.0 (below, "the specification"; § refers to its sections)
+- Written: 2026-12-22
+- Updated: 2026-12-23 (renamed from Basalt to Densil, MIT license chosen, documentation moved to English with a Japanese version)
+- Design: [DESIGN.md](DESIGN.md)
+- Status: gate G2 decided to continue, and Phase 3 is under way. The checkboxes in section 5 show what is done
 
-### 1.1 目標と見込み
+"The owner" is the project owner, who makes the decisions marked as such.
 
-対象は Muse Glimmer 1.5 30B(テキスト専用、公式 INT4)と DFlash-2、目標は単一リクエストの平均で 20 tok/s である。この PC での実測は次のとおり。条件と、負けている点は `BASELINE.md` にある。
+## 1. Read this first
 
-| 条件(投機あり) | llama.cpp | Basalt | 実装前の予測 |
+### 1.1 Goal and outlook
+
+The target is Muse Glimmer 1.5 30B (text only, official INT4) with DFlash-2, at 20 tok/s on average for one request. This is what the PC measured; [BASELINE.md](BASELINE.md) has the conditions and the cases where Densil loses.
+
+| Condition (with speculation) | llama.cpp | Densil | Predicted before building |
 |---|---|---|---|
-| 単一リクエスト、平均 | 4.8 tok/s | **16.4 tok/s** | 約 14〜15 |
-| 単一リクエスト、JSON | 5.8 tok/s | 約 21 tok/s | 約 17〜19 |
-| 4 並列、入力処理を含む合計 | 6.3 tok/s | 12.1 tok/s | — |
-| 8 並列、入力処理を含む合計(両方とも投機なし) | 7.0 tok/s | 13.9 tok/s | — |
+| One request, average | 4.8 tok/s | **16.4 tok/s** | About 14–15 |
+| One request, JSON | 5.8 tok/s | About 21 tok/s | About 17–19 |
+| 4 requests, total with input | 6.3 tok/s | 12.1 tok/s | — |
+| 8 requests, total with input (both without speculation) | 7.0 tok/s | 13.9 tok/s | — |
 
-- **単一の平均 20 tok/s には届いていない。** 残る対策の効果も測ったが、上限でも数 % だった(`DESIGN.md` 4.1)。
-- 仕様どおりに PCIe 転送だけで動かすと約 4 tok/s で、llama.cpp を下回る。**CPU と内蔵 GPU にも FFN を計算させることが、この設計の前提になる**(仕様 §4.2 の変更)。
-- 質問 4 種類、各 48〜96 トークンの測定である。同じ質問を 128 トークンまで生成すると、平均は 13.9〜14.5 tok/s になる。
+- **The 20 tok/s average for one request has not been reached.** The remaining ideas were measured too, and gain a few percent at best ([DESIGN.md](DESIGN.md), section 4.1).
+- Running as the specification says, with PCIe transfers alone, gives about 4 tok/s, slower than llama.cpp. **This design depends on the CPU and the integrated GPU computing FFN layers too** (a change from §4.2 of the specification).
+- These are measurements of 4 kinds of prompts at 48–96 tokens each. For the same prompts at 128 tokens, the average is 13.9–14.5 tok/s.
 
-### 1.2 比較対象の llama.cpp
+### 1.2 The llama.cpp used for comparison
 
-- 手元の b13525 は DFlash-2 に対応し、`--n-cpu-ffn` で Dense モデルの FFN だけを CPU に置ける。
-- 調整後の最良値は、単一が 4.6 tok/s、4 並列の生成速度の合計が 9.3 tok/s。条件と設定は `BASELINE.md` にある。
-- 公平な比較のため、**調整した最良の設定**を基準値とする。
+- The local b13525 supports DFlash-2, and `--n-cpu-ffn` can put only the FFN of a dense model on the CPU.
+- Its best tuned values are 4.6 tok/s for one request and 9.3 tok/s of total generation for 4. [BASELINE.md](BASELINE.md) has the conditions and settings.
+- To be fair, the baseline is **the best tuned setting**.
 
-### 1.3 判断の状態
+### 1.3 Decisions
 
-Q3、Q4、Q6、Q7 はユーザーから一任され、2026-12-22 に確定した。理由は `DESIGN.md` の 7 章にある。
+The owner delegated Q3, Q4, Q6 and Q7, which were settled on 2026-12-22. Section 7 of [DESIGN.md](DESIGN.md) gives the reasons.
 
-| # | 内容 | 状態 |
+| # | Question | Status |
 |---|---|---|
-| Q1 | CUDA Toolkit 13.5(ドライバなし)、CMake、Ninja の導入 | 完了。ドライバは 621.47 のまま |
-| Q2 | 比較用の llama.cpp とモデル | 解決済み。`C:\MyFolder\AI\llama-cpp\` の既存ファイルを使い、新規には取得しない |
-| Q3 | Linux 対応 | 確定。Windows の完成後に行う(P3-19) |
-| Q4 | CPU でも FFN を計算する方針への変更 | 確定。変更する。内蔵 GPU も使う |
-| Q5 | Basalt 自体のライセンス | 未定。公開前にユーザーが決める |
-| Q6 | 高速モード(動的スパース) | 確定。やめる。関連タスクは削除した |
-| Q7 | 目標速度 | 確定。20 tok/s 出れば当面は十分とユーザーが決定。単一リクエストの平均と解釈する |
+| Q1 | Install CUDA Toolkit 13.5 (without its driver), CMake and Ninja | Done. The driver is still 621.47 |
+| Q2 | llama.cpp and models for comparison | Settled. Use the existing files in `C:\MyFolder\AI\llama-cpp\`; download nothing new |
+| Q3 | Linux support | Settled. After the Windows version is finished (P3-19) |
+| Q4 | Let the CPU compute FFN layers too | Settled. Yes, and the integrated GPU as well |
+| Q5 | Densil's own license | Settled. MIT, chosen by the owner (2026-12-23) |
+| Q6 | Fast mode (dynamic sparsity) | Settled. Dropped, and its tasks deleted |
+| Q7 | Speed goal | Settled. The owner decided that 20 tok/s is enough for now. Taken to mean the average for one request |
 
-## 2. 技術スタック
+## 2. Technology
 
-バージョンは 2026-12-22 時点の安定版。P0-02 と P0-03 でロックファイルに固定する。
+Versions are the stable ones as of 2026-12-22. P0-02 and P0-03 pin them in lock files.
 
-### 2.1 言語とビルド
+### 2.1 Languages and builds
 
-| 用途 | 採用 | 理由 |
+| Purpose | Choice | Reason |
 |---|---|---|
-| 制御・I/O 層 | Rust 1.99.1(edition 2024) | 仕様の指定。導入済み。所有権により、キャンセルや KV 解放の漏れをコンパイル時に減らせる |
-| 実行・計算層 | C++20 + CUDA 13.5 | 仕様の指定。CUDA 13.5 は VS 2026(MSVC 195x)と C++20 を正式にサポートし、導入済みの MSVC 14.51 をそのまま使える。ドライバ 621.47 も 13.5 に対応 |
-| C++ ビルド | CMake 4.5 + Ninja 1.13 | CUDA を言語として扱え、Windows と Linux で同じ定義を使える |
-| 補助スクリプト | Python 3.12 + uv | 参照実装の出力取得とベンチ集計だけに使う。実行時には不要 |
+| Control and I/O | Rust 1.99.1 (edition 2024) | Required by the specification, and already installed. Ownership catches many missed cancellations and KV leaks at compile time |
+| Execution and computation | C++20 + CUDA 13.5 | Required by the specification. CUDA 13.5 officially supports VS 2026 (MSVC 195x) and C++20, so the installed MSVC 14.51 works as is, and so does driver 621.47 |
+| C++ build | CMake 4.5 + Ninja 1.13 | Treats CUDA as a language, with the same definitions on Windows and Linux |
+| Helper scripts | Python 3.12 + uv | Only for reference outputs and benchmark summaries. Not needed at run time |
 
-### 2.2 Rust 側のライブラリ
+### 2.2 Rust libraries
 
-| 用途 | 採用 | 理由 |
+| Purpose | Choice | Reason |
 |---|---|---|
-| HTTP / 非同期 | axum 0.8、tokio 1.55 | SSE と切断検知を標準的な書き方で扱える |
-| トークナイズ | tokenizers 1.0 | Hugging Face の `tokenizer.json` をそのまま読める |
-| チャットテンプレート | minijinja 3.1、minijinja-contrib | HF の Jinja テンプレートを Python なしで評価できる |
-| 文法制約 | llguidance 1.11(MIT) | JSON Schema と文脈自由文法に対応。`Matcher` に `rollback`、`deep_clone`、`compute_mask` があり、投機ツリーの棄却に合わせた文法状態の巻き戻し(§4.3)を自作せずに済む |
-| モデル入力 | safetensors 0.8、memmap2 0.9、half 2.7。GGUF リーダーは自作 | GGUF は必要な範囲が小さく、量子化ブロックを無変換で扱う必要がある |
-| FFI | libloading 0.9 | 2.4 の D1 を参照。型は手で書き、大きさの一致をテストで確かめる。関数が 13 個と少なく、bindgen が必要とする libclang の導入に見合わない |
-| GPU / メモリ情報 | nvml-wrapper 0.13、windows 0.101(DXGI) | WDDM がプロセスに許す VRAM 予算は、NVML ではなく DXGI の `QueryVideoMemoryInfo` で得る |
-| 観測 | 自作(Prometheus のテキスト形式を書き出す) | §4.5 の標準メトリクスエンドポイント。書き出す形式が単純で、値の多くはスケジューラーの累計をそのまま返すだけなので、ライブラリの導入に見合わない |
-| CLI | clap 4.6 | 変換、実行、サーバー、ダッシュボードを 1 つのバイナリにまとめる。ダッシュボードは 1 画面の表示だけなので、TUI のライブラリは使わない |
-| テスト | proptest 1.12、criterion 0.8 | Tier 配分や KV 管理の不変条件を、ランダム入力で検証する |
+| HTTP, async | axum 0.8, tokio 1.55 | SSE and disconnect detection in a standard way |
+| Tokenizing | tokenizers 1.0 | Reads Hugging Face's `tokenizer.json` directly |
+| Chat templates | minijinja 3.1, minijinja-contrib | Evaluates HF's Jinja templates without Python |
+| Grammar constraints | llguidance 1.11 (MIT) | Supports JSON Schema and context-free grammars. `Matcher` has `rollback`, `deep_clone` and `compute_mask`, so rolling back grammar state when a speculation tree is rejected (§4.3) needs no code of our own |
+| Model input | safetensors 0.8, memmap2 0.9, half 2.7. Our own GGUF reader | Only a small part of GGUF is needed, and quantized blocks must pass through unconverted |
+| FFI | libloading 0.9 | See D1 in 2.4. Types are written by hand and tests check their sizes. With only 13 functions, installing the libclang that bindgen needs is not worth it |
+| GPU and memory information | nvml-wrapper 0.13, windows 0.101 (DXGI) | The VRAM budget WDDM allows a process comes from DXGI's `QueryVideoMemoryInfo`, not NVML |
+| Metrics | Our own (writes Prometheus text format) | The standard metrics endpoint of §4.5. The format is simple and most values are running totals from the scheduler, so a library is not worth it |
+| CLI | clap 4.6 | One binary for converting, running, serving and the dashboard. The dashboard is a single screen, so no TUI library is used |
+| Tests | proptest 1.12, criterion 0.8 | Check invariants of tier placement and KV management with random inputs |
 
-### 2.3 C++ 側のライブラリ
+### 2.3 C++ libraries
 
-| 用途 | 採用 | 理由 |
+| Purpose | Choice | Reason |
 |---|---|---|
-| CPU カーネル | 自作の AVX-VNNI カーネル | 実測で約 750〜870 GMAC/s。llama.cpp との差の大部分はここで生まれる |
-| 内蔵 GPU カーネル | 自作の OpenCL カーネル | 発熱が進んだときの 1 ステップが約 1 割短くなる。Intel のドライバに同梱され、追加の導入が要らない。実行時に読み込み、なければ CPU だけで動く |
-| 計算カーネル | 自作の CUDA カーネル | タイル単位の Q4 計算、ページング KV、ツリー注意機構を満たす既製品がない。cuBLAS はブロック量子化を扱えない |
-| 補助アルゴリズム | CCCL(CUDA 同梱) | top-k やソートを自作しない |
-| テスト | GoogleTest | CMake の CTest と統合しやすい |
-| 計測 | Nsight Systems、Compute Sanitizer(CUDA 同梱) | 転送の隙間と不正メモリアクセスを確認する |
+| CPU kernels | Our own AVX-VNNI kernels | Measured at about 750–870 GMAC/s. Most of the lead over llama.cpp comes from here |
+| Integrated GPU kernels | Our own OpenCL kernels | Shorten a step by about 10% when hot. OpenCL comes with Intel's driver, so nothing extra to install. Loaded at run time; without it, the CPU works alone |
+| GPU kernels | Our own CUDA kernels | Nothing existing provides tile-based Q4 computation, a paged KV cache and tree attention. cuBLAS cannot handle block quantization |
+| Helper algorithms | CCCL (included with CUDA) | No need to write our own top-k and sorting |
+| Tests | GoogleTest | Integrates easily with CMake's CTest |
+| Measurement | Nsight Systems, Compute Sanitizer (included with CUDA) | Find gaps in transfers and invalid memory accesses |
 
-### 2.4 主な設計判断
+### 2.4 Main design decisions
 
-- **D1. 層の境界は C ABI の共有ライブラリにする。** C++ 側を `basalt_engine.dll` / `.so` とし、Rust は実行時に読み込む。CUDA のない環境でも Rust のビルドとテストが通り、nvcc の静的ライブラリを Rust のリンカに渡す際の未解決シンボル問題も避けられる。`cxx` はビルド時に C++ と結合するため採用しない。
-- **D2. FFN は層単位で、常駐、転送、RAM 側の 3 つに割り当てる。** RAM 側の層は、CPU と内蔵 GPU が行単位で分け合う。理由は `DESIGN.md` の 2.2 と 6 章に示す。`.dnst` は行の途中で切れないよう、256 要素のブロックで格納する。
-- **D3. 最初の入力形式は公式の INT4 GGUF にする。** 重みが llama.cpp と完全に一致するため、出力差の原因を切り分けられる。格納時は重複を省き、情報を失わずに 4.5 bit から 4.156 bit へ詰める(`FORMAT.md`)。
-- **D4. `.dnst` を解釈するのは Rust だけにする。** C++ 側にはメモリ上の位置とタイル表だけを渡す。
-- **D5. 3 種類の担当層は等間隔に混ぜる。** RAM 側の計算中に次の転送を進められ、リングバッファも小さくて済む。
-- **D6. 投機の検証は「本体の分布から先に抽選し、候補と一致すれば進む」方式にする。** ドラフターの種類やツリー形状によらず、出力分布が変わらない。乱数を「シード + 位置」で決めれば、投機 ON と OFF の出力を直接比較できる。
-- **D7. FFI の 1 ステップは非同期にする。** 投入と完了待ちを分け、文法マスクは GPU 実行中に後から渡せるようにする。C++ から Rust へのコールバックは設けない。
-- **D8. ドラフターは DFlash-2 とし、n-gram を併用する。** ツリーで検証し、検証する数はステップごとに変える。
-- **D9. 転送担当の層だけを CUDA 用の固定メモリに置く。** 約 2.1 GB(上限 2.6 GB)で、ステージングへのコピーによる RAM 帯域の二重消費を避ける。
-- **D10. 整数演算で、CPU、内蔵 GPU、RTX 4060 の結果をビット単位で一致させる。** 公式方式の INT4 重み × INT8 活性値を使う。内蔵 GPU には整数の内積だけを任せ、浮動小数点の計算は CPU と RTX 4060 で行う。
-- **D11. 分担は実行中に見直す。** 発熱で CPU の速度が半分に落ちるため、起動時の測定だけでは最適にならない。
+- **D1. The boundary between layers is a shared library with a C ABI.** The C++ side is `densil_engine.dll` / `.so`, loaded by Rust at run time. Rust builds and tests without CUDA, and it avoids unresolved symbols from passing nvcc static libraries to Rust's linker. `cxx` is not used because it ties the build to C++.
+- **D2. Each FFN layer is resident, streamed, or on the RAM side.** The CPU and the integrated GPU share RAM-side layers by row. Sections 2.2 and 6 of [DESIGN.md](DESIGN.md) give the reasons. `.dnst` stores blocks of 256 elements so that no block is cut partway through a row.
+- **D3. The first input format is the official INT4 GGUF.** The weights are identical to llama.cpp's, so the cause of any difference in output can be isolated. Duplicates are dropped when storing, going from 4.5 to 4.156 bits with no loss of information ([FORMAT.md](FORMAT.md)).
+- **D4. Only Rust interprets `.dnst`.** The C++ side gets memory addresses and tile tables only.
+- **D5. The three kinds of layers are spread evenly.** The next transfer can proceed during RAM-side work, and the ring buffer stays small.
+- **D6. Speculation is checked by sampling from the main model first and advancing on a match.** The output distribution stays the same whatever the drafter or tree shape. With random numbers set by seed + position, outputs with and without speculation can be compared directly.
+- **D7. One step across the FFI is asynchronous.** Submitting and waiting are separate, and the grammar mask can arrive while the GPU runs. C++ never calls back into Rust.
+- **D8. The drafter is DFlash-2, combined with n-grams.** Candidates are checked as a tree, and how many varies from step to step.
+- **D9. Only streamed layers go into memory pinned for CUDA.** About 2.1 GB (2.6 GB at most). This avoids using RAM bandwidth twice through a staging copy.
+- **D10. Integer arithmetic makes the CPU, the integrated GPU and the RTX 4060 agree bit for bit.** It follows the official scheme of INT4 weights × INT8 activations. The integrated GPU only does integer dot products; the CPU and the RTX 4060 do the floating-point work.
+- **D11. The split is revised while running.** Heat halves the CPU's speed, so measuring only at startup cannot be optimal.
 
-### 2.5 評価モデル
+### 2.5 Evaluation model
 
-| 項目 | 内容 |
+| Item | Details |
 |---|---|
-| 本体 | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`(15.7 GB、可逆の詰め直し後は 14.5 GB) |
-| ドラフター | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`(1.9 GB、5 層、ブロック長 16) |
-| 構造 | 52 層、FFN 19,968、KV ヘッド 2、ローカル 39 層(2,048 トークン)+ グローバル 13 層、ゲート付き Attention |
-| 配置 | ρ は約 0.36、ρ_tier2 は約 0.21。仕様 §5 の主戦場にあたる |
+| Main model | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB; 14.5 GB after lossless repacking) |
+| Drafter | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.9 GB, 5 layers, block length 16) |
+| Structure | 52 layers, FFN 19,968, 2 KV heads, 39 local (2,048 tokens) + 13 global layers, gated attention |
+| Placement | ρ is about 0.36 and ρ_tier2 about 0.21: the main battleground described in §5 of the specification |
 
-- 画像と動画の入力は扱わない。
-- VRAM に全体が載る場合(ρ ≥ 1.0)の動作は、層数を減らした試験用モデルで確認する。
-- Llama 系と Qwen3 への対応は、Muse Glimmer で目標を満たした後に行う。
+- Image and video input are not covered.
+- Behavior when everything fits in VRAM (ρ ≥ 1.0) is checked with a test model that has fewer layers.
+- The Llama family and Qwen3 come after Muse Glimmer meets its goal.
 
-## 3. 全体構成
+## 3. Overall structure
 
 ```
-Basalt/
-├─ Cargo.toml              Rust ワークスペース
+Densil/
+├─ Cargo.toml              Rust workspace
 ├─ crates/
-│  ├─ basalt-core          モデル設定、タイル、エラーなどの共通型
-│  ├─ basalt-format        GGUF / SafeTensors / .dnst、量子化
-│  ├─ basalt-plan          環境検出、ρ 計算、Tier 配分、性能コストモデル
-│  ├─ basalt-engine        Backend トレイト、FFI、MockBackend
-│  ├─ basalt-sched         バッチ編成、KV 方針、投機ツリー制御、縮退
-│  ├─ basalt-text          トークナイズ、テンプレート、文法制約
-│  ├─ basalt-server        OpenAI 互換 API、メトリクス
-│  └─ basalt-cli           basalt コマンド、ダッシュボード
-├─ engine/                 C++20 / CUDA(CMake)
-│  ├─ include/basalt_abi.h 層の境界となる唯一のヘッダー
-│  ├─ src/                 メモリ、転送、KV、ドラフター、ステップ実行
-│  ├─ kernels/             CUDA カーネル
+│  ├─ densil-core          shared types: model configuration, tiles, errors
+│  ├─ densil-format        GGUF / SafeTensors / .dnst, quantization
+│  ├─ densil-plan          hardware detection, ρ, tier placement, cost model
+│  ├─ densil-engine        Backend trait, FFI, MockBackend
+│  ├─ densil-sched         batching, KV policy, speculation trees, scaling back
+│  ├─ densil-text          tokenizing, templates, grammar constraints
+│  ├─ densil-server        OpenAI-compatible API, metrics
+│  └─ densil-cli           the densil command, dashboard
+├─ engine/                 C++20 / CUDA (CMake)
+│  ├─ include/densil_abi.h the only header at the boundary
+│  ├─ src/                 memory, transfers, KV, drafter, running steps, kernels
 │  └─ tests/
-├─ tools/                  Python 補助スクリプト(uv)
-├─ bench/                  測定条件と結果
-└─ docs/
+├─ tools/                  Python and PowerShell helper scripts
+├─ bench/                  measurement conditions and results
+└─ docs/                   English; Japanese in docs/ja/
 ```
 
-依存の向きは `cli / server → sched → plan / engine / text → format → core`。C++ に触れるのは `basalt-engine` だけとする。
+Dependencies go `cli / server → sched → plan / engine / text → format → core`. Only `densil-engine` touches C++.
 
-性能コストモデルの基本式:
+The basic formulas of the cost model:
 
 ```
-R(T)             = CPU 帯域(T) + 内蔵 GPU 帯域(T)
-1 ステップの時間 = (RAM に置いた重み + R(T) × RAM 側の待ち時間) ÷ (R(T) + PCIe 帯域(T))
-スループット     = 受理トークン数の合計 ÷ 1 ステップの時間
+R(T)       = CPU bandwidth(T) + integrated GPU bandwidth(T)
+step time  = (weights in RAM + R(T) × RAM-side waiting time) ÷ (R(T) + PCIe bandwidth(T))
+throughput = total accepted tokens ÷ step time
 ```
 
-## 4. タスクの進め方
+## 4. How to work through the tasks
 
-1. 依存がすべて `[x]` の未完了タスクのうち、番号が最も小さいものを選ぶ。
-2. 1 回に 1 タスクだけ進める。大きすぎる場合は、先にこのファイルで枝番(例: P1-17a)に分割する。
-3. 完了条件を実際に確認してから `[x]` にし、測定値や判断を「7. 記録」に 1 行で残す。
-4. 満たせない場合は `[ ]` のまま、試したことと結果を記録する。条件を緩めて完了扱いにしない。
-5. 【要承認】のタスクは、実行前にユーザーの承認を得る。【ゲート】はユーザーが採否を決める。
-6. コミットとプッシュは、ユーザーの指示があるときだけ行う。Phase 0 から Phase 3 までは、コミット、プッシュ、プルリクエストの作成、マージまで許可されている(2026-12-22)。
+1. Pick the lowest-numbered open task whose dependencies are all `[x]`.
+2. Do one task at a time. If it is too big, first split it in this file with a suffix (for example P1-17a).
+3. Mark it `[x]` only after actually checking the completion criteria, and leave one line on measurements or decisions in "7. Log".
+4. If the criteria cannot be met, leave it `[ ]` and record what was tried and what happened. Never loosen the criteria to call it done.
+5. Tasks marked [needs approval] need the owner's approval before they start. The owner decides at each [gate].
+6. Commit and push only when the owner says so. For Phases 0 to 3, committing, pushing, opening pull requests and merging are allowed (2026-12-22).
 
-全タスク共通の完了条件:
+Criteria common to all tasks:
 
-- `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test` が通る。
-- C++ を変更した場合は `ctest` も通る。
-- 速度に関する主張には、測定条件、反復回数、ばらつきを付ける。
+- `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test` pass.
+- If C++ changed, `ctest` passes too.
+- Claims about speed state the conditions, the number of runs and the variation.
 
-## 5. タスク一覧
+## 5. Tasks
 
-### Phase 0: 環境構築と実現性の確認
+### Phase 0: Environment and feasibility
 
-- [x] **P0-01** CUDA Toolkit 13.5、CMake、Ninja を導入する(承認済み)
-  - 依存: なし
-  - 完了条件: 既存ドライバ 621.47 が変わらず、MSVC 14.51 と Ninja で最小の CUDA プログラムがビルドでき、GPU 上で動く。手順を `docs/SETUP.md` に残す
-- [x] **P0-02** Rust ワークスペースの雛形を作る
-  - 依存: なし
-  - 完了条件: 3 章のクレートが空の状態でビルドできる。`rust-toolchain.toml`、`.gitignore`(`models/`、`target/`、`build/`)、`.gitattributes` がある
-- [x] **P0-03** C++ エンジンの雛形を作る
-  - 依存: P0-01, P0-02
-  - 完了条件: ABI バージョンを返す共有ライブラリがビルドでき、GoogleTest が 1 件通る
-- [x] **P0-04** CI を設定する
-  - 依存: P0-02
-  - 完了条件: GitHub Actions の Windows と Ubuntu で、CUDA なしに Rust の全チェックが動く定義がある。プッシュの承認後に成功を確認する
-- [x] **P0-05** 既存の llama.cpp とモデルを記録する
-  - 依存: なし
-  - 完了条件: `C:\MyFolder\AI\llama-cpp\` の b13525、本体、ドラフターの SHA-256 と出所を `bench/ASSETS.md` に記録する。ファイルは複製も変更もしない
-- [x] **P0-06** ベンチマークの条件と自動実行スクリプトを作る
-  - 依存: P0-05
-  - 完了条件: 「単一 / 同時 4 / 同時 8」×「投機 OFF / ON」の 6 条件を実行できる。VRAM 上限、コンテキスト長、KV の精度(Q8)を揃え、GPU の温度、クロック、電力も記録する
-- [x] **P0-07** llama.cpp の基準値を測る
-  - 依存: P0-06
-  - 完了条件: `--n-cpu-ffn`、`--spec-draft-n-max`、スレッド数を調整した最良設定で、6 条件の tok/s、TTFT、ITL、1 ステップで進むトークン数を `docs/BASELINE.md` に記録する。2026-12-22 の予備測定(平均 4.8 tok/s)を置き換える
-- [x] **P0-08** 性能コストモデルを試作する
-  - 依存: P0-02, P0-07
-  - 完了条件: `DESIGN.md` の試算を再現し、T、担当層の比率、発熱の有無から 1 ステップの時間を予測できる
-- [ ] **P0-09** CPU、内蔵 GPU、PCIe、RTX 4060 を同時に動かす試作で 1 ステップの時間を測る
-  - 依存: P0-03, P0-08
-  - 完了条件: 実際の重みと FFN・Attention 相当の計算で、`DESIGN.md` の H1 と H3(10 分間の連続動作後も、T = 8 の 1 ステップが 220 ms 以下)を判定する。内蔵 GPU の有無、冷却台、Windows の電源モードによる差も比べる。電源モードの変更はユーザーの承認を得て行う。外れた場合は原因の内訳を残す
-  - 進捗: `proto/step` で測定済み。発熱後は 232〜240 ms で、H1 と H3 は未達(`DESIGN.md` 3.5)。冷却台と電源モードの比較が残っている
-- [x] **P0-10** 長い会話と多様な内容で、ツリー検証の効果を測る
-  - 依存: P0-05
-  - 完了条件: 再実行できるスクリプトを `tools/` に置く。会話、コード編集、日本語、JSON、長文の各条件で、T ごとに進むトークン数を求める(H6)。確率の補正値は、評価に使わないデータで決める
-  - 結果: 6 種類の平均は T = 8 で 3.31。H6 を満たした(`DESIGN.md` 3.3)
-- [x] **P0-11** 【ゲート G0】続行の可否と目標速度を決める
-  - 依存: P0-08, P0-09, P0-10
-  - 完了条件: H1、H3、H6 の結果と、単一・4 並列の予測速度をユーザーに示し、「続行」「方針変更」「中止」のいずれかと目標速度を記録する
-  - 判断の目安: 単一の平均の予測が 20 tok/s に届けば続行、12 tok/s 未満なら続行を推奨しない。その間なら、`DESIGN.md` 4.1 の対策で埋まる差かを示してユーザーが決める
-  - 結果: 続行。ユーザーが Phase 1 までの実施を指示した(2026-12-22)。目標は 20 tok/s のまま据え置き、見込みとの差は 1.1 に示す。P0-09 の冷却台と電源モードの比較は残っている
+- [x] **P0-01** Install CUDA Toolkit 13.5, CMake and Ninja (approved)
+  - Depends on: nothing
+  - Done when: the existing driver 621.47 is unchanged, and a minimal CUDA program builds with MSVC 14.51 and Ninja and runs on the GPU. The steps are in `docs/SETUP.md`
+- [x] **P0-02** Create the Rust workspace skeleton
+  - Depends on: nothing
+  - Done when: the crates in section 3 build while empty. `rust-toolchain.toml`, `.gitignore` (`models/`, `target/`, `build/`) and `.gitattributes` exist
+- [x] **P0-03** Create the C++ engine skeleton
+  - Depends on: P0-01, P0-02
+  - Done when: a shared library that returns the ABI version builds, and one GoogleTest passes
+- [x] **P0-04** Set up CI
+  - Depends on: P0-02
+  - Done when: GitHub Actions is defined to run all Rust checks on Windows and Ubuntu without CUDA. Success is confirmed once pushing is approved
+- [x] **P0-05** Record the existing llama.cpp and models
+  - Depends on: nothing
+  - Done when: the SHA-256 and origin of b13525 in `C:\MyFolder\AI\llama-cpp\`, the main model and the drafter are in `bench/ASSETS.md`. Files are neither copied nor changed
+- [x] **P0-06** Define the benchmark conditions and write a script to run them
+  - Depends on: P0-05
+  - Done when: it can run the 6 conditions "1 / 4 / 8 requests" × "speculation off / on". The VRAM limit, context length and KV precision (Q8) are the same, and GPU temperature, clocks and power are recorded
+- [x] **P0-07** Measure the llama.cpp baseline
+  - Depends on: P0-06
+  - Done when: with the best values for `--n-cpu-ffn`, `--spec-draft-n-max` and thread count, `docs/BASELINE.md` has tok/s, TTFT, ITL and tokens per step for the 6 conditions. This replaces the preliminary measurement of 2026-12-22 (4.8 tok/s on average)
+- [x] **P0-08** Prototype the cost model
+  - Depends on: P0-02, P0-07
+  - Done when: it reproduces the estimates in [DESIGN.md](DESIGN.md) and predicts the step time from T, the mix of layer roles and heat
+- [ ] **P0-09** Measure the step time in a prototype that runs the CPU, the integrated GPU, PCIe and the RTX 4060 together
+  - Depends on: P0-03, P0-08
+  - Done when: with real weights and FFN- and attention-equivalent work, H1 and H3 in [DESIGN.md](DESIGN.md) are judged (a step at T = 8 takes 220 ms or less even after 10 minutes of continuous running). The effects of the integrated GPU, a cooling pad and Windows power modes are compared. Changing the power mode needs the owner's approval. If the goal is missed, the breakdown is recorded
+  - Progress: measured with `proto/step`. 232–240 ms when hot, so H1 and H3 are not met ([DESIGN.md](DESIGN.md), section 3.5). The cooling pad and power mode comparisons remain
+- [x] **P0-10** Measure the effect of tree checking on long conversations and varied content
+  - Depends on: P0-05
+  - Done when: a repeatable script is in `tools/`. For conversation, code editing, Japanese, JSON and long text, tokens advanced are found for each T (H6). The probability correction is chosen on data not used for evaluation
+  - Result: 3.31 on average over 6 kinds at T = 8. H6 is met ([DESIGN.md](DESIGN.md), section 3.3)
+- [x] **P0-11** [Gate G0] Decide whether to continue, and the speed goal
+  - Depends on: P0-08, P0-09, P0-10
+  - Done when: the owner has seen the results for H1, H3 and H6 and the predicted speeds for 1 and 4 requests, and "continue", "change course" or "stop" is recorded together with the speed goal
+  - Guide: continue if the predicted average for one request reaches 20 tok/s; continuing is not recommended below 12. In between, show whether the ideas in [DESIGN.md](DESIGN.md) 4.1 could close the gap, and let the owner decide
+  - Result: continue. The owner asked for work through Phase 1 (2026-12-22). The goal stays at 20 tok/s; 1.1 shows the gap to the outlook. The cooling pad and power mode comparisons of P0-09 remain
 
-### Phase 1: 基盤と厳密な単一リクエスト推論
+### Phase 1: Foundations and strict inference for one request
 
-#### モデル形式
+#### Model format
 
-- [x] **P1-01** 共通型とモデル設定を定義する
-  - 依存: P0-02
-  - 完了条件: Muse Glimmer 1.5 の設定(層ごとの sliding window、ゲート付き Attention、ロジットの補正を含む)を読める。未対応の構造は理由を示して拒否する。モデル固有の値はコードに埋め込まない
-- [x] **P1-02** GGUF リーダーを作る
-  - 依存: P1-01
-  - 完了条件: 本体とドラフターのメタデータ、トークナイザ、全テンソルを読める。壊れたファイルでもパニックしない
-- [x] **P1-03** SafeTensors リーダーを作る
-  - 依存: P1-01
-  - 完了条件: 分割ファイルと `config.json` を読み、テンソル名を内部名に対応付ける
-- [x] **P1-04** `.dnst` v1 の仕様を決め、読み書きを実装する
-  - 依存: P1-01
-  - 完了条件: `docs/FORMAT.md` に、バージョン、4 KiB 境界の配置、チェックサム、ドラフター領域を定義する。往復テストと破損検出テストが通る
-- [x] **P1-05** 公式 INT4 を可逆で詰め直す
-  - 依存: P1-02, P1-04
-  - 完了条件: 本体とドラフターの全テンソルで、展開した重みが元とビット単位で一致する。スケールやゼロ点が一定でないブロックは、エラーにせず元の形式で保持する
-  - 結果: 4.156 bit。下限の値に最大 17 bit の有効桁が必要で、当初見込んだ 4.125 bit では可逆にならない
-- [x] **P1-06** SafeTensors 用の量子化を実装する
-  - 依存: P1-03, P1-05
-  - 完了条件: BF16 から Q4_K / Q6_K の混合精度を生成できる。4 bit 未満の指定と入力はエラーになる(§1 の Q4 下限)。ggml 由来の処理は MIT の表記を残す
-- [x] **P1-07** `basalt convert` と `basalt inspect` を作る
-  - 依存: P1-05
-  - 完了条件: 本体とドラフターを 1 つの `.dnst` に、全体を RAM に載せずに変換できる。`inspect` で層ごとの精度と容量を確認できる
-- [x] **P1-08** トークナイズとチャットテンプレートを実装する
-  - 依存: P1-01
-  - 完了条件: Muse Glimmer で llama.cpp と同じトークン列になる(日本語、絵文字、ツール定義、推論の強さの指定を含む)
+- [x] **P1-01** Define shared types and the model configuration
+  - Depends on: P0-02
+  - Done when: the configuration of Muse Glimmer 1.5 can be read, including per-layer sliding windows, gated attention and logit adjustments. Unsupported structures are refused with a reason. No model-specific values in the code
+- [x] **P1-02** Write the GGUF reader
+  - Depends on: P1-01
+  - Done when: it reads the metadata, tokenizer and all tensors of the main model and the drafter, and never panics on damaged files
+- [x] **P1-03** Write the SafeTensors reader
+  - Depends on: P1-01
+  - Done when: it reads split files and `config.json` and maps tensor names to internal names
+- [x] **P1-04** Specify `.dnst` v1 and implement reading and writing
+  - Depends on: P1-01
+  - Done when: `docs/FORMAT.md` defines the version, 4 KiB alignment, checksums and the drafter section. Round-trip and damage-detection tests pass
+- [x] **P1-05** Repack the official INT4 losslessly
+  - Depends on: P1-02, P1-04
+  - Done when: for every tensor of the main model and the drafter, unpacked weights match the originals bit for bit. Blocks whose scale or zero point is not uniform are kept in their original format, not treated as errors
+  - Result: 4.156 bits. The minimum needs up to 17 significant bits, so the 4.125 bits first expected would not be lossless
+- [x] **P1-06** Implement quantization for SafeTensors
+  - Depends on: P1-03, P1-05
+  - Done when: it can produce mixed Q4_K / Q6_K precision from BF16. Requests and inputs below 4 bits are errors (the Q4 limit of §1). Code derived from ggml keeps its MIT notice
+- [x] **P1-07** Write `densil convert` and `densil inspect`
+  - Depends on: P1-05
+  - Done when: the main model and the drafter convert into one `.dnst` without loading everything into RAM. `inspect` shows precision and size per layer
+- [x] **P1-08** Implement tokenizing and chat templates
+  - Depends on: P1-01
+  - Done when: token sequences for Muse Glimmer match llama.cpp, including Japanese, emoji, tool definitions and reasoning effort
 
-#### 配置計画
+#### Placement
 
-- [x] **P1-09** VRAM と RAM の検出を実装する
-  - 依存: P1-01
-  - 完了条件: Windows は DXGI の予算、Linux は NVML と `/proc/meminfo` から利用可能量と余裕枠を求める。テスト用に任意の値を注入できる
-- [x] **P1-10** 配置計画と ρ の計算を実装する
-  - 依存: P1-04, P1-09
-  - 完了条件: FFN の各層を常駐、転送、RAM 側に割り当てる。§5 の 3 領域、リングバッファ、埋め込みの退避、RAM の構成を扱う。「予算を超えない」ことを proptest で確認し、不足時は必要量と不足量を返す
-- [x] **P1-11** 性能コストモデルを本実装にする
-  - 依存: P0-08, P1-10
-  - 完了条件: 配置と T から所要時間を予測できる。起動時の短い測定で係数を補正し、結果を保存する
+- [x] **P1-09** Detect VRAM and RAM
+  - Depends on: P1-01
+  - Done when: available amounts and headroom come from the DXGI budget on Windows, and NVML and `/proc/meminfo` on Linux. Tests can inject any values
+- [x] **P1-10** Implement placement and the calculation of ρ
+  - Depends on: P1-04, P1-09
+  - Done when: each FFN layer is resident, streamed or on the RAM side. It handles the 3 regions of §5, the ring buffer, moving embeddings out, and the RAM layout. proptest confirms the budget is never exceeded, and a shortage returns the amounts needed and missing
+- [x] **P1-11** Turn the cost model into its final form
+  - Depends on: P0-08, P1-10
+  - Done when: it predicts the time from the placement and T. A short measurement at startup corrects the coefficients, and the result is saved
 
-#### 層の境界
+#### The boundary
 
-- [x] **P1-12** C ABI v1 を設計する
-  - 依存: P0-03, P0-11, P1-10
-  - 完了条件: `docs/ABI.md` とヘッダーに、所有権、スレッド規約、エラー、非同期ステップ、後からのマスク受け渡しを定義する。Rust と C++ の構造体サイズの一致をテストで確認し、バージョン不一致は読み込み時に拒否する
-- [x] **P1-13** Backend トレイトと MockBackend を作る
-  - 依存: P1-11, P1-12
-  - 完了条件: GPU も共有ライブラリもない環境で、仮想時間による推論の模擬実行がテストできる
+- [x] **P1-12** Design C ABI v1
+  - Depends on: P0-03, P0-11, P1-10
+  - Done when: `docs/ABI.md` and the header define ownership, thread rules, errors, asynchronous steps and late masks. Tests confirm that struct sizes match in Rust and C++, and a different version is refused on load
+- [x] **P1-13** Write the Backend trait and MockBackend
+  - Depends on: P1-11, P1-12
+  - Done when: simulated inference in virtual time can be tested without a GPU or the shared library
 
-#### 計算エンジン
+#### Compute engine
 
-- [x] **P1-14** VRAM と固定ステージングバッファの管理を実装する
-  - 依存: P1-12
-  - 完了条件: 計画どおりに Tier 0〜3 を確保し、解放後に漏れがない。pinned メモリは設定した上限を超えない
-- [x] **P1-15** 重みの読み込みを実装する
-  - 依存: P1-05, P1-14
-  - 完了条件: `.dnst` から VRAM、固定メモリ、通常メモリへ配置し、チェックサムで一致を確認する
-- [x] **P1-16** 低速だが正確な参照実装を作る
-  - 依存: P1-05
-  - 完了条件: INT4 × INT8 の行列積、RMSNorm、RoPE、ゲート付き Attention の期待値を生成でき、P1-17、P1-17a、P1-17b、P1-18 のテストデータになる。丸めと加算の順序を文書で固定する
-- [x] **P1-17** FFN の GPU カーネルを作る
-  - 依存: P1-14, P1-16
-  - 完了条件: 参照実装とビット単位で一致する。CUDA の公式文書で命令と制約を確認し、参照元をコメントに残す
-- [x] **P1-17a** FFN の CPU カーネルを作る
-  - 依存: P1-16
-  - 完了条件: T = 1〜64 で参照実装とビット単位で一致する。PCIe 転送と同時に動かし、T = 6 で 45 GB/s 以上を出す。AVX-VNNI のない CPU では AVX2 版に切り替わる
-- [ ] **P1-17b** FFN の内蔵 GPU カーネルを作る
-  - 依存: P1-17a
-  - 完了条件: RAM 上の重みをコピーせずに読み、整数の内積が CPU 版とビット単位で一致する。CPU、PCIe 転送と同時に動かし、発熱後の T = 8 で合計 50 GB/s 以上を出す。OpenCL や対応する GPU がない PC では、使わずに続行する
-- [x] **P1-18** Attention と KV キャッシュの GPU カーネルを作る
-  - 依存: P1-14, P1-16
-  - 完了条件: ローカル層(循環バッファ)とグローバル層(Q8、ブロック単位)が参照実装と許容誤差内で一致する
-- [x] **P1-19** 出力ヘッドと GPU サンプリングを作る
-  - 依存: P1-17
-  - 完了条件: ロジットの補正、greedy、temperature、top-k、top-p、min-p、マスク適用に対応する。乱数は「シード + 位置」で決まる
-- [x] **P1-20** GPU と CPU の分担で単一リクエスト推論を通す
-  - 依存: P0-09, P1-15, P1-17, P1-17a, P1-18, P1-19
-  - 完了条件: Muse Glimmer が意味の通る文章を生成する。この段階では転送担当の層を使わず、投機もしない。全層を GPU に置く動作は、層数を減らした試験用モデルで確認する
-- [x] **P1-21** 基準実装との出力一致を検証する
-  - 依存: P0-05, P1-20
-  - 完了条件: 同じ GGUF を使う llama.cpp とログ確率を比べ、許容差を根拠付きで `docs/QUALITY.md` に定めて満たす。活性値の量子化方式の違いによる差と、実装の誤りを区別する
-- [x] **P1-22** 転送担当の層を加える
-  - 依存: P1-20
-  - 完了条件: 担当の割り当てを変えても、出力がビット単位で変わらない。入力埋め込みは CPU で行参照する
-- [x] **P1-22a** RAM 側の層を CPU と内蔵 GPU で分け合う
-  - 依存: P1-17b, P1-22
-  - 完了条件: 行の割合を実行中に変えても、出力がビット単位で変わらない。内蔵 GPU を無効にしても動く
-- [x] **P1-23** エンジンの計測値を取り出す
-  - 依存: P1-22a
-  - 完了条件: 担当ごとの処理量と完了時刻、転送量、PCIe 実効利用率、GPU 稼働時間、Tier 配分、Tier 3 ヒット率を ABI 経由で取得できる。利用率は「転送量 ÷(実測上限帯域 × 経過時間)」とする
+- [x] **P1-14** Manage VRAM and pinned staging buffers
+  - Depends on: P1-12
+  - Done when: Tiers 0–3 are allocated as planned with no leaks after freeing. Pinned memory never exceeds its configured limit
+- [x] **P1-15** Load the weights
+  - Depends on: P1-05, P1-14
+  - Done when: weights go from `.dnst` to VRAM, pinned memory and ordinary memory, checked by checksum
+- [x] **P1-16** Write a slow but accurate reference implementation
+  - Depends on: P1-05
+  - Done when: it produces expected values for the INT4 × INT8 matrix product, RMSNorm, RoPE and gated attention, as test data for P1-17, P1-17a, P1-17b and P1-18. A document fixes the rounding and the order of additions
+- [x] **P1-17** Write the GPU kernel for the FFN
+  - Depends on: P1-14, P1-16
+  - Done when: it matches the reference implementation bit for bit. Instructions and limits are checked in the official CUDA documentation, with sources in comments
+- [x] **P1-17a** Write the CPU kernel for the FFN
+  - Depends on: P1-16
+  - Done when: it matches the reference implementation bit for bit for T = 1–64, and reaches 45 GB/s or more at T = 6 alongside PCIe transfers. CPUs without AVX-VNNI use an AVX2 version
+- [ ] **P1-17b** Write the integrated GPU kernel for the FFN
+  - Depends on: P1-17a
+  - Done when: it reads weights in RAM without copying, and its integer dot products match the CPU version bit for bit. Alongside the CPU and PCIe transfers, the total reaches 50 GB/s or more at T = 8 when hot. PCs without OpenCL or a supported GPU continue without it
+- [x] **P1-18** Write the GPU kernels for attention and the KV cache
+  - Depends on: P1-14, P1-16
+  - Done when: local layers (circular buffer) and global layers (Q8, in blocks) match the reference implementation within tolerance
+- [x] **P1-19** Write the output head and GPU sampling
+  - Depends on: P1-17
+  - Done when: logit adjustments, greedy, temperature, top-k, top-p, min-p and masks are supported. Random numbers depend on seed + position
+- [x] **P1-20** Run single-request inference split between the GPU and the CPU
+  - Depends on: P0-09, P1-15, P1-17, P1-17a, P1-18, P1-19
+  - Done when: Muse Glimmer generates meaningful text. No streamed layers or speculation at this stage. Running every layer on the GPU is checked with a test model that has fewer layers
+- [x] **P1-21** Check that the output matches a baseline implementation
+  - Depends on: P0-05, P1-20
+  - Done when: log probabilities are compared with llama.cpp on the same GGUF, and a tolerance is set with reasons in `docs/QUALITY.md` and met. Differences from quantizing activations differently are told apart from implementation errors
+- [x] **P1-22** Add streamed layers
+  - Depends on: P1-20
+  - Done when: changing layer roles leaves the output unchanged bit for bit. The CPU looks up input embeddings by row
+- [x] **P1-22a** Share RAM-side layers between the CPU and the integrated GPU
+  - Depends on: P1-17b, P1-22
+  - Done when: changing the row split while running leaves the output unchanged bit for bit. It works with the integrated GPU disabled
+- [x] **P1-23** Expose measurements from the engine
+  - Depends on: P1-22a
+  - Done when: the ABI provides work and finishing times per role, bytes transferred, effective PCIe use, GPU busy time, tier placement and the Tier 3 hit rate. Use is "bytes transferred ÷ (measured maximum bandwidth × elapsed time)"
 
-#### 使える形にする
+#### Making it usable
 
-- [x] **P1-24** `basalt run`、`basalt bench`、`basalt doctor` を作る
-  - 依存: P1-07, P1-08, P1-23
-  - 完了条件: 対話実行、P0-06 と同じ条件での測定、環境と配置計画の表示ができる
-- [x] **P1-25** メモリ不足時の安全な拒否を検証する
-  - 依存: P1-24
-  - 完了条件: ドラフター無効化による再計算、VRAM + RAM 不足、最小枠不足の各場合に、必要量と不足量を表示して正常終了する
-- [x] **P1-28** 【ゲート G1】Phase 1 の完了を判定する
-  - 依存: P0-04, P1-11, P1-13, P1-21, P1-25
-  - 完了条件: 出力一致、GPU なしのテスト、安全な拒否、コストモデルの予測誤差をまとめ、ユーザーが Phase 2 への移行を決める
-  - 結果: 続行。ユーザーが Phase 2 までの実施を指示した(2026-12-22)。P1-17b は未達のまま残っている
+- [x] **P1-24** Write `densil run`, `densil bench` and `densil doctor`
+  - Depends on: P1-07, P1-08, P1-23
+  - Done when: they provide interactive use, measurement under the conditions of P0-06, and a view of the hardware and placement
+- [x] **P1-25** Check safe refusal when memory is short
+  - Depends on: P1-24
+  - Done when: replanning without the drafter, too little VRAM + RAM, and too little for the minimum all show the amounts needed and missing, and exit cleanly
+- [x] **P1-28** [Gate G1] Judge whether Phase 1 is complete
+  - Depends on: P0-04, P1-11, P1-13, P1-21, P1-25
+  - Done when: output matching, tests without a GPU, safe refusal and cost model error are summarized, and the owner decides whether to go on to Phase 2
+  - Result: continue. The owner asked for work through Phase 2 (2026-12-22). P1-17b remains unmet
 
-### Phase 2: 転送の隙間をなくし、投機と相乗りを実装する
+### Phase 2: Close the gaps in transfers, and add speculation and batching
 
-#### 転送パイプライン
+#### Transfer pipeline
 
-- [x] **P2-01** CPU、内蔵 GPU、PCIe、RTX 4060 の同時実行パイプラインを作る
-  - 依存: P1-28
-  - 完了条件: 2 層分のリングバッファで転送と計算が重なって動く。結果は P1-22a とビット単位で一致し、Compute Sanitizer で不正アクセスが出ない
-- [x] **P2-02** ステップをまたぐ先読みを実装する
-  - 依存: P2-01
-  - 完了条件: 最終層の計算中に次ステップの先頭層を転送する。サンプリングやドラフト中も PCIe が止まらないことを Nsight Systems で確認する
-- [x] **P2-03** 実際のパイプラインで WDDM の投入遅延を確かめる
-  - 依存: P2-01
-  - 完了条件: 往復時間が事前測定(中央値 26 µs、99% 点 60 µs)から大きく外れないことを確認する。外れた場合は原因を調べ、対策の効果を記録する
-- [x] **P2-04** 担当の比率を発熱に合わせて自動調整する
-  - 依存: P1-11, P2-01
-  - 完了条件: 層の担当と行の割合を、各担当の完了時刻から数秒ごとに見直す。開始直後と発熱後の両方で、手動で探した最良値の 95% 以上の速度を出す
-- [x] **P2-05** 資源の稼働率を検証する
-  - 依存: P1-23, P2-02, P2-03, P2-04
-  - 完了条件: 発熱後の定常状態で、CPU、内蔵 GPU、PCIe の合計処理帯域が P0-09 の実測上限の 90% 以上(暫定値)。届かない場合は、隙間の内訳を記録する
-  - 結果: **90% には届かず、約 71〜77%。** 内訳を `DESIGN.md` 3.6 に記録した
+- [x] **P2-01** Build a pipeline that runs the CPU, the integrated GPU, PCIe and the RTX 4060 together
+  - Depends on: P1-28
+  - Done when: a ring buffer of 2 layers lets transfers and computation overlap. Results match P1-22a bit for bit, and Compute Sanitizer finds no invalid accesses
+- [x] **P2-02** Prefetch across steps
+  - Depends on: P2-01
+  - Done when: the first layer of the next step is sent while the last layer is computed. Nsight Systems confirms PCIe keeps going during sampling and drafting
+- [x] **P2-03** Check WDDM submission delays in the real pipeline
+  - Depends on: P2-01
+  - Done when: round-trip times are close to those measured beforehand (median 26 µs, 99th percentile 60 µs). If not, the cause is found and the effect of any fix recorded
+- [x] **P2-04** Adjust the split to heat automatically
+  - Depends on: P1-11, P2-01
+  - Done when: layer roles and row shares are revised every few seconds from finishing times. Both just after starting and when hot, speed is at least 95% of the best found by hand
+- [x] **P2-05** Check how fully the hardware is used
+  - Depends on: P1-23, P2-02, P2-03, P2-04
+  - Done when: in a steady state when hot, the combined bandwidth of the CPU, the integrated GPU and PCIe is at least 90% of the limit measured in P0-09 (provisional). If not, the breakdown of the gaps is recorded
+  - Result: **about 71–77%, short of 90%.** The breakdown is in [DESIGN.md](DESIGN.md), section 3.6
 
-#### KV キャッシュと相乗り
+#### KV cache and batching
 
-- [x] **P2-06** ページング KV を実装する
-  - 依存: P1-28
-  - 完了条件: ブロック表を使う Attention が P1-18 と一致する。割り当てと解放をランダムに繰り返しても、漏れと二重使用がない
-- [x] **P2-07** 複数リクエストを 1 回のステップで計算する
-  - 依存: P2-06
-  - 完了条件: 長さの異なる複数の系列を混ぜても、単独実行と P1-21 の許容差で一致する
-- [x] **P2-08** 相乗りスケジューラーを作る
-  - 依存: P1-13, P2-07
-  - 完了条件: 実行中にリクエストが出入りできる。公平性と飢餓がないことを MockBackend で検証する
-- [x] **P2-09** Chunked Prefill の相乗りを実装する
-  - 依存: P1-11, P2-08
-  - 完了条件: 長文の入力中も、他リクエストの ITL が設定上限に収まる。チャンク長はコストモデルが決める
-- [x] **P2-10** プレフィックス共有を実装する
-  - 依存: P2-08
-  - 完了条件: 共通のシステムプロンプトを 1 回だけ計算する。参照中のブロックは破棄されない
-- [x] **P2-11** キャンセル処理を実装する
-  - 依存: P2-02, P2-08
-  - 完了条件: 取り消し後、次のステップ境界までに KV が解放される。残るリクエストがなければ未投入の転送を中止する。1,000 回の繰り返しで漏れがない
+- [x] **P2-06** Implement a paged KV cache
+  - Depends on: P1-28
+  - Done when: attention using block tables matches P1-18. Random allocation and freeing causes no leaks or double use
+- [x] **P2-07** Compute several requests in one step
+  - Depends on: P2-06
+  - Done when: mixed sequences of different lengths match running alone, within the tolerance of P1-21
+- [x] **P2-08** Write the batching scheduler
+  - Depends on: P1-13, P2-07
+  - Done when: requests can join and leave while others run. MockBackend confirms fairness and no starvation
+- [x] **P2-09** Batch chunked prefill
+  - Depends on: P1-11, P2-08
+  - Done when: other requests' ITL stays under the configured limit even while a long input is read. The cost model decides the chunk length
+- [x] **P2-10** Share prefixes
+  - Depends on: P2-08
+  - Done when: a common system prompt is computed only once. Blocks in use are never discarded
+- [x] **P2-11** Implement cancellation
+  - Depends on: P2-02, P2-08
+  - Done when: after a cancellation, KV is freed by the next step boundary. With no requests left, transfers not yet submitted are stopped. 1,000 repetitions leave no leaks
 
-#### 投機
+#### Speculation
 
-- [x] **P2-12** 投機ツリーの計算と巻き戻しを実装する
-  - 依存: P2-07
-  - 完了条件: 任意の形のツリーで、各ノードのログ確率が逐次計算と許容差で一致する。棄却後の KV が正しい
-- [x] **P2-13** 無劣化の検証処理を実装する
-  - 依存: P1-19, P2-12
-  - 完了条件: D6 の方式で、投機 ON と OFF の出力分布が統計検定で区別できない。greedy では、数値誤差による同点を除きトークン列が一致する
-- [x] **P2-14** n-gram ドラフターを作る
-  - 依存: P2-13
-  - 完了条件: VRAM を使わない CPU 側のドラフターとして動き、検証経路の動作確認に使える
-- [x] **P2-15** DFlash-2 を読み込む
-  - 依存: P1-07
-  - 完了条件: ドラフターの全テンソルと、参照する本体の層番号を読み込む。候補選択表は RAM に置く。本体との非互換を検出する
-- [x] **P2-16** DFlash-2 の推論を実装する
-  - 依存: P2-13, P2-15
-  - 完了条件: 本体の中間特徴の受け渡しが C++ 側で完結する。1 ステップで進むトークン数が llama.cpp の DFlash-2 以上になり、差を説明できる
-- [x] **P2-17** 検証する数とツリーの形を自動調整する
-  - 依存: P0-10, P1-11, P2-09, P2-14, P2-16
-  - 完了条件: 候補の確率とコストモデルから、ステップごとに T とツリーを選ぶ。固定値の最良に対し、内容の異なる 4 種類の質問すべてで 95% 以上の速度を出す
-- [x] **P2-18** ドラフターなし・非互換時の自動切り替えを実装する
-  - 依存: P2-16
-  - 完了条件: 警告を記録し、投機なしで推論を続ける。空いた VRAM は Tier 3 に回る
-- [x] **P2-19** 単一リクエストの追加の高速化を評価する
-  - 依存: P2-17
-  - 完了条件: `DESIGN.md` 4.1 の対策、重みの可逆圧縮(試算で約 5%)、実測で見つかった損失の大きい箇所を対象に、効果を測る。ばらつきを超えるものだけ採用し、判断を記録する
+- [x] **P2-12** Compute and roll back speculation trees
+  - Depends on: P2-07
+  - Done when: for trees of any shape, log probabilities at each node match sequential computation within tolerance. The KV cache is right after a rejection
+- [x] **P2-13** Implement lossless checking
+  - Depends on: P1-19, P2-12
+  - Done when: with D6, a statistical test cannot tell output distributions with and without speculation apart. With greedy decoding, tokens match except for ties caused by numerical error
+- [x] **P2-14** Write the n-gram drafter
+  - Depends on: P2-13
+  - Done when: it works as a CPU-side drafter that uses no VRAM, and can be used to test the checking path
+- [x] **P2-15** Load DFlash-2
+  - Depends on: P1-07
+  - Done when: all drafter tensors and the main-model layer numbers it refers to are loaded. The candidate table is in RAM. Incompatibility with the main model is detected
+- [x] **P2-16** Implement DFlash-2 inference
+  - Depends on: P2-13, P2-15
+  - Done when: passing the main model's intermediate features stays within C++. Tokens per step are at least those of DFlash-2 in llama.cpp, and the difference can be explained
+- [x] **P2-17** Adjust the number of tokens to check and the tree shape automatically
+  - Depends on: P0-10, P1-11, P2-09, P2-14, P2-16
+  - Done when: each step picks T and the tree from candidate probabilities and the cost model. For all 4 kinds of prompts, speed is at least 95% of the best fixed value
+- [x] **P2-18** Switch automatically when there is no compatible drafter
+  - Depends on: P2-16
+  - Done when: a warning is recorded and inference continues without speculation. The freed VRAM goes to Tier 3
+- [x] **P2-19** Evaluate further speedups for one request
+  - Depends on: P2-17
+  - Done when: effects are measured for the ideas in [DESIGN.md](DESIGN.md) 4.1, lossless weight compression (estimated at about 5%) and the largest measured losses. Only those that exceed normal variation are adopted, and the decisions are recorded
 
-#### 縮退動作
+#### Scaling back
 
-- [x] **P2-20** 極低 VRAM 帯に対応する
-  - 依存: P2-05
-  - 完了条件: VRAM 上限を絞った Muse Glimmer で、Tier 2 の一部を RAM に置いて動く。出力は許容差内で一致する
-- [x] **P2-21** メモリ逼迫時の第 1 段階の縮退を実装する
-  - 依存: P2-08, P2-17
-  - 完了条件: 受付制限、同時数、投機幅の順で縮小し、回復時に戻る。短い間隔で切り替えを繰り返さない
-- [x] **P2-22** 実行中の Tier 3 縮小とオフロード移行を実装する
-  - 依存: P2-02, P2-21
-  - 完了条件: RAM に全重みがある構成でだけ動き、推論中に移行しても出力が許容差内で一致する。それ以外の構成では移行せず、同時数の制限で対応する
-- [x] **P2-23** llama.cpp と比較する
-  - 依存: P2-04, P2-10, P2-11, P2-18, P2-19, P2-20, P2-22
-  - 完了条件: P0-06 の 6 条件と VRAM 常駐時を同じ日に両エンジンで測り、負けた条件も含めて `docs/BASELINE.md` に載せる
-- [x] **P2-24** 【ゲート G2】Phase 2 の完了を判定する
-  - 依存: P2-23
-  - 完了条件: G0 で決めた目標倍率、無劣化、PCIe 利用率の達成状況をユーザーに示し、Phase 3 への移行を決める
+- [x] **P2-20** Support very little VRAM
+  - Depends on: P2-05
+  - Done when: Muse Glimmer runs with limited VRAM and part of Tier 2 in RAM. The output matches within tolerance
+- [x] **P2-21** First stage of scaling back under memory pressure
+  - Depends on: P2-08, P2-17
+  - Done when: it reduces new admissions, then simultaneous requests, then speculation width, and restores them on recovery, without flipping back and forth quickly
+- [x] **P2-22** Shrink Tier 3 and move to offloading while running
+  - Depends on: P2-02, P2-21
+  - Done when: it works only when RAM holds all the weights, and moving layers during inference keeps the output within tolerance. Otherwise nothing moves, and the number of simultaneous requests is limited instead
+- [x] **P2-23** Compare with llama.cpp
+  - Depends on: P2-04, P2-10, P2-11, P2-18, P2-19, P2-20, P2-22
+  - Done when: both engines are measured on the same day under the 6 conditions of P0-06 and with everything in VRAM, and `docs/BASELINE.md` shows the results, including losses
+- [x] **P2-24** [Gate G2] Judge whether Phase 2 is complete
+  - Depends on: P2-23
+  - Done when: the owner has seen the results for the target ratio set at G0, no loss of quality and PCIe use, and decides whether to go on to Phase 3
 
-### Phase 3: 構造化出力と実用化
+### Phase 3: Structured output and everyday use
 
-#### API と構造化出力
+#### API and structured output
 
-- [x] **P3-01** OpenAI 互換 API を作る
-  - 依存: P1-08, P2-24
-  - 完了条件: `/v1/models`、`/v1/chat/completions`、`/v1/completions` が、公式 Python クライアントから通常応答とストリーミングの両方で使える。既定では localhost だけで待ち受ける
-- [x] **P3-02** クライアント切断時の解放を実装する
-  - 依存: P2-11, P3-01
-  - 完了条件: ストリーミング中の切断で推論と KV が解放される。同時 8 接続のランダム切断を 30 分続けて漏れがない
-- [x] **P3-03** JSON Schema の文法制約を実装する
-  - 依存: P1-08, P1-19
-  - 完了条件: llguidance で生成を制約する。未対応または不正なスキーマは、推論開始前に 400 エラーで理由を返す
-- [x] **P3-04** 文法制約と投機ツリーを組み合わせる
-  - 依存: P2-17, P3-03
-  - 完了条件: ドラフトと検証の両方に同じ制約を適用し、棄却時に文法状態も戻る。投機 ON でも全出力がスキーマに適合し、制約後の分布が投機 OFF と統計的に一致する
-- [x] **P3-05** マスク計算を GPU 実行の裏に移す
-  - 依存: P3-04
-  - 完了条件: 検証用マスクを本体の計算中に用意する。制約の有無による速度差を測り、5% 以内(暫定値)に収める
-- [x] **P3-06** Tool Calling に対応する
-  - 依存: P3-01, P3-04
-  - 完了条件: Muse Glimmer で `tools` と `tool_choice` が動く。ストリーミングでも引数の JSON が壊れない
-- [x] **P3-07** 高速モードの指定を厳密モードで受け付ける
-  - 依存: P3-01
-  - 完了条件: 高速モードを指定されてもエラーにせず、警告を付けて厳密モードで実行する(仕様 §3)
+- [x] **P3-01** Write the OpenAI-compatible API
+  - Depends on: P1-08, P2-24
+  - Done when: the official Python client can use `/v1/models`, `/v1/chat/completions` and `/v1/completions`, with and without streaming. By default it listens only on localhost
+- [x] **P3-02** Free resources when a client disconnects
+  - Depends on: P2-11, P3-01
+  - Done when: disconnecting during streaming stops inference and frees KV. 30 minutes of random disconnects over 8 connections leaves no leaks
+- [x] **P3-03** Constrain output with JSON Schema
+  - Depends on: P1-08, P1-19
+  - Done when: llguidance constrains generation. Unsupported or invalid schemas return error 400 with a reason before inference starts
+- [x] **P3-04** Combine grammar constraints with speculation trees
+  - Depends on: P2-17, P3-03
+  - Done when: drafting and checking use the same constraint, and grammar state is restored on rejection. With speculation, all output fits the schema, and the constrained distribution statistically matches that without speculation
+- [x] **P3-05** Compute masks while the GPU runs
+  - Depends on: P3-04
+  - Done when: masks for checking are prepared while the main model computes. The slowdown from constraints is measured and stays within 5% (provisional)
+- [x] **P3-06** Support tool calling
+  - Depends on: P3-01, P3-04
+  - Done when: `tools` and `tool_choice` work with Muse Glimmer. Argument JSON stays intact when streaming
+- [x] **P3-07** Accept requests for fast mode in strict mode
+  - Depends on: P3-01
+  - Done when: asking for fast mode is not an error; it runs in strict mode with a warning (§3 of the specification)
 
-#### 観測
+#### Metrics
 
-- [x] **P3-08** メトリクスエンドポイントを作る
-  - 依存: P1-23, P3-01
-  - 完了条件: tok/s、TTFT、ITL、PCIe 利用率、GPU 稼働率、ρ、Tier 配分、Tier 3 ヒット率、受理長を Prometheus 形式で返す
-- [x] **P3-09** CLI ダッシュボードを作る
-  - 依存: P3-08
-  - 完了条件: 同じ項目をリアルタイム表示する。表示による速度低下が測定誤差の範囲に収まる
+- [x] **P3-08** Write the metrics endpoint
+  - Depends on: P1-23, P3-01
+  - Done when: it returns tok/s, TTFT, ITL, PCIe use, GPU use, ρ, tier placement, Tier 3 hit rate and accepted length in Prometheus format
+- [x] **P3-09** Write the CLI dashboard
+  - Depends on: P3-08
+  - Done when: it shows the same items live, and any slowdown is within measurement error
 
-#### 対応の拡大
+#### More models and systems
 
-- [x] **P3-16a** Qwen3.8 27B に対応する(Llama 系と Qwen3 は実装のみ)
-  - 依存: P1-06, P2-24
-  - 完了条件: 実物で、llama.cpp との確率の差が許容範囲に収まり、投機、並列、会話の続き、ツール、JSON が動き、同じ精度の llama.cpp より速い。Llama 系と Qwen3 は、実物で確かめるまで「未検証」と明記する
-  - 2026-12-23 にユーザーが対象を変更した。元の条件は、Qwen3-8B など VRAM に載るモデルで llama.cpp の 90% 以上の速度を確かめること
+- [x] **P3-16a** Support Qwen3.8 27B (Llama family and Qwen3: implementation only)
+  - Depends on: P1-06, P2-24
+  - Done when: with the real model, the difference in probabilities from llama.cpp is acceptable; speculation, simultaneous requests, continued conversations, tools and JSON work; and it is faster than llama.cpp at the same precision. The Llama family and Qwen3 are clearly marked "not tested" until checked with real models
+  - The owner changed the target on 2026-12-23. The original criterion was at least 90% of llama.cpp's speed with a model that fits in VRAM, such as Qwen3-8B
+- [ ] **P3-19** Build and test on Linux [on hold until the owner has Ubuntu ready]
+  - Depends on: P2-24
+  - Done when: the output and simultaneous-request tests pass on Linux, and the speed difference from Windows is recorded. If no environment is available, it is clearly marked "not tested"
 
-- [ ] **P3-19** Linux でビルドと動作を確認する【保留。ユーザーが Ubuntu を用意してから行う】
-  - 依存: P2-24
-  - 完了条件: 出力一致と同時実行のテストが Linux で通り、Windows との速度差を記録する。環境を用意できない場合は、未検証と明記する
+#### Finishing
 
-#### 仕上げ
+- [ ] **P3-16** Check stability over a long time [on hold until the owner says so]
+  - Depends on: P3-02, P3-05, P3-06, P3-07, P3-09, P3-16a, P3-19
+  - Done when: 8 hours on Windows mixing simultaneous load, memory pressure, disconnects and no drafter show no crashes, leaks or sudden slowdowns from WDDM moving memory. The same test runs on Linux if available
+- [ ] **P3-17** Prepare user documentation and licensing
+  - Depends on: P3-16
+  - Done when: one command installs Densil, and `densil launch` alone goes from download to using the API. The README is short, with details in separate documents. Performance tables include unfavorable conditions. There is a list of third-party licenses
+  - Progress: the documentation (English and Japanese) and the MIT license are done. Publishing the first release remains
+- [ ] **P3-18** Final acceptance check
+  - Depends on: P3-17
+  - Done when: every item in section 6 has a result or a reason for missing it. The final benchmarks are measured again
 
-- [ ] **P3-16** 長時間の安定性を検証する【保留。ユーザーの指示を待つ】
-  - 依存: P3-02, P3-05, P3-06, P3-07, P3-09, P3-16a, P3-19
-  - 完了条件: Windows で同時負荷、メモリ逼迫、切断、ドラフターなしを混ぜて 8 時間動かし、クラッシュ、漏れ、WDDM 退避による急な減速がない。Linux も環境があれば同じ試験を行う
-- [ ] **P3-17** 利用者向け文書とライセンスを整える
-  - 依存: P3-16
-  - 完了条件: 1 行のコマンドで導入でき、`basalt launch` だけで取得から API 利用まで進める。README は短くし、詳細は別の文書に分ける。性能表には不利な条件も載せる。第三者ライセンスの一覧がある
-- [ ] **P3-18** 全体の受け入れ確認を行う
-  - 依存: P3-17
-  - 完了条件: 6 章の全項目について、結果または未達の理由を記録する。最終ベンチマークを取り直す
+## 6. Acceptance criteria and the specification
 
-## 6. 受け入れ基準と仕様の対応
+Values marked "provisional" are not in the specification; this plan set them for now, to be settled at G0 or G1.
 
-「暫定」の数値は仕様に定めがなく、この計画で仮置きしたもの。G0 または G1 で確定する。
-
-| 仕様 | 基準 | 担当タスク |
+| Specification | Criterion | Tasks |
 |---|---|---|
-| §1、§4.1 Q4 下限 | 4 bit 未満を変換時に拒否 | P1-06 |
-| §3 変換から利用まで | README の手順で再現できる | P1-07, P1-24, P3-17 |
-| §4.1、§5 Tier 配分 | 3 領域すべてで計画どおりに動く | P1-10, P1-22, P2-20 |
-| 目標 20 tok/s | 単一リクエストの平均で達成。開始直後と発熱後を分けて示す | P0-09, P0-10, P0-11, P2-17, P2-19, P2-23 |
-| §4.2 転送を止めない | CPU、内蔵 GPU、PCIe の合計帯域が実測上限の 90% 以上(暫定) | P0-09, P2-01, P2-02, P2-03, P2-04, P2-05 |
-| §4.2 相乗り | 単独実行と出力が一致し、ITL の上限を守る | P2-07, P2-08, P2-09 |
-| §4.3 投機の無劣化 | 投機 ON と OFF の分布が一致 | P2-12, P2-13, P2-16 |
-| §4.3 高速モード | 事前測定で不採用と判定。指定されたら厳密モードで実行 | P3-07 |
-| §4.4 KV 管理 | 漏れがなく、共有と解放が正しい。追加圧縮は高速モード専用のため作らない | P2-06, P2-10, P2-11 |
-| §4.5 API と観測 | 公式クライアントで動き、全項目を表示 | P3-01, P3-06, P3-08, P3-09 |
-| §5 縮退と拒否 | 各異常系で安全に縮小または終了 | P1-25, P2-18, P2-21, P2-22, P3-02, P3-03 |
-| §6 出力品質 | 担当の割り当てによらずビット単位で一致し、llama.cpp とはログ確率が許容差で一致 | P1-17a, P1-17b, P1-21, P1-22, P1-22a |
-| §6 llama.cpp 比の優位 | G0 で決めた倍率 | P0-07, P0-11, P2-23 |
-| §6 VRAM 常駐時の速度 | llama.cpp の 90% 以上(暫定) | P3-16a |
-| §6 構造化出力 | 適合率 100%、速度低下 5% 以内(暫定) | P3-04, P3-05 |
-| §6 安定性 | 8 時間の混合負荷(暫定) | P3-16 |
-| §6 GPU なしのテスト | CI で常時実行 | P0-04, P1-13 |
+| §1, §4.1 Q4 lower limit | Conversion refuses anything below 4 bits | P1-06 |
+| §3 From conversion to use | Can be reproduced by following the README | P1-07, P1-24, P3-17 |
+| §4.1, §5 Tier placement | Works as planned in all 3 regions | P1-10, P1-22, P2-20 |
+| Goal of 20 tok/s | Reached on average for one request, shown separately just after starting and when hot | P0-09, P0-10, P0-11, P2-17, P2-19, P2-23 |
+| §4.2 Never stop transfers | Combined bandwidth of the CPU, the integrated GPU and PCIe at least 90% of the measured limit (provisional) | P0-09, P2-01, P2-02, P2-03, P2-04, P2-05 |
+| §4.2 Batching | Output matches running alone, and the ITL limit holds | P2-07, P2-08, P2-09 |
+| §4.3 Lossless speculation | Same distribution with and without speculation | P2-12, P2-13, P2-16 |
+| §4.3 Fast mode | Rejected after preliminary measurement. Requests for it run in strict mode | P3-07 |
+| §4.4 KV management | No leaks, and correct sharing and freeing. No extra compression, since that is only for fast mode | P2-06, P2-10, P2-11 |
+| §4.5 API and metrics | Works with the official client and shows every item | P3-01, P3-06, P3-08, P3-09 |
+| §5 Scaling back and refusing | Shrinks or exits safely in each abnormal case | P1-25, P2-18, P2-21, P2-22, P3-02, P3-03 |
+| §6 Output quality | Bit-for-bit identical wherever layers run, and log probabilities within tolerance of llama.cpp | P1-17a, P1-17b, P1-21, P1-22, P1-22a |
+| §6 Advantage over llama.cpp | The ratio set at G0 | P0-07, P0-11, P2-23 |
+| §6 Speed when all in VRAM | At least 90% of llama.cpp (provisional) | P3-16a |
+| §6 Structured output | 100% compliance, at most 5% slower (provisional) | P3-04, P3-05 |
+| §6 Stability | 8 hours of mixed load (provisional) | P3-16 |
+| §6 Tests without a GPU | Always run in CI | P0-04, P1-13 |
 
-### 仕様の解釈
+### Interpreting the specification
 
-実装で迷わないよう、次のように解釈する。異論があれば該当タスクの前に修正する。
+To avoid doubt while building, these points are read as follows. Objections should be raised before the task concerned.
 
-- **「厳密モードは近似なし」**: 基準を「公式の INT4 重み + INT8 活性値 + グローバル層の Q8 KV」とし、それに対して追加の近似をしないという意味に取る。
-- **「出力が一致」**: 浮動小数点の計算順序で微小な差が出るため、ビット一致ではなく、ログ確率の許容差と分布の検定で判定する。
-- **「主戦場での明確な優位」**: 投機 ON の単一と複数リクエストを対象とする。投機 OFF の結果も必ず公表する。
+- **"Strict mode has no approximations"**: the baseline is "official INT4 weights + INT8 activations + Q8 KV in global layers", with no further approximation on top.
+- **"Outputs match"**: the order of floating-point operations causes tiny differences, so this is judged by a tolerance on log probabilities and tests of distributions, not by bits.
+- **"A clear advantage on the main battleground"**: covers one and several requests with speculation. Results without speculation are always published too.
 
-### 主なリスク
+### Main risks
 
-| リスク | 兆候 | 対応 |
+| Risk | Sign | Response |
 |---|---|---|
-| 同時実行の効率が仮定の 80% に届かない | P0-09 で 1 ステップが 220 ms を超える | 内訳を調べ、G0 で方針を見直す |
-| 内蔵 GPU がドライバ更新などで使えなくなる | 起動時の確認で失敗する | CPU だけで計算する。発熱後の速度は約 2〜3 割下がる |
-| 発熱で事前測定より遅くなる | 10 分後の合計帯域が 48 GB/s(T = 16)を下回る | 分担を見直し(P2-04)、持続速度を公表値とする |
-| WDDM の遅延で PCIe に隙間が出る | P0-09 で 90% に届かない | 投入方法の調整(P2-03)、Linux との差の切り分け |
-| 投機が当たらない | 説明文で 1 ステップ 2 トークン前後 | T を自動で短くし、ツリーと n-gram で補う |
-| ノート PC の発熱で測定がぶれる | 反復間の差が大きい | 温度とクロックを記録し、両エンジンを交互に測る |
-| Linux を検証できない(P3-19) | 環境が用意できない | 未検証と明記し、性能の主張は Windows に限る |
+| Running everything together falls short of the assumed 80% efficiency | A step takes over 220 ms in P0-09 | Study the breakdown and reconsider at G0 |
+| The integrated GPU stops working, for example after a driver update | The check at startup fails | Compute on the CPU alone. About 20–30% slower when hot |
+| Heat makes it slower than measured beforehand | Total bandwidth after 10 minutes is below 48 GB/s (T = 16) | Revise the split (P2-04) and publish sustained speeds |
+| WDDM delays leave gaps on PCIe | P0-09 does not reach 90% | Adjust how work is submitted (P2-03); isolate the difference from Linux |
+| Speculation misses often | About 2 tokens per step on explanatory text | Shorten T automatically and make up for it with trees and n-grams |
+| Laptop heat makes measurements unsteady | Large differences between runs | Record temperatures and clocks, and alternate the two engines |
+| Linux cannot be tested (P3-19) | No environment available | Mark it clearly as not tested, and limit performance claims to Windows |
 
-## 7. 記録
+## 7. Log
 
-完了したタスク、測定値、判断を新しい順に 1 行ずつ追記する。
+Finished tasks, measurements and decisions, one line each, newest first.
 
-- 2026-12-23 **P3-16a 完了。** Qwen3.8 27B で、元の GGUF との KL は 0.0138(同じ精度の llama.cpp は 0.0131)。並列、投機、書き出しの共有、層の移動、取り消しのどれでも、トークン列が一致した。公式クライアントでの会話、JSON Schema、ツール呼び出しも合格。速度は単一の平均 13.8 tok/s で、同じ精度の llama.cpp の 1.95 倍。投機なしの単一だけは 0.94 倍で負けている。Llama 系と Qwen3 は、実物では未検証のまま残す。
-- 2026-12-23 実物で見つけて直したもの: 制御トークンの番号のずれ(返答が空になる)、推論を閉じた入力で JSON の前に推論を始める、推論中のマスクの計算が 1 個 2 ms かかる、変換の遅さ(671 秒 → 100 秒)、サーバーの既定の同時数でドラフターが外れる。
-- 2026-12-23 導入を 1 行のコマンドと `basalt launch` にまとめた。zip の作成、導入、2 回目の導入、変換、起動、API の利用までを手元の zip で確かめた。Release の公開とライセンスの決定が残る。
-- 2026-12-22 P3-17 の README とライセンスの一覧を作り、README の手順(変換、計画、サーバー、`top`、API)が動くことを確かめた。P3-16a と P3-16 の結果を載せるまでは未完了とする。
-- 2026-12-22 8 時間の試験(P3-16)の準備として、別のプロセスが実際に VRAM を埋める負荷を `tools/soak.py` に加えた。短い試行では、常駐する層が 8 から 3 まで減り、空きが戻ると 8 に戻った。
-- 2026-12-22 約 6,000 トークンの入力の処理に 124〜131 秒かかった(毎秒約 46 トークン)。改善案は、入力処理のときだけ 1 ステップを 256 トークンほどに増やし、すべての FFN を GPU へ送って計算すること。1 ステップの上限 64 は KV と木の表現の前提になっているため、変更は大きい。Phase 3 には含めず、同時数に応じたドラフターの自動切り替えとともに、次の候補とする。
-- 2026-12-22 P3-16a の実装まで完了し、実物のモデルでの確認(取得に承認が必要)が残る。Q4_K と Q6_K の行列積は参照実装とビット単位で一致し、Llama と Qwen3 の構造の小さなモデルも、丸めの揺らぎの範囲で参照実装と合った。この形式の重みは、すべて VRAM に載る場合だけ動く。ツール呼び出しは Muse Glimmer だけに対応する。
-- 2026-12-22 P3-09 完了。`basalt top` の表示の有無を交互に 4 組比べ、差は +0.03、+0.01、−0.10、−0.39 tok/s。同じ条件での繰り返しのばらつき(11.8〜14.5 tok/s)より小さい。
-- 2026-12-22 P3-02 完了。8 接続のランダム切断を 30 分続け(切断 430 回、完了 208 件)、専用メモリの増加は 1 MiB、VRAM とハンドルの増加はなかった。
-- 2026-12-22 P3-06、P3-07 完了。公式クライアントで、呼び出し、結果を渡した続き、`required`、関数の指定を確かめた。引数は逐次でも JSON として読める。`mode: "fast"` は警告を付けて厳密モードで実行する(`API.md`)。
-- 2026-12-22 P3-01、P3-03、P3-08 完了。公式の Python クライアント(openai)で、一覧、会話、続きが、通常と逐次の両方で同じ内容になった。不正なスキーマは 400 で断る。計測値は自作の書き出しにした。
-- 2026-12-22 P3-05 完了。制約の有無で出力が同じになる質問(64 トークン、交互に 3 回ずつ)で、速度の低下は 3.6%。最後の 1 回だけが遅く、それを除くと 1% 前後。別の 120 トークンの測定(2 問 × 2 回ずつ)では 0.8%。マスクは 1 個あたり 56〜188 µs。
-- 2026-12-22 P3-04 完了。実際のモデルで、制約した出力のトークン列が投機の有無によらず一致した(4 問 × 110 トークン、greedy と抽選が半数ずつ)。最後まで生成した 6 件はすべてスキーマに合った。指示と形が食い違う質問 2 件を含む。空白を無制限に許すと、モデルが空白だけを出し続けることがあったため、値の間の空白を制限した。
-- 2026-12-22 P2-24(G2)は続行。ユーザーが Phase 3 までの実施と、コミット、プッシュ、プルリクエスト、マージを指示した。
-- 2026-12-22 **G2 の判定待ち(P2-24)。** 資料は `G2.md`。Phase 3 への移行はユーザーが決める。
-- 2026-12-22 P2-23 完了。llama.cpp と交互に 2 回ずつ測り、単一・投機ありは 16.43 対 4.83 tok/s(3.40 倍)。入力処理を含む合計は 6 条件すべてで 1.33〜2.64 倍。負けているのは、並列の TTFT と、すべて VRAM に載る場合の入力処理を含む合計(0.98 倍、4 件で 0.87 倍)。
-- 2026-12-22 P2-19 完了。CPU の結果をまとめて写す変更だけを採用した。先行投入と可逆圧縮は、上限でも T = 8 で約 3% のため見送った(`DESIGN.md` 4.1)。
-- 2026-12-22 P2-17 完了。測り直しで英語 94.0%、JSON 94.9% と条件を下回り、時間の見積もりを直した。一度遅いと見なした T を選ばなくなる不具合だった。修正後は、幅 8 と 24 の固定に対して 97.1〜100.8%(各 2 回)。別の 2 回の測定でも、幅 8 に対して 95.7% 以上。
-- 2026-12-22 P2-09、P2-21、P2-22 完了。実際のモデルで、約 2,000 トークンの入力が割り込む間も、ほかの 2 件の出力の間隔は最大 427 ms(上限 600 ms)。空き VRAM の値だけを偽ると、受付制限、同時数、投機幅、常駐層の順に縮小し、約 15 秒ごとに 1 段ずつ戻った。出力は 6 件とも一致。
-- 2026-12-22 P2-06〜P2-08、P2-10〜P2-16、P2-18、P2-20 完了。相乗り、投機、書き出しの共有、担当の移動で、比べたすべてのトークン列が一致した(`QUALITY.md`)。取り消し 1,000 回で KV と VRAM の漏れはなく、止まるまで最大 58 ms。共有により、4 件で計算するトークンが 3,170 から 936 に減った。
-- 2026-12-22 **P2-05 は 90% に届かず、内訳を記録した。** T = 8 の合計は 41〜44 GB/s で、上限 57.3 GB/s の約 71〜77%。1 ステップのうち、CPU が RTX 4060 を待つ時間が 33〜42 ms、その他が 13〜18 ms ある。
-- 2026-12-22 P2-04 完了。手動の最良に対し、開始直後は T = 1 / 8 / 14 で 97.9 / 100.1 / 98.4%。300 秒の連続負荷のあとは 98.8 / 88.8 / 100.8% で、T = 8 が一度下回った。同じ 300 秒の負荷で測り直すと 97.1% と 96.7%。下回った回は RAM 側の帯域が一時的に落ちており、外乱と判断した。
-- 2026-12-22 P2-01〜P2-03 完了。Compute Sanitizer の memcheck で不正アクセスなし(行列積など一部のテストは対象外)。Nsight Systems で、サンプリングとドラフトの間も、リングバッファに空きがあれば転送が続くことを確かめた。投入から開始までは中央値 49 µs、99% 点 161 µs で、事前測定(26、60 µs)より長い。トレースの負荷を含む値で、1 ステップへの影響は 1% 未満。
-- 2026-12-22 P1-28 は続行。ユーザーが Phase 2 までの実施と、コミット、プッシュ、プルリクエスト、マージを指示した。
-- 2026-12-22 **G1 の判定待ち(P1-28)。** 資料は `G1.md`。Phase 2 への移行はユーザーが決める。
-- 2026-12-22 **P1-17b は未達。** 内蔵 GPU のカーネルは参照実装とビット単位で一致し、使えない PC では CPU だけで続ける。しかし、発熱後の T = 8 の合計は 50 GB/s に届かなかった。カーネル単体で 36〜37 GB/s(発熱前は 48 GB/s)、エンジン全体を 5 分間動かして約 41 GB/s。CPU の計算を L1 キャッシュに収まる単位に区切る案は、交互の測定で速くならず、元に戻した。電源モードと冷却台の比較(P0-09 の残り)は未実施。
-- 2026-12-22 P1-25 完了。ドラフターの無効化と再計算、VRAM + RAM 不足、最小枠不足、Attention が VRAM に載らない場合を、実際のコマンドで確かめた。不足時は必要量と不足量を表示し、終了コード 3 で終わる。
-- 2026-12-22 P1-21 完了。llama.cpp の CUDA 版と 698 か所で比べ、KL の平均は 0.0091。llama.cpp の CPU 版と CUDA 版の差(0.0138)より小さい。許容差と根拠は `QUALITY.md`。許容差は測定結果を見たあとで決めた。
-- 2026-12-22 P1-20、P1-22、P1-22a、P1-23、P1-24 完了。実際のモデルで、担当の割り当て、まとめて計算する数、内蔵 GPU の有無を変えた 4 通りのロジットがビット単位で一致した。単一・投機なしで 6.30 tok/s(8 問 × 64 トークンを 2 回、6.25〜6.31)。T = 8 の 1 ステップは開始直後 166 ms、発熱後 183 ms 前後(5 分間、ドラフターなし)。
-- 2026-12-22 まれに 1 ステップが数百 ms〜数秒延びる問題を直した。原因は、参加が遅れた 1 本のスレッドを全員が待つ作りだった。遅れたスレッドを待たない計算プールに変えた(`DESIGN.md` 6.2)。
-- 2026-12-22 P1-11 完了。較正直後の予測誤差は T = 1 で 0.0%、T = 8 で +0.4%、T = 64 で −4.4%(各 9 回の中央値)。T = 64 は続けて動かすと 965 ms から約 1,260 ms まで延び、予測は最大で約 26% 短くなる。
-- 2026-12-22 P1-14〜P1-19 完了。P1-15 は、読み込んだ全テンソルを BLAKE3 で照合する。GPU へ送ったあとの値は、担当を変えても出力が一致することと、行列積のテストで確かめた。P1-17a は、PCIe 転送と同時の T = 6 で 45.1〜46.4 GB/s(発熱前、15 秒の測定を 2 回)。発熱後は 30〜33 GB/s に下がる。
-- 2026-12-22 内蔵 GPU との受け渡しは、カーネルが書く旗では古い値が見えることがあった。map / unmap とイベントの完了で整合を取る。
-- 2026-12-22 P1-09、P1-10、P1-12、P1-13 完了。この PC の DXGI の予算の残りは 7,188 MiB。ρ は「毎ステップ読む重み(入力埋め込みを除く)のうち、VRAM に置ける割合」と定義した。仕様の本文が手元にないため、Tier 0〜3 と 3 領域は、計画書の数値(ρ 約 0.36、ρ_tier2 約 0.21)に合うように解釈している(`plan.rs`)。
-- 2026-12-22 P1-08 完了。文章 22 種類と会話 8 種類(日本語、絵文字、ツール定義、推論の強さ)で、llama.cpp とトークン列が一致した。期待値は `tools/fixtures/text.py` で作る。
-- 2026-12-22 P1-01〜P1-07 完了。本体とドラフターの全テンソルで、変換後の値が元とビット単位で一致した。変換は 16.2 GB を 14 秒。Q4_K と Q6_K の量子化は公式ビルドの ggml と出力が一致した。SafeTensors は合成したモデルだけで確かめ、実物の HF チェックポイントでは未検証。
-- 2026-12-22 設計の「4.125 bit で可逆」は、ドラフターでは成り立つが、本体では成り立たなかった。1 ブロック 133 バイト(4.156 bit)に改めた。
-- 2026-12-22 G0 は続行。ユーザーが Phase 1 までの実施を指示した。
-- 2026-12-22 P0-09 の測定。4 者を同時に動かす試作で、T = 8 の 1 ステップは開始直後 217 ms、発熱後 232〜240 ms。220 ms の目標は未達。単一の平均の予測は約 14〜15 tok/s になった。冷却台と電源モードの比較は未実施。
-- 2026-12-22 P0-04、P0-06、P0-07、P0-08、P0-10 完了。CI は Windows と Ubuntu で成功。llama.cpp の最良値は単一 4.6 tok/s、4 並列の生成速度の合計 9.3 tok/s(`BASELINE.md`)。コストモデルは設計の試算と試作の実測を再現した。
-- 2026-12-22 P0-02、P0-03、P0-05 完了。Rust 8 クレートの雛形、ABI v1 を返す共有ライブラリ、GoogleTest 1 件が通った。モデル 2 点の SHA-256 は配布元と一致した。
-- 2026-12-22 目標を 20 tok/s に変更した。
-- 2026-12-22 P0-01 完了。CUDA 13.5.79、CMake 4.5.2、Ninja 1.13.2 を導入し、MSVC 14.51 でビルドした CUDA プログラムが GPU 上で正しく動いた。手順は `SETUP.md`。
-- 2026-12-22 設計判断を一任され、CPU と内蔵 GPU の利用、高速モードの廃止、目標値、Linux の後回しを確定した。P1-26、P1-27、P3-10〜P3-15 を削除し、P1-17b、P1-22a、P3-19 を追加した(削除した番号は再利用しない)。内蔵 GPU、発熱後の帯域、往復時間、ツリー検証の効果を実測した。
-- 2026-12-22 対象を Muse Glimmer 1.5 30B + DFlash-2 に変更。帯域、CPU カーネル、受理長、VRAM 上限、スパース化の品質を測り、`DESIGN.md` を作成した。
-- 2026-12-22 計画を作成。PCIe と RAM の帯域を実測した。
+- 2026-12-23 **Renamed from Basalt to Densil (the owner's decision).** This covers the command, crates, C ABI, environment variables, metrics and data folders. The first 8 bytes of `.dnst` changed from `BSLTDNST` to `DNSLDNST`, so files converted earlier need converting again. The license is MIT. The documentation is now in English, with a Japanese version in `docs/ja/`.
+- 2026-12-23 **P3-16a done.** For Qwen3.8 27B, KL from the original GGUF is 0.0138 (0.0131 for llama.cpp at the same precision). Token sequences matched with simultaneous requests, speculation, shared prefixes, moving layers and cancellation. Conversation, JSON Schema and tool calls passed with the official client. One request averages 13.8 tok/s, 1.95 times llama.cpp at the same precision. Only one request without speculation loses, at 0.94 times. The Llama family and Qwen3 stay marked as not tested with real models.
+- 2026-12-23 Found and fixed with the real model: control tokens with shifted numbers (empty replies), reasoning started before JSON when the input had already closed it, 2 ms per mask during reasoning, slow conversion (671 to 100 seconds), and the drafter dropping out at the server's default number of simultaneous requests.
+- 2026-12-23 Installation is now one command plus `densil launch`. Creating the zip, installing, installing again, converting, starting and using the API were checked with a local zip. Publishing a release and choosing a license remain.
+- 2026-12-22 Wrote the README and license list for P3-17 and confirmed that the README's steps work (convert, plan, server, `top`, API). It stays open until the results of P3-16a and P3-16 are in.
+- 2026-12-22 To prepare for the 8-hour test (P3-16), `tools/soak.py` gained a load in which another process really fills VRAM. In a short trial, resident layers fell from 8 to 3 and returned to 8 once memory was free again.
+- 2026-12-22 Reading an input of about 6,000 tokens took 124–131 seconds (about 46 tokens per second). One idea is to raise the step to about 256 tokens only while reading input, sending every FFN layer to the GPU. The limit of 64 per step is built into the KV cache and the tree representation, so this is a big change. It is left out of Phase 3 and becomes a candidate for later, along with switching the drafter automatically by request count.
+- 2026-12-22 The implementation of P3-16a is done; checking with real models (downloads need approval) remains. Q4_K and Q6_K matrix products match the reference implementation bit for bit, and small models with the Llama and Qwen3 structures agree with it within rounding. Weights in this form run only if they all fit in VRAM. Tool calls are supported only for Muse Glimmer.
+- 2026-12-22 P3-09 done. Four alternating pairs with and without `densil top` differed by +0.03, +0.01, −0.10 and −0.39 tok/s, less than the variation between runs under the same conditions (11.8–14.5 tok/s).
+- 2026-12-22 P3-02 done. After 30 minutes of random disconnects over 8 connections (430 disconnected, 208 completed), private memory grew by 1 MiB, and VRAM and handles did not grow.
+- 2026-12-22 P3-06 and P3-07 done. Calls, continuing with a result, `required` and naming a function were checked with the official client. Arguments can be read as JSON even when streamed. `mode: "fast"` runs in strict mode with a warning ([API.md](API.md)).
+- 2026-12-22 P3-01, P3-03 and P3-08 done. With the official Python client (openai), listing, chat and completion gave the same content with and without streaming. Invalid schemas are refused with 400. Metrics use our own writer.
+- 2026-12-22 P3-05 done. On a prompt whose output is the same with and without the constraint (64 tokens, 3 alternating runs each), speed fell by 3.6%. Only the last run was slow; without it, about 1%. A separate measurement at 120 tokens (2 prompts × 2 runs) gave 0.8%. Each mask takes 56–188 µs.
+- 2026-12-22 P3-04 done. With the real model, constrained token sequences matched with and without speculation (4 prompts × 110 tokens, half greedy and half sampled). All 6 outputs that finished fit the schema, including 2 prompts whose instructions contradicted it. With unlimited whitespace the model sometimes produced nothing but spaces, so whitespace between values is limited.
+- 2026-12-22 P2-24 (G2): continue. The owner asked for work through Phase 3, with commits, pushes, pull requests and merges.
+- 2026-12-22 **Waiting for the G2 decision (P2-24).** The material is in [G2.md](G2.md). The owner decides whether to go on to Phase 3.
+- 2026-12-22 P2-23 done. Measured alternately with llama.cpp, twice each: 16.43 against 4.83 tok/s for one request with speculation (3.40 times). The total with input is 1.33–2.64 times in all 6 conditions. Densil loses on TTFT with several requests, and on the total with input when everything fits in VRAM (0.98 times; 0.87 with 4 requests).
+- 2026-12-22 P2-19 done. Only copying the CPU's results in one go was adopted. Early submission and lossless compression were not, as even their upper limit is about 3% at T = 8 ([DESIGN.md](DESIGN.md), section 4.1).
+- 2026-12-22 P2-17 done. A new measurement missed the criterion with 94.0% for English and 94.9% for JSON, so the time estimate was fixed: a T once judged slow was never picked again. After the fix, 97.1–100.8% against fixed widths of 8 and 24 (2 runs each). Two further runs gave at least 95.7% against width 8.
+- 2026-12-22 P2-09, P2-21 and P2-22 done. With the real model, the longest gap between tokens of 2 other requests was 427 ms (limit 600 ms) while an input of about 2,000 tokens was read. Faking only the free-VRAM value reduced admissions, simultaneous requests, speculation width and resident layers in that order, and each came back one stage at a time, about every 15 seconds. All 6 outputs matched.
+- 2026-12-22 P2-06 to P2-08, P2-10 to P2-16, P2-18 and P2-20 done. With batching, speculation, shared prefixes and moving layers, every token sequence compared was identical ([QUALITY.md](QUALITY.md)). 1,000 cancellations left no KV or VRAM leaks, and stopping took at most 58 ms. Sharing cut the tokens computed for 4 requests from 3,170 to 936.
+- 2026-12-22 **P2-05 fell short of 90%, and the breakdown was recorded.** The total at T = 8 is 41–44 GB/s, about 71–77% of the 57.3 GB/s limit. In each step, the CPU waits 33–42 ms for the RTX 4060 and spends 13–18 ms on other things.
+- 2026-12-22 P2-04 done. Against the best found by hand, 97.9 / 100.1 / 98.4% at T = 1 / 8 / 14 just after starting, and 98.8 / 88.8 / 100.8% after 300 seconds of continuous load, with T = 8 falling short once. Measured again under the same load, it gave 97.1% and 96.7%. RAM-side bandwidth had dropped briefly in the run that fell short, so it was judged to be outside interference.
+- 2026-12-22 P2-01 to P2-03 done. Compute Sanitizer's memcheck found no invalid accesses (some tests, such as the matrix products, were not covered). Nsight Systems confirmed that transfers continue during sampling and drafting as long as the ring buffer has room. From submission to start takes a median of 49 µs and 161 µs at the 99th percentile, longer than measured beforehand (26 and 60 µs). This includes tracing overhead, and the effect on a step is under 1%.
+- 2026-12-22 P1-28: continue. The owner asked for work through Phase 2, with commits, pushes, pull requests and merges.
+- 2026-12-22 **Waiting for the G1 decision (P1-28).** The material is in [G1.md](G1.md). The owner decides whether to go on to Phase 2.
+- 2026-12-22 **P1-17b not met.** The integrated GPU kernel matches the reference implementation bit for bit, and PCs that cannot use it continue on the CPU alone. But the total at T = 8 when hot did not reach 50 GB/s: 36–37 GB/s for the kernel alone (48 before heating up), and about 41 GB/s running the whole engine for 5 minutes. Splitting the CPU work into pieces that fit the L1 cache was no faster in alternating measurements and was reverted. The power mode and cooling pad comparisons (the rest of P0-09) have not been done.
+- 2026-12-22 P1-25 done. Replanning without the drafter, too little VRAM + RAM, too little for the minimum, and attention not fitting in VRAM were checked with the real command. A shortage shows the amounts needed and missing and exits with code 3.
+- 2026-12-22 P1-21 done. Compared with llama.cpp's CUDA version at 698 positions, the mean KL is 0.0091, less than the difference between llama.cpp's CPU and CUDA versions (0.0138). The tolerance and its reasons are in [QUALITY.md](QUALITY.md). It was set after seeing the measurements.
+- 2026-12-22 P1-20, P1-22, P1-22a, P1-23 and P1-24 done. With the real model, logits matched bit for bit in 4 setups that varied layer roles, tokens computed together and use of the integrated GPU. 6.30 tok/s for one request without speculation (8 prompts × 64 tokens, twice, 6.25–6.31). A step at T = 8 takes 166 ms just after starting and about 183 ms when hot (5 minutes, no drafter).
+- 2026-12-22 Fixed a rare problem where a step took hundreds of milliseconds to seconds longer. Every thread was waiting for one that joined late. The new compute pool does not wait for late threads ([DESIGN.md](DESIGN.md), section 6.2).
+- 2026-12-22 P1-11 done. Right after calibration, the prediction error is 0.0% at T = 1, +0.4% at T = 8 and −4.4% at T = 64 (median of 9 runs each). Run continuously, T = 64 grows from 965 ms to about 1,260 ms, so the prediction can be up to about 26% short.
+- 2026-12-22 P1-14 to P1-19 done. P1-15 checks every tensor it loads with BLAKE3. Values already sent to the GPU were checked by the output staying the same when roles change, and by tests of the matrix products. P1-17a reaches 45.1–46.4 GB/s at T = 6 alongside PCIe transfers (before heating up, two 15-second runs), falling to 30–33 GB/s when hot.
+- 2026-12-22 When exchanging data with the integrated GPU, a flag written by the kernel could show an old value. Consistency now relies on map / unmap and event completion.
+- 2026-12-22 P1-09, P1-10, P1-12 and P1-13 done. The remaining DXGI budget on this PC is 7,188 MiB. ρ is defined as "the share of weights read every step (excluding input embeddings) that fits in VRAM". The text of the specification is not at hand, so Tiers 0–3 and the 3 regions are interpreted to fit the plan's numbers (ρ about 0.36, ρ_tier2 about 0.21) (`plan.rs`).
+- 2026-12-22 P1-08 done. Token sequences matched llama.cpp for 22 kinds of text and 8 kinds of conversation (Japanese, emoji, tool definitions, reasoning effort). `tools/fixtures/text.py` generates the expected values.
+- 2026-12-22 P1-01 to P1-07 done. For every tensor of the main model and the drafter, the converted values match the originals bit for bit. Converting 16.2 GB took 14 seconds. Q4_K and Q6_K quantization matched the official ggml build. SafeTensors has only been checked with a synthetic model, not with a real HF checkpoint.
+- 2026-12-22 The design's "lossless at 4.125 bits" holds for the drafter but not for the main model. Changed to 133 bytes per block (4.156 bits).
+- 2026-12-22 G0: continue. The owner asked for work through Phase 1.
+- 2026-12-22 Measurements for P0-09. In the prototype running all four parts together, a step at T = 8 takes 217 ms just after starting and 232–240 ms when hot, missing the goal of 220 ms. The predicted average for one request is now about 14–15 tok/s. The cooling pad and power mode comparisons have not been done.
+- 2026-12-22 P0-04, P0-06, P0-07, P0-08 and P0-10 done. CI passes on Windows and Ubuntu. llama.cpp's best values are 4.6 tok/s for one request and 9.3 tok/s of total generation for 4 ([BASELINE.md](BASELINE.md)). The cost model reproduced the design's estimates and the prototype's measurements.
+- 2026-12-22 P0-02, P0-03 and P0-05 done. The skeleton of 8 Rust crates, a shared library returning ABI v1, and one GoogleTest passed. The SHA-256 of both models matched the publisher's.
+- 2026-12-22 Changed the goal to 20 tok/s.
+- 2026-12-22 P0-01 done. Installed CUDA 13.5.79, CMake 4.5.2 and Ninja 1.13.2, and a CUDA program built with MSVC 14.51 ran correctly on the GPU. The steps are in [SETUP.md](SETUP.md).
+- 2026-12-22 With the design decisions delegated, settled on using the CPU and the integrated GPU, dropping fast mode, the goal, and leaving Linux for later. Removed P1-26, P1-27 and P3-10 to P3-15, and added P1-17b, P1-22a and P3-19 (removed numbers are not reused). Measured the integrated GPU, bandwidth when hot, round-trip times and the effect of tree checking.
+- 2026-12-22 Changed the target to Muse Glimmer 1.5 30B + DFlash-2. Measured bandwidth, CPU kernels, accepted length, the VRAM limit and the quality of sparsification, and wrote [DESIGN.md](DESIGN.md).
+- 2026-12-22 Wrote the plan. Measured PCIe and RAM bandwidth.
 
-## 8. 参考資料
+## 8. References
 
-- [CUDA 13.5 Windows 導入ガイド(対応コンパイラ)](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/index.html)
-- [llama.cpp の投機デコード](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md)、[サーバーのオプション](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+- [CUDA 13.5 installation guide for Windows (supported compilers)](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/index.html)
+- [Speculative decoding in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md), [server options](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
 - [llguidance](https://github.com/guidance-ai/llguidance)
 - [Strata](https://github.com/ro99/strata)
 - [DFlash / DFlash 2](https://github.com/z-lab/dflash)
-- [Muse Glimmer 1.5 30B GGUF のモデルカード](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)、[構造の解説](https://sebastianraschka.com/llm-architecture-gallery/models/muse-glimmer-1-5-30b/)
-- [DFlash 2 の解説](https://inco.ai/blog/dflash2/)
-- [Windows の pinned メモリ上限に関する NVIDIA フォーラム](https://forums.developer.nvidia.com/t/change-limit-of-50-for-cudahostalloc-pinned-memory-on-windows-10-11/228235)
+- [Model card for Muse Glimmer 1.5 30B GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), [explanation of the architecture](https://sebastianraschka.com/llm-architecture-gallery/models/muse-glimmer-1-5-30b/)
+- [Explanation of DFlash 2](https://inco.ai/blog/dflash2/)
+- [NVIDIA forum on the pinned memory limit in Windows](https://forums.developer.nvidia.com/t/change-limit-of-50-for-cudahostalloc-pinned-memory-on-windows-10-11/228235)

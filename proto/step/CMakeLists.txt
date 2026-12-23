@@ -1,6 +1,6 @@
 # P0-09 の試作。製品コードではなく、1 ステップの時間を測るためだけに使う。
 cmake_minimum_required(VERSION 4.0)
-project(basalt_step_proto LANGUAGES CXX CUDA)
+project(densil_step_proto LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CUDA_STANDARD 20)
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/arch:AVX2>" "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>")

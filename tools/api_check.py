@@ -1,4 +1,4 @@
-"""起動中の `basalt serve` を、公式の Python クライアントで確かめる。
+"""起動中の `densil serve` を、公式の Python クライアントで確かめる。
 
     uv run --no-project --python 3.12 --with openai --with jsonschema tools/api_check.py [basic | schema | tools] [--port 8080]
 """
@@ -65,7 +65,7 @@ def ask(client, text, stream, **more):
     messages = text if isinstance(text, list) else [{"role": "user", "content": text}]
     if stream:
         more["stream_options"] = {"include_usage": True}
-    r = client.chat.completions.create(model="basalt", messages=messages, stream=stream,
+    r = client.chat.completions.create(model="densil", messages=messages, stream=stream,
                                        reasoning_effort="low", max_tokens=2000, **more)
     if stream:
         return gather(r)
@@ -82,7 +82,7 @@ def basic(client):
     print("応答:", a["content"], "/ 推論:", a["reasoning"][:60])
     assert a["content"] == b["content"] and a["reasoning"] == b["reasoning"], (a, b)
     assert a["usage"] is not None and a["usage"].completion_tokens == b["usage"].completion_tokens
-    p = {"model": "basalt", "prompt": "The capital of France is", "max_tokens": 12, "temperature": 0}
+    p = {"model": "densil", "prompt": "The capital of France is", "max_tokens": 12, "temperature": 0}
     whole = client.completions.create(**p).choices[0].text
     parts = "".join(c.choices[0].text for c in client.completions.create(stream=True, **p) if c.choices)
     print("続き:", repr(whole))

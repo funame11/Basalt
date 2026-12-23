@@ -1,5 +1,5 @@
 // 小さなモデルを C ABI から動かし、参照実装や、別の割り当てと比べる。
-#include "basalt_abi.h"
+#include "densil_abi.h"
 #include "engine.hpp"
 #include "reference.hpp"
 
@@ -9,7 +9,7 @@
 #include <future>
 #include <map>
 
-using namespace basalt;
+using namespace densil;
 
 namespace {
 
@@ -20,7 +20,7 @@ constexpr int DL = 2, DFF = 512, DHEADS = 8, DKV = 2, BLOCK = 8, TOP = 4, RANK =
 constexpr uint32_t TARGETS[] = {1, 3};
 constexpr size_t FEATURES = std::size(TARGETS);
 constexpr uint32_t DRAFT = 1000;  // ドラフターのテンソルは、層の番号にこれを足して区別する
-constexpr uint32_t DRAFT_ONCE = BASALT_NO_LAYER - 1;
+constexpr uint32_t DRAFT_ONCE = DENSIL_NO_LAYER - 1;
 
 bool global(int l) { return l % 4 == 3; }
 
@@ -37,7 +37,7 @@ struct Model {
       for (float& x : v) x = n(rng);
       vecs[{l, uint32_t(k)}] = v;
     };
-    mat(BASALT_NO_LAYER, TokenEmbd, V, D), mat(BASALT_NO_LAYER, Output, V, D), vec(BASALT_NO_LAYER, OutputNorm, D);
+    mat(DENSIL_NO_LAYER, TokenEmbd, V, D), mat(DENSIL_NO_LAYER, Output, V, D), vec(DENSIL_NO_LAYER, OutputNorm, D);
     for (int l = 0; l < LAYERS; ++l) {
       mat(l, AttnQ, QD, D), mat(l, AttnGate, QD, D), mat(l, AttnK, HEAD_DIM, D), mat(l, AttnV, HEAD_DIM, D), mat(l, AttnOutput, D, QD);
       mat(l, FfnGate, FF, D), mat(l, FfnUp, FF, D), mat(l, FfnDown, D, FF);
@@ -79,7 +79,7 @@ struct Model {
     const auto V1 = [&](uint32_t l, Kind k) { return &vecs.at({l, uint32_t(k)}); };
     std::vector<ref::Vec> context, h;
     for (const auto& f : features) context.push_back(ref::rms_norm(ref::matmul(mats.at({DRAFT_ONCE, FeatureProj}), ref::quantize(f)), V1(DRAFT_ONCE, FeatureNorm), 1e-5));
-    for (int t = 0; t < BLOCK; ++t) h.push_back(mats.at({BASALT_NO_LAYER, TokenEmbd}).row(t ? MASK : int(next)));
+    for (int t = 0; t < BLOCK; ++t) h.push_back(mats.at({DENSIL_NO_LAYER, TokenEmbd}).row(t ? MASK : int(next)));
     for (uint32_t l = DRAFT; l < DRAFT + DL; ++l) {
       const auto M = [&](Kind k) -> const ref::Matrix& { return mats.at({l, uint32_t(k)}); };
       // 前後を畳み込みで挟んだ 1 段
@@ -134,7 +134,7 @@ struct Model {
     std::vector<uint32_t> before(TOP, next);
     ids.clear();
     for (int t = 1; t < BLOCK; ++t) {
-      const auto x = ref::rms_norm(h[t], V1(DRAFT_ONCE, OutputNorm), 1e-5), l = ref::matmul(mats.at({BASALT_NO_LAYER, Output}), ref::quantize(x)), gate = bf16(DRAFT_ONCE, SelectorHidden, x);
+      const auto x = ref::rms_norm(h[t], V1(DRAFT_ONCE, OutputNorm), 1e-5), l = ref::matmul(mats.at({DENSIL_NO_LAYER, Output}), ref::quantize(x)), gate = bf16(DRAFT_ONCE, SelectorHidden, x);
       std::vector<uint32_t> order(V);
       for (int i = 0; i < V; ++i) order[i] = uint32_t(i);
       std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return l[a] > l[b]; });
@@ -155,7 +155,7 @@ struct Model {
     std::mt19937 rng(3);
     std::normal_distribution<float> noise(0, 1);
     std::vector<ref::Vec> h;
-    for (uint32_t t : tokens) h.push_back(ref::rms_norm(mats.at({BASALT_NO_LAYER, TokenEmbd}).row(t), nullptr, 1e-5));
+    for (uint32_t t : tokens) h.push_back(ref::rms_norm(mats.at({DENSIL_NO_LAYER, TokenEmbd}).row(t), nullptr, 1e-5));
     const auto add = [&](ref::Vec& a, const ref::Vec& b) {
       for (size_t i = 0; i < a.size(); ++i) a[i] += jitter ? b[i] * (1 + jitter * noise(rng)) : b[i];
     };
@@ -187,7 +187,7 @@ struct Model {
       }
     }
     for (auto& x : h) {
-      x = ref::matmul(mats.at({BASALT_NO_LAYER, Output}), ref::quantize(ref::rms_norm(x, &vecs.at({BASALT_NO_LAYER, OutputNorm}), 1e-5)));
+      x = ref::matmul(mats.at({DENSIL_NO_LAYER, Output}), ref::quantize(ref::rms_norm(x, &vecs.at({DENSIL_NO_LAYER, OutputNorm}), 1e-5)));
       for (float& v : x) v = CAP * std::tanh(v * SCALE / CAP);
     }
     return h;
@@ -202,7 +202,7 @@ const Model& model() {
 struct Seq {
   std::vector<uint32_t> g, l;
   uint32_t length = 0;
-  basalt_seq view() const { return {g.data(), l.data(), uint32_t(g.size()), length}; }
+  densil_seq view() const { return {g.data(), l.data(), uint32_t(g.size()), length}; }
 };
 
 // INT4_GROUP と同じ値を表す Q4_K。下限の項の丸めだけが変わる
@@ -228,83 +228,83 @@ struct Options {
 
 // places は層ごとの FFN の担当。G は常駐、S は転送、R は RAM。小文字なら Attention を転送する
 struct Handle {
-  basalt_engine* e = nullptr;
+  densil_engine* e = nullptr;
   uint32_t used = 0;
   explicit Handle(const std::string& places, Options o = {}) {
-    std::vector<basalt_layer> ls;
+    std::vector<densil_layer> ls;
     for (int l = 0; l < LAYERS; ++l) {
       const uint32_t p = place(places[l]);
       ls.push_back({p, 1u << p | (o.movable ? 6u : 0u), places[l] >= 'a', global(l) ? 0u : WINDOW, global(l) ? 0.f : 5e5f});
     }
-    const basalt_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, o.q4k ? BASALT_ENC_Q4_K : BASALT_ENC_INT4_GROUP, 0, TARGETS};
-    basalt_config c{};
+    const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, o.q4k ? DENSIL_ENC_Q4_K : DENSIL_ENC_INT4_GROUP, 0, TARGETS};
+    densil_config c{};
     c.struct_size = sizeof c;
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
     c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu;
-    c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP, c.matrix_encoding = c.head_encoding = o.q4k ? BASALT_ENC_Q4_K : BASALT_ENC_INT4_GROUP;
-    c.features = BASALT_MODEL_EMBED_NORM | BASALT_MODEL_ATTN_GATE | BASALT_MODEL_QK_NORM | BASALT_MODEL_POST_NORM;
+    c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP, c.matrix_encoding = c.head_encoding = o.q4k ? DENSIL_ENC_Q4_K : DENSIL_ENC_INT4_GROUP;
+    c.features = DENSIL_MODEL_EMBED_NORM | DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM | DENSIL_MODEL_POST_NORM;
     c.vram_budget = o.vram, c.pinned_budget = o.pinned, c.layers = ls.data(), c.draft = o.draft ? &d : nullptr;
-    if (basalt_engine_create(&c, &e)) return;
+    if (densil_engine_create(&c, &e)) return;
     const auto put = [&](std::pair<uint32_t, uint32_t> id, uint32_t enc, size_t r, size_t c2, const void* src, size_t n) {
-      const bool draft = id.first >= DRAFT && id.first != BASALT_NO_LAYER;
+      const bool draft = id.first >= DRAFT && id.first != DENSIL_NO_LAYER;
       if (draft && !o.draft) return;
-      const uint32_t layer = id.first == DRAFT_ONCE ? BASALT_NO_LAYER : draft ? id.first - DRAFT : id.first;
-      const basalt_tensor t{id.second, layer, enc, uint32_t(r), uint32_t(c2), draft, n};
+      const uint32_t layer = id.first == DRAFT_ONCE ? DENSIL_NO_LAYER : draft ? id.first - DRAFT : id.first;
+      const densil_tensor t{id.second, layer, enc, uint32_t(r), uint32_t(c2), draft, n};
       void* dst;
-      ok(basalt_tensor_begin(e, &t, &dst));
+      ok(densil_tensor_begin(e, &t, &dst));
       std::memcpy(dst, src, n);
-      ok(basalt_tensor_commit(e));
+      ok(densil_tensor_commit(e));
     };
     for (const auto& [id, m] : model().mats) {
       const auto b = o.q4k ? to_q4k(m) : std::vector<uint8_t>(m.blob.begin(), m.blob.begin() + ptrdiff_t(m.bytes()));
-      put(id, o.q4k ? BASALT_ENC_Q4_K : BASALT_ENC_INT4_GROUP, m.rows, m.cols, b.data(), b.size());
+      put(id, o.q4k ? DENSIL_ENC_Q4_K : DENSIL_ENC_INT4_GROUP, m.rows, m.cols, b.data(), b.size());
     }
-    EXPECT_EQ(basalt_engine_ready(e), BASALT_INVALID) << "重みがそろう前は断る";
+    EXPECT_EQ(densil_engine_ready(e), DENSIL_INVALID) << "重みがそろう前は断る";
     for (const auto& [id, v] : model().vecs) {
       const size_t rows = id.second == AttnConvBase || id.second == FfnConvBase ? 2 * TAPS : 1;
-      put(id, BASALT_ENC_F32, rows, v.size() / rows, v.data(), v.size() * 4);
+      put(id, DENSIL_ENC_F32, rows, v.size() / rows, v.data(), v.size() * 4);
     }
     for (const auto& [id, v] : model().halves) {
       const size_t cols = id.second == SelectorPrev || id.second == SelectorNext ? RANK : D;
-      put(id, BASALT_ENC_BF16, v.size() / cols, cols, v.data(), v.size() * 2);
+      put(id, DENSIL_ENC_BF16, v.size() / cols, cols, v.data(), v.size() * 2);
     }
-    ok(basalt_engine_ready(e));
+    ok(densil_engine_ready(e));
   }
-  ~Handle() { basalt_engine_destroy(e); }
+  ~Handle() { densil_engine_destroy(e); }
   static constexpr uint32_t BLOCKS = 13;
   static uint32_t place(char c) { return (c | 32) == 'g' ? 0u : (c | 32) == 's' ? 1u : 2u; }
-  static void ok(basalt_status s) { ASSERT_EQ(s, BASALT_OK) << basalt_last_error(); }
+  static void ok(densil_status s) { ASSERT_EQ(s, DENSIL_OK) << densil_last_error(); }
 
   // ブロックは飛び飛びの順に使い回す。同時に使う系列は、合わせて BLOCKS 個まで
   void grow(Seq& q, uint32_t length) {
-    while (q.g.size() * BASALT_KV_BLOCK < length) q.g.push_back(used * 5 % BLOCKS), q.l.push_back(used * 7 % BLOCKS), ++used;
+    while (q.g.size() * DENSIL_KV_BLOCK < length) q.g.push_back(used * 5 % BLOCKS), q.l.push_back(used * 7 % BLOCKS), ++used;
   }
   struct Result {
-    std::vector<basalt_output> out;
+    std::vector<densil_output> out;
     ref::Vec logits;
   };
   // 全トークンの次を求める。
-  uint64_t submit(const std::vector<Seq>& seqs, const std::vector<basalt_token>& tokens, basalt_sampling p = {0, 0, 1, 0, 0}) {
-    std::vector<basalt_seq> qs;
-    std::vector<basalt_pick> picks;
+  uint64_t submit(const std::vector<Seq>& seqs, const std::vector<densil_token>& tokens, densil_sampling p = {0, 0, 1, 0, 0}) {
+    std::vector<densil_seq> qs;
+    std::vector<densil_pick> picks;
     for (const Seq& q : seqs) qs.push_back(q.view());
-    for (uint32_t i = 0; i < tokens.size() && i < 32; ++i) picks.push_back({i, BASALT_NONE, p});
-    const basalt_step s{qs.data(), tokens.data(), picks.data(), uint32_t(qs.size()), uint32_t(tokens.size()), uint32_t(picks.size()), 0, BASALT_STEP_LOGITS, 0};
+    for (uint32_t i = 0; i < tokens.size() && i < 32; ++i) picks.push_back({i, DENSIL_NONE, p});
+    const densil_step s{qs.data(), tokens.data(), picks.data(), uint32_t(qs.size()), uint32_t(tokens.size()), uint32_t(picks.size()), 0, DENSIL_STEP_LOGITS, 0};
     uint64_t t = 0;
-    ok(basalt_step_submit(e, &s, &t));
+    ok(densil_step_submit(e, &s, &t));
     return t;
   }
   Result wait(uint64_t t, size_t n) {
-    Result r{std::vector<basalt_output>(n), ref::Vec(n * V)};
-    ok(basalt_step_wait(e, t, r.out.data(), r.logits.data()));
+    Result r{std::vector<densil_output>(n), ref::Vec(n * V)};
+    ok(densil_step_wait(e, t, r.out.data(), r.logits.data()));
     for (size_t k = 0; k < n; ++k) EXPECT_EQ(r.out[k].token, std::max_element(&r.logits[k * V], &r.logits[k * V] + V) - &r.logits[k * V]);
     return r;
   }
   // 系列ごとの、採用するトークン
   void commit(uint64_t t, std::vector<Seq>& seqs, const std::vector<std::vector<uint32_t>>& taken) {
-    std::vector<basalt_commit> c;
-    for (size_t i = 0; i < seqs.size(); ++i) grow(seqs[i], seqs[i].length + uint32_t(taken[i].size())), c.push_back({seqs[i].view(), taken[i].data(), uint32_t(taken[i].size()), 0, BASALT_NONE, 0});
-    ok(basalt_step_commit(e, t, c.data(), uint32_t(c.size())));
+    std::vector<densil_commit> c;
+    for (size_t i = 0; i < seqs.size(); ++i) grow(seqs[i], seqs[i].length + uint32_t(taken[i].size())), c.push_back({seqs[i].view(), taken[i].data(), uint32_t(taken[i].size()), 0, DENSIL_NONE, 0});
+    ok(densil_step_commit(e, t, c.data(), uint32_t(c.size())));
     for (size_t i = 0; i < seqs.size(); ++i) seqs[i].length += uint32_t(taken[i].size());
   }
 
@@ -314,9 +314,9 @@ struct Handle {
     std::vector<Seq> qs{q};
     for (uint32_t i = 0; qs[0].length < tokens.size(); ++i) {
       const uint32_t p = qs[0].length, n = std::min<uint32_t>(counts[i % counts.size()], uint32_t(tokens.size()) - p);
-      std::vector<basalt_token> b;
+      std::vector<densil_token> b;
       std::vector<uint32_t> taken;
-      for (uint32_t k = 0; k < n; ++k) b.push_back({tokens[p + k], 0, k ? k - 1 : BASALT_NONE}), taken.push_back(k);
+      for (uint32_t k = 0; k < n; ++k) b.push_back({tokens[p + k], 0, k ? k - 1 : DENSIL_NONE}), taken.push_back(k);
       const uint64_t t = submit(qs, b);
       const auto l = wait(t, n).logits;
       commit(t, qs, {taken});
@@ -332,13 +332,13 @@ struct Handle {
   void place_all(const std::string& places) {
     std::vector<uint32_t> p;
     for (char c : places) p.push_back(place(c));
-    ok(basalt_engine_set_places(e, p.data(), LAYERS));
+    ok(densil_engine_set_places(e, p.data(), LAYERS));
   }
   std::pair<std::vector<uint32_t>, ref::Vec> draft(const std::vector<Seq>& qs, const std::vector<uint32_t>& next) {
-    std::vector<basalt_draft> d;
+    std::vector<densil_draft> d;
     for (size_t i = 0; i < qs.size(); ++i) d.push_back({qs[i].view(), next[i], 0});
     std::pair<std::vector<uint32_t>, ref::Vec> r{qs.size() * (BLOCK - 1) * TOP, qs.size() * (BLOCK - 1) * TOP * TOP};
-    ok(basalt_draft_run(e, d.data(), uint32_t(d.size()), r.first.data(), r.second.data()));
+    ok(densil_draft_run(e, d.data(), uint32_t(d.size()), r.first.data(), r.second.data()));
     return r;
   }
 };
@@ -354,7 +354,7 @@ bool equal(const ref::Vec& a, const ref::Vec& b) { return a.size() == b.size() &
 
 }  // namespace
 
-TEST(Abi, LibraryReportsHeaderVersion) { EXPECT_EQ(basalt_abi_version(), BASALT_ABI_VERSION); }
+TEST(Abi, LibraryReportsHeaderVersion) { EXPECT_EQ(densil_abi_version(), DENSIL_ABI_VERSION); }
 
 // 丸めの差は、INT8 化の段階で 1 目盛りの差に広がる。その大きさは、参照実装に単精度の丸めと同じ程度の
 // 揺らぎを入れて測り、エンジンの差がそれと同程度に収まることを確かめる。
@@ -388,7 +388,7 @@ TEST(Engine, PlacementDoesNotChangeTheResult) {
       Handle h(places, {.igpu = igpu});
       EXPECT_TRUE(equal(h.run(t, {1, 16, 3, 8, 13}), want)) << places << " 内蔵 GPU " << igpu;
       for (float f : {0.f, .3f, 1.f}) {
-        ASSERT_EQ(basalt_engine_set_igpu_share(h.e, f, 1 - f), BASALT_OK);
+        ASSERT_EQ(densil_engine_set_igpu_share(h.e, f, 1 - f), DENSIL_OK);
         EXPECT_TRUE(equal(h.run(t, {16, 5}), want)) << places << " 割合 " << f;
       }
     }
@@ -400,8 +400,8 @@ TEST(Engine, PlacesChangeBetweenSteps) {
   const auto want = Handle("GGGG").run(t, {16});
   Handle h("GGSR", {.movable = true});
   const auto vram = [&] {
-    basalt_info i;
-    Handle::ok(basalt_engine_info(h.e, &i));
+    densil_info i;
+    Handle::ok(densil_engine_info(h.e, &i));
     return i.vram_used;
   };
   const auto before = vram();
@@ -419,8 +419,8 @@ TEST(Engine, PlacesChangeBetweenSteps) {
   // 写しのない場所へは移せない
   Handle fixed("GSRG");
   const uint32_t bad[] = {0, 2, 2, 0}, off[] = {1, 1, 2, 0};
-  EXPECT_EQ(basalt_engine_set_places(fixed.e, bad, LAYERS), BASALT_INVALID);
-  EXPECT_EQ(basalt_engine_set_places(fixed.e, off, LAYERS), BASALT_INVALID);
+  EXPECT_EQ(densil_engine_set_places(fixed.e, bad, LAYERS), DENSIL_INVALID);
+  EXPECT_EQ(densil_engine_set_places(fixed.e, off, LAYERS), DENSIL_INVALID);
   EXPECT_TRUE(equal(fixed.run(t, {16}), want)) << "断った後も、そのまま使える";
 }
 
@@ -433,13 +433,13 @@ TEST(Engine, SequencesDoNotAffectEachOther) {
   std::vector<Seq> qs(4);
   std::mt19937 r(2);
   for (bool more = true; more;) {
-    std::vector<basalt_token> b;
+    std::vector<densil_token> b;
     std::vector<std::vector<uint32_t>> taken(4);
     more = false;
     for (uint32_t i = 0; i < 4; ++i)
       for (uint32_t k = 0, n = r() % 9; k < n && qs[i].length + k < t[i].size(); ++k) {
         const auto at = uint32_t(b.size());
-        b.push_back({t[i][qs[i].length + k], i, k ? taken[i].back() : BASALT_NONE}), taken[i].push_back(at);
+        b.push_back({t[i][qs[i].length + k], i, k ? taken[i].back() : DENSIL_NONE}), taken[i].push_back(at);
       }
     if (!b.empty()) {
       const uint64_t k = h.submit(qs, b);
@@ -462,13 +462,13 @@ TEST(Engine, TreesMatchPlainDecoding) {
   std::mt19937 r(8);
   while (qs[0].length < t.size()) {
     const uint32_t p = qs[0].length, depth = std::min<uint32_t>(1 + r() % 8, uint32_t(t.size()) - p);
-    std::vector<basalt_token> b;
+    std::vector<densil_token> b;
     std::vector<uint32_t> path;
     while (path.size() < depth) {
       // 外れた枝を先に置き、祖先の番号が飛び飛びになるようにする
-      for (uint32_t k = r() % 3; k; --k) b.push_back({uint32_t(r() % V), 0, b.empty() ? BASALT_NONE : uint32_t(r() % b.size())});
+      for (uint32_t k = r() % 3; k; --k) b.push_back({uint32_t(r() % V), 0, b.empty() ? DENSIL_NONE : uint32_t(r() % b.size())});
       const auto at = uint32_t(b.size());
-      b.push_back({t[p + path.size()], 0, path.empty() ? BASALT_NONE : path.back()}), path.push_back(at);
+      b.push_back({t[p + path.size()], 0, path.empty() ? DENSIL_NONE : path.back()}), path.push_back(at);
     }
     const uint64_t k = h.submit(qs, b);
     const auto l = h.wait(k, b.size()).logits;
@@ -491,7 +491,7 @@ TEST(Engine, PrefixesAreSharedByCopyingOneBlock) {
   qb.length = 300, qb.g.resize(1), qb.l.resize(1);
   h.grow(qb, 300);
   const uint32_t g[] = {qa.g[1], qb.g[1]}, l[] = {qa.l[1], qb.l[1]};
-  Handle::ok(basalt_kv_copy(h.e, g, 1, l, 1));
+  Handle::ok(densil_kv_copy(h.e, g, 1, l, 1));
   EXPECT_TRUE(equal(h.run(qb, b, {9}), part(want, 300, 400)));
   const auto one = h.draft({qb}, {5});
   Seq fresh;
@@ -505,14 +505,14 @@ TEST(Engine, PrefillWithoutOutputs) {
   const auto want = h.run(t, {16});
   std::vector<Seq> qs(1);
   for (uint32_t p = 0; p < 384; p += 64) {
-    std::vector<basalt_token> b;
+    std::vector<densil_token> b;
     std::vector<uint32_t> taken;
-    for (uint32_t k = 0; k < 64; ++k) b.push_back({t[p + k], 0, k ? k - 1 : BASALT_NONE}), taken.push_back(k);
+    for (uint32_t k = 0; k < 64; ++k) b.push_back({t[p + k], 0, k ? k - 1 : DENSIL_NONE}), taken.push_back(k);
     const auto q = qs[0].view();
-    const basalt_step s{&q, b.data(), nullptr, 1, 64, 0, 0, 0, 0};
+    const densil_step s{&q, b.data(), nullptr, 1, 64, 0, 0, 0, 0};
     uint64_t k;
-    Handle::ok(basalt_step_submit(h.e, &s, &k));
-    Handle::ok(basalt_step_wait(h.e, k, nullptr, nullptr));
+    Handle::ok(densil_step_submit(h.e, &s, &k));
+    Handle::ok(densil_step_wait(h.e, k, nullptr, nullptr));
     h.commit(k, qs, {taken});
   }
   EXPECT_TRUE(equal(h.run(qs[0], t, {16}), part(want, 384, 16)));
@@ -520,25 +520,25 @@ TEST(Engine, PrefillWithoutOutputs) {
 
 TEST(Engine, MasksArriveDuringTheStep) {
   Handle h("GRSG");
-  const basalt_seq q{nullptr, nullptr, 0, 0};
-  const basalt_token b[] = {{3, 0, BASALT_NONE}, {4, 0, 0}, {5, 0, 1}};
-  const basalt_sampling p{9, 1, 1, 0, 0};
-  const basalt_pick picks[] = {{0, 1, p}, {1, 0, p}, {2, BASALT_NONE, {0, 0, 1, 0, 0}}};
-  const basalt_step s{&q, b, picks, 1, 3, 3, 2, 0, 0};
+  const densil_seq q{nullptr, nullptr, 0, 0};
+  const densil_token b[] = {{3, 0, DENSIL_NONE}, {4, 0, 0}, {5, 0, 1}};
+  const densil_sampling p{9, 1, 1, 0, 0};
+  const densil_pick picks[] = {{0, 1, p}, {1, 0, p}, {2, DENSIL_NONE, {0, 0, 1, 0, 0}}};
+  const densil_step s{&q, b, picks, 1, 3, 3, 2, 0, 0};
   uint64_t k;
-  basalt_output o[3];
+  densil_output o[3];
   std::vector<uint32_t> bits(V / 32 * 2);
   bits[2] = 1 << 5, bits[V / 32 + 1] = 1 << 4;
-  Handle::ok(basalt_step_submit(h.e, &s, &k));
-  EXPECT_EQ(basalt_step_mask(h.e, k, bits.data(), V / 32), BASALT_INVALID);
-  Handle::ok(basalt_step_mask(h.e, k, bits.data(), V / 32 * 2));
-  Handle::ok(basalt_step_wait(h.e, k, o, nullptr));
+  Handle::ok(densil_step_submit(h.e, &s, &k));
+  EXPECT_EQ(densil_step_mask(h.e, k, bits.data(), V / 32), DENSIL_INVALID);
+  Handle::ok(densil_step_mask(h.e, k, bits.data(), V / 32 * 2));
+  Handle::ok(densil_step_wait(h.e, k, o, nullptr));
   EXPECT_EQ(o[0].token, 36u);
   EXPECT_EQ(o[1].token, 69u);
-  Handle::ok(basalt_step_submit(h.e, &s, &k));  // マスクを待っている途中でも取り消せる
-  Handle::ok(basalt_step_cancel(h.e, k));
-  EXPECT_EQ(basalt_step_wait(h.e, k, o, nullptr), BASALT_CANCELLED);
-  Handle::ok(basalt_step_submit(h.e, &s, &k));  // 待っている途中で破棄しても止まらない
+  Handle::ok(densil_step_submit(h.e, &s, &k));  // マスクを待っている途中でも取り消せる
+  Handle::ok(densil_step_cancel(h.e, k));
+  EXPECT_EQ(densil_step_wait(h.e, k, o, nullptr), DENSIL_CANCELLED);
+  Handle::ok(densil_step_submit(h.e, &s, &k));  // 待っている途中で破棄しても止まらない
 }
 
 // 途中で取り消しても KV は変わらず、転送の順序も元に戻る。
@@ -550,14 +550,14 @@ TEST(Engine, CancelledStepsLeaveNoTrace) {
   ref::Vec got;
   int cancelled = 0;
   for (uint32_t end = 10; end <= t.size(); end += 10) {
-    std::vector<basalt_token> b;
-    for (uint32_t k = 0; k < 40; ++k) b.push_back({uint32_t(k * 3), 0, k ? k - 1 : BASALT_NONE});
+    std::vector<densil_token> b;
+    for (uint32_t k = 0; k < 40; ++k) b.push_back({uint32_t(k * 3), 0, k ? k - 1 : DENSIL_NONE});
     const uint64_t k = h.submit({q}, b);
     for (const auto t0 = Clock::now(); ns(t0, Clock::now()) < end * 5000ull;) {}  // 0.05〜1 ミリ秒
-    Handle::ok(basalt_step_cancel(h.e, k));
-    const auto r = basalt_step_wait(h.e, k, nullptr, nullptr);
-    ASSERT_TRUE(r == BASALT_OK || r == BASALT_CANCELLED) << basalt_last_error();
-    cancelled += r == BASALT_CANCELLED;
+    Handle::ok(densil_step_cancel(h.e, k));
+    const auto r = densil_step_wait(h.e, k, nullptr, nullptr);
+    ASSERT_TRUE(r == DENSIL_OK || r == DENSIL_CANCELLED) << densil_last_error();
+    cancelled += r == DENSIL_CANCELLED;
     const auto l = h.run(q, {t.begin(), t.begin() + end}, {16});
     got.insert(got.end(), l.begin(), l.end());
   }
@@ -621,10 +621,10 @@ TEST(Engine, StatsAccountForEveryLayer) {
   Handle h("GSRR");
   const auto t = text(64);
   h.run(t, {8});
-  basalt_stats s;
-  basalt_info i;
-  Handle::ok(basalt_engine_stats(h.e, &s));
-  Handle::ok(basalt_engine_info(h.e, &i));
+  densil_stats s;
+  densil_info i;
+  Handle::ok(densil_engine_stats(h.e, &s));
+  Handle::ok(densil_engine_info(h.e, &i));
   const size_t layer = 2 * Mat::bytes(FF, D) + Mat::bytes(D, FF);
   EXPECT_EQ(s.steps, 8u);
   EXPECT_EQ(s.tokens, 64u);
@@ -637,9 +637,9 @@ TEST(Engine, StatsAccountForEveryLayer) {
   EXPECT_LT(s.gpu_busy_ns, s.step_ns);
   EXPECT_LE(i.vram_used, i.vram_budget);
   EXPECT_GT(i.pcie_peak, 1e9);
-  basalt_layer_time times[8];
+  densil_layer_time times[8];
   uint32_t n;
-  Handle::ok(basalt_engine_timeline(h.e, times, 8, &n));
+  Handle::ok(densil_engine_timeline(h.e, times, 8, &n));
   ASSERT_EQ(n, 2u);
   EXPECT_EQ(times[1].layer, 3u);
   EXPECT_GT(times[1].begin, times[0].end);
@@ -647,32 +647,32 @@ TEST(Engine, StatsAccountForEveryLayer) {
 
 TEST(Engine, RefusesWhatDoesNotFit) {
   EXPECT_EQ(Handle("GGGG", {.vram = 1 << 20}).e, nullptr);
-  EXPECT_NE(std::string(basalt_last_error()).find("予算"), std::string::npos);
+  EXPECT_NE(std::string(densil_last_error()).find("予算"), std::string::npos);
   EXPECT_EQ(Handle("GSSG", {.pinned = 1 << 20}).e, nullptr);
-  EXPECT_NE(std::string(basalt_last_error()).find("固定メモリ"), std::string::npos);
+  EXPECT_NE(std::string(densil_last_error()).find("固定メモリ"), std::string::npos);
   Handle h("GGGG");
-  const uint32_t ok[] = {0, 1}, bad[] = {Handle::BLOCKS, 1}, gone[] = {BASALT_NONE, 1};
+  const uint32_t ok[] = {0, 1}, bad[] = {Handle::BLOCKS, 1}, gone[] = {DENSIL_NONE, 1};
   uint64_t k = 0;
-  const auto submit = [&](basalt_seq q, std::vector<basalt_token> b) {
-    const basalt_step s{&q, b.data(), nullptr, 1, uint32_t(b.size()), 0, 0, 0, 0};
-    return basalt_step_submit(h.e, &s, &k);
+  const auto submit = [&](densil_seq q, std::vector<densil_token> b) {
+    const densil_step s{&q, b.data(), nullptr, 1, uint32_t(b.size()), 0, 0, 0, 0};
+    return densil_step_submit(h.e, &s, &k);
   };
-  const basalt_token first{0, 0, BASALT_NONE};
-  EXPECT_EQ(submit({ok, ok, 0, 0}, {{V, 0, BASALT_NONE}}), BASALT_INVALID) << "語彙の外";
-  EXPECT_EQ(submit({ok, ok, 0, 0}, {{0, 1, BASALT_NONE}}), BASALT_INVALID) << "ない系列";
-  EXPECT_EQ(submit({ok, ok, 0, 0}, {{0, 0, 0}}), BASALT_INVALID) << "自分が親";
-  EXPECT_EQ(submit({ok, ok, 1, 300}, {first}), BASALT_INVALID) << "表が短い";
-  EXPECT_EQ(submit({bad, ok, 2, 300}, {first}), BASALT_INVALID) << "ないブロック";
-  EXPECT_EQ(submit({ok, gone, 2, 300}, {first}), BASALT_INVALID) << "まだ範囲にあるブロックを返した";
-  EXPECT_EQ(submit({ok, ok, 3, CONTEXT}, {first}), BASALT_INVALID) << "長すぎる";
-  Handle::ok(submit({ok, gone, 2, 400}, {first, {0, 0, BASALT_NONE}}));
-  EXPECT_EQ(submit({ok, ok, 0, 0}, {first}), BASALT_INVALID) << "前のステップが終わっていない";
-  Handle::ok(basalt_step_wait(h.e, k, nullptr, nullptr));
+  const densil_token first{0, 0, DENSIL_NONE};
+  EXPECT_EQ(submit({ok, ok, 0, 0}, {{V, 0, DENSIL_NONE}}), DENSIL_INVALID) << "語彙の外";
+  EXPECT_EQ(submit({ok, ok, 0, 0}, {{0, 1, DENSIL_NONE}}), DENSIL_INVALID) << "ない系列";
+  EXPECT_EQ(submit({ok, ok, 0, 0}, {{0, 0, 0}}), DENSIL_INVALID) << "自分が親";
+  EXPECT_EQ(submit({ok, ok, 1, 300}, {first}), DENSIL_INVALID) << "表が短い";
+  EXPECT_EQ(submit({bad, ok, 2, 300}, {first}), DENSIL_INVALID) << "ないブロック";
+  EXPECT_EQ(submit({ok, gone, 2, 300}, {first}), DENSIL_INVALID) << "まだ範囲にあるブロックを返した";
+  EXPECT_EQ(submit({ok, ok, 3, CONTEXT}, {first}), DENSIL_INVALID) << "長すぎる";
+  Handle::ok(submit({ok, gone, 2, 400}, {first, {0, 0, DENSIL_NONE}}));
+  EXPECT_EQ(submit({ok, ok, 0, 0}, {first}), DENSIL_INVALID) << "前のステップが終わっていない";
+  Handle::ok(densil_step_wait(h.e, k, nullptr, nullptr));
   const uint32_t both[] = {0, 1};
-  const basalt_commit c{{ok, gone, 2, 400}, both, 2, 0, BASALT_NONE, 0};
-  EXPECT_EQ(basalt_step_commit(h.e, k, &c, 1), BASALT_INVALID) << "兄弟は 1 本の枝ではない";
-  EXPECT_EQ(basalt_draft_run(h.e, nullptr, 0, nullptr, nullptr), BASALT_INVALID) << "ドラフターがない";
-  EXPECT_EQ(basalt_step_wait(h.e, k, nullptr, nullptr), BASALT_INVALID);
+  const densil_commit c{{ok, gone, 2, 400}, both, 2, 0, DENSIL_NONE, 0};
+  EXPECT_EQ(densil_step_commit(h.e, k, &c, 1), DENSIL_INVALID) << "兄弟は 1 本の枝ではない";
+  EXPECT_EQ(densil_draft_run(h.e, nullptr, 0, nullptr, nullptr), DENSIL_INVALID) << "ドラフターがない";
+  EXPECT_EQ(densil_step_wait(h.e, k, nullptr, nullptr), DENSIL_INVALID);
 }
 
 // 作っては壊すことを繰り返しても、VRAM が減っていかない。
@@ -685,7 +685,7 @@ TEST(Engine, ReleasesEverything) {
   const auto before = free_mib();
   for (int i = 0; i < 20; ++i) {
     Handle h("GSRG");
-    ASSERT_NE(h.e, nullptr) << basalt_last_error();
+    ASSERT_NE(h.e, nullptr) << densil_last_error();
   }
   EXPECT_LE(before, free_mib() + 16);
 }

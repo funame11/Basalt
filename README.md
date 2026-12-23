@@ -1,100 +1,118 @@
-<h1 align="center">Basalt</h1>
+<h1 align="center">Densil</h1>
 
-<h3 align="center">VRAM に収まらない大きな AI を、ノート PC 1 台で動かす。</h3>
-<p align="center">27B〜30B のモデルと、手元で会話し、API から使えます。</p>
+<h3 align="center">Run AI models too big for your graphics card, on one laptop.</h3>
+<p align="center">Chat with 27B–30B models locally, or use them through an API.</p>
 
 <p align="center">
-  <a href="#モデル">モデル</a> · <a href="#導入"><b>導入</b></a> ·
-  <a href="#必要なもの">必要なもの</a> · <a href="#使い方">使い方</a> ·
-  <a href="#速さ">速さ</a> · <a href="#文書">文書</a>
+  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
+  <a href="#hardware">Hardware</a> · <a href="#using-it">Using it</a> ·
+  <a href="#speed">Speed</a> · <a href="#help">Help</a>
 </p>
 
-NVIDIA GPU、CPU、内蔵 GPU が 1 つのモデルを分担して計算します。速くするために出力を変えることはありません。分担、投機、同時実行のどれを変えても、同じ PC なら同じ返事になります。
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2011-0078d4" alt="Windows 11">
+  <img src="https://img.shields.io/badge/GPU-NVIDIA%20RTX-76b900" alt="NVIDIA RTX">
+</p>
 
-## モデル
+<p align="center"><sub><b>English</b> · <a href="README.ja.md">日本語</a></sub></p>
 
-| モデル | 取得 | 速さ | 特徴 |
+**Free, open source, and yours to run.** Your NVIDIA GPU, CPU and integrated GPU share the work of a single model. Densil never changes the output to go faster: however the work is split, drafted ahead or batched, the same PC gives the same reply.
+
+## Models
+
+| Model | Download | Speed | Good for |
 |---|---|---|---|
-| **Qwen3.8 27B** | 21.5 GB | 13.8 tok/s | 推論の強さを選べる。推論なしも可 |
-| **Muse Glimmer 1.5 30B** | 17.6 GB | 16.4 tok/s | 2 つのうちで速い |
+| **Qwen3.8 27B** | 21.5 GB | 13.8 tok/s | Adjustable reasoning, or none at all |
+| **Muse Glimmer 1.5 30B** | 17.6 GB | 16.4 tok/s | The faster of the two |
 
-速さは、RTX 4060 Laptop(VRAM 8 GB)で 1 件ずつ動かしたときの平均です。どちらもツール呼び出しと JSON Schema に対応します。[選び方と、ほかの GGUF](docs/MODELS.md)
+Speeds are averages for one request at a time on an RTX 4060 Laptop with 8 GB of VRAM. Both models support tool calls and JSON Schema.
 
-## 導入
+Not sure which to pick, or have your own GGUF? [Choose a model](docs/MODELS.md).
 
-PowerShell で実行します。管理者の権限、CUDA Toolkit、Python は要りません。
+## Install
 
-```powershell
-irm https://raw.githubusercontent.com/funame11/Basalt/main/install.ps1 | iex
-```
-
-続けて、モデルを選びます。取得、検査、変換、起動まで案内します。
+Run this in PowerShell. You don't need administrator rights, the CUDA Toolkit or Python.
 
 ```powershell
-basalt launch
+irm https://raw.githubusercontent.com/funame11/Densil/main/install.ps1 | iex
 ```
 
-> **最初の Release はまだ公開していません。** 公開するまで、上のコマンドは使えません。それまでは [ソースからビルド](docs/SETUP.md) してください。
+Then pick a model. Densil downloads, checks, converts and starts it for you.
 
-[詳しい導入の説明](docs/INSTALL.md) · [ソースからのビルド](docs/SETUP.md) · [困ったとき](docs/TROUBLESHOOTING.md)
+```powershell
+densil launch
+```
 
-## 必要なもの
+> [!IMPORTANT]
+> **The first release is not out yet**, so the install command does not work for now. Until then, [build from source](docs/SETUP.md).
 
-| 項目 | 条件 |
+> [!NOTE]
+> The program's own messages are in Japanese for now.
+
+[Full install guide](docs/INSTALL.md) · [Build from source](docs/SETUP.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+
+## Hardware
+
+| | You need |
 |---|---|
-| OS | Windows 11 |
-| GPU | NVIDIA RTX 20 シリーズ以降、VRAM 8 GB、ドライバ 580 以降 |
-| RAM | 32 GB |
-| ディスク | 用意するときに約 40 GB、その後はモデル 1 つにつき約 17 GB |
+| **System** | Windows 11 |
+| **Graphics card** | NVIDIA RTX 20 series or newer, 8 GB of VRAM, driver 580 or newer |
+| **RAM** | 32 GB |
+| **Disk** | About 40 GB during setup, then about 17 GB per model |
 
-確かめた PC は、RTX 4060 Laptop と Core i7-13620H の 1 台だけです。Linux は未検証です。
+Densil has been tested on one PC only: an RTX 4060 Laptop with a Core i7-13620H. Linux is untested.
 
-## 使い方
+## Using it
 
-| したいこと | コマンド |
+| To do this | Run |
 |---|---|
-| 対話する | `basalt launch qwen3.8 --chat` |
-| API サーバーを動かす | `basalt launch qwen3.8 --serve` |
-| 速さと配置を見る | `basalt top`(サーバーを動かしている間、別のウィンドウで) |
-| この PC に合わせて調整する | `basalt doctor <モデル.dnst> --calibrate` |
+| Chat in the terminal | `densil launch qwen3.8 --chat` |
+| Start the API server | `densil launch qwen3.8 --serve` |
+| Watch speed and memory | `densil top` (in another window, while the server runs) |
+| Tune for your PC | `densil doctor <model.dnst> --calibrate` |
 
-API は OpenAI 互換です。接続先を `http://127.0.0.1:8080/v1` にすれば、OpenAI に対応したツールから使えます。
+The API is OpenAI-compatible. Point any tool that supports OpenAI at `http://127.0.0.1:8080/v1`:
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
-r = client.chat.completions.create(model="basalt", messages=[{"role": "user", "content": "こんにちは"}])
+r = client.chat.completions.create(model="densil", messages=[{"role": "user", "content": "Hello"}])
 print(r.choices[0].message.content)
 ```
 
-認証はありません。既定では、この PC からしか接続できません。[API の説明](docs/API.md)
+There is no authentication. By default, only your own PC can connect. [API guide](docs/API.md)
 
-## 速さ
+## Speed
 
-同じ PC で、同じ精度の重みを使う llama.cpp(b13525、設定は調整済み)と比べました。
+Compared with llama.cpp (b13525, tuned settings) on the same PC, with weights at the same precision:
 
-| 1 件の生成速度(tok/s) | llama.cpp | Basalt | 比 |
+| Speed per request (tok/s) | llama.cpp | Densil | Ratio |
 |---|---|---|---|
-| Qwen3.8 27B、1 件 | 7.1 | **13.8** | 1.95 倍 |
-| Qwen3.8 27B、同時 4 件 | 2.4 | **5.5** | 2.33 倍 |
-| Muse Glimmer 1.5 30B、1 件 | 4.8 | **16.4** | 3.40 倍 |
-| Muse Glimmer 1.5 30B、同時 4 件 | 2.2 | **8.3** | 3.78 倍 |
+| Qwen3.8 27B, 1 request | 7.1 | **13.8** | 1.95× |
+| Qwen3.8 27B, 4 at once | 2.4 | **5.5** | 2.33× |
+| Muse Glimmer 1.5 30B, 1 request | 4.8 | **16.4** | 3.40× |
+| Muse Glimmer 1.5 30B, 4 at once | 2.2 | **8.3** | 3.78× |
 
-どちらも投機(DFlash-2)を使った値です。使わない場合、Qwen3.8 の 1 件では 5.2 対 4.9 で、llama.cpp のほうがわずかに速くなります。
+Both engines use speculative decoding (DFlash-2) here. Without it, llama.cpp is slightly faster on a single Qwen3.8 request: 5.2 against 4.9.
 
-**苦手なこと。** 長い入力を読むのは遅く、毎秒 40〜50 トークンほどです。数千トークンの文書を渡すと、1〜2 分待ちます。同時に多くのリクエストを送ると、最初の返事までの時間は llama.cpp より長くなります。使い続けて熱くなると、1〜2 割遅くなります。[測定の条件と、負けている点](docs/BASELINE.md)
+**Where Densil is weak**
 
-## 文書
+- **Long inputs are slow to read**, at about 40–50 tokens per second. A document of a few thousand tokens takes one to two minutes.
+- **With many requests at once**, the first token takes longer than with llama.cpp.
+- **Under sustained load**, a hot laptop runs 10–20% slower.
 
-| 使う人向け | 仕組みを知りたい人向け |
+[How this was measured, and where Densil loses](docs/BASELINE.md)
+
+## Help
+
+| Using Densil | How it works |
 |---|---|
-| [導入](docs/INSTALL.md) | [設計と根拠](docs/DESIGN.md) |
-| [モデルを選ぶ](docs/MODELS.md) | [出力の品質](docs/QUALITY.md) |
-| [API](docs/API.md) | [速度の比較](docs/BASELINE.md) |
-| [困ったとき](docs/TROUBLESHOOTING.md) | [計算の順序と丸め](docs/NUMERICS.md)、[ファイル形式](docs/FORMAT.md)、[エンジンの境界](docs/ABI.md) |
-| | [ソースからのビルド](docs/SETUP.md)、[計画と記録](docs/PLAN.md) |
+| [Install guide](docs/INSTALL.md) | [Design and evidence](docs/DESIGN.md) |
+| [Choose a model](docs/MODELS.md) | [Output quality](docs/QUALITY.md) |
+| [API guide](docs/API.md) | [Benchmarks](docs/BASELINE.md) |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | [Arithmetic and rounding](docs/NUMERICS.md) · [File format](docs/FORMAT.md) · [Engine ABI](docs/ABI.md) |
+| [Report a bug](https://github.com/funame11/Densil/issues) | [Build from source](docs/SETUP.md) · [Plan and log](docs/PLAN.md) |
 
-## ライセンス
-
-Basalt 自体のライセンスは、まだ決まっていません。 使っている第三者のソフトウェアは [THIRD_PARTY.md](THIRD_PARTY.md) にあります。モデルには、それぞれの配布元の条件が適用されます。
+[MIT license](LICENSE) · [Third-party software](THIRD_PARTY.md) · Each model comes under its publisher's own terms.

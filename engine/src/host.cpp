@@ -9,7 +9,7 @@
 #  include <sys/mman.h>
 #endif
 
-namespace basalt {
+namespace densil {
 
 HostMem::HostMem(size_t bytes) : n_(pages(bytes)) {
 #ifdef _WIN32
@@ -18,7 +18,7 @@ HostMem::HostMem(size_t bytes) : n_(pages(bytes)) {
   void* p = mmap(nullptr, n_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   p_ = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
 #endif
-  if (!p_) fail(BASALT_NO_MEMORY, "RAM を " + std::to_string(n_ >> 20) + " MiB 確保できません");
+  if (!p_) fail(DENSIL_NO_MEMORY, "RAM を " + std::to_string(n_ >> 20) + " MiB 確保できません");
 }
 
 HostMem::~HostMem() {
@@ -123,4 +123,4 @@ void Pool::run(int parts, const std::function<void(int)>& job) {
   while (left_.load(std::memory_order_acquire)) _mm_pause();
 }
 
-}  // namespace basalt
+}  // namespace densil

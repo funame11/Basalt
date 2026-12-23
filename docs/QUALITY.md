@@ -1,131 +1,133 @@
-# 出力の品質
+<sub><b>English</b> · <a href="ja/QUALITY.md">日本語</a></sub>
 
-Basalt の出力が正しいことを、性質の違う方法で確かめる。
+# Output quality
 
-| 確かめること | 方法 | 基準 |
+Densil's output is checked in several different ways.
+
+| Question | Method | Requirement |
 |---|---|---|
-| 計算が仕様どおりか | 計算順序の文書(`NUMERICS.md`)をそのまま書いた参照実装と比べる | FFN と活性値の量子化はビット単位で一致。Attention は許容誤差内 |
-| 担当や割合で結果が変わらないか | 実際のモデルで設定を変え、ロジットのファイルを比べる | ビット単位で一致 |
-| 投機、相乗り、共有で結果が変わらないか | 同じ質問を、進め方だけ変えて生成する | トークン列が一致 |
-| モデルの読み方や構造に誤りがないか | 同じ重みを使う llama.cpp と、位置ごとの確率を比べる | 下の許容差 |
+| Does the arithmetic follow the specification? | Compare with a reference implementation written directly from [NUMERICS.md](NUMERICS.md) | FFN and activation quantization match bit for bit; attention is within tolerance |
+| Does the result depend on which device does the work? | Change the settings with a real model and compare logit files | Bit-for-bit match |
+| Do speculation, batching or sharing change the result? | Generate replies to the same prompts in different ways | Same tokens |
+| Is the model read and built correctly? | Compare probabilities at each position with llama.cpp using the same weights | Within the tolerance below |
 
-## llama.cpp との比較
+## Comparison with llama.cpp
 
-2026-12-22 に、llama.cpp b13525 と、同じ GGUF(INT4-Q4_K)から変換した `.dnst` で測った。Phase 2 でブロック単位の KV に変えたあとに測り直し、Basalt の値はすべて同じだった。
+Measured on 2026-12-22 with llama.cpp b13525 and a `.dnst` converted from the same GGUF (INT4-Q4_K). It was measured again after Phase 2 switched to a block-based KV cache, and every Densil value was the same.
 
-### 許容差の根拠
+### Why this tolerance
 
-重みは同じでも、活性値(行列積の入力)の扱いが違うため、確率は一致しない。
+Even with identical weights, probabilities differ because each implementation handles activations (the inputs to the matrix products) differently.
 
-| 実装 | 活性値 | グローバル層の KV |
+| Implementation | Activations | KV of global layers |
 |---|---|---|
-| llama.cpp CUDA | INT8、**32 個**ごとに 1 つの係数(Q8_1) | f16 |
-| llama.cpp CPU | INT8、**256 個**ごとに 1 つの係数(Q8_K) | f16 |
-| Basalt | INT8、**256 個**ごとに 1 つの係数 | INT8 |
+| llama.cpp CUDA | INT8, one coefficient per **32** elements (Q8_1) | f16 |
+| llama.cpp CPU | INT8, one coefficient per **256** elements (Q8_K) | f16 |
+| Densil | INT8, one coefficient per **256** elements | INT8 |
 
-llama.cpp の活性値の扱いは、同じコミットの `ggml/src/ggml-cuda/mmq.cu` と `ggml-common.h` で確かめた。
+llama.cpp's handling was confirmed in `ggml/src/ggml-cuda/mmq.cu` and `ggml-common.h` at the same commit.
 
-CUDA 版は係数の単位が最も細かく、丸めの誤差が小さいので基準にする。llama.cpp の CPU 版と CUDA 版は、どちらも正しいとされている実装である。そこで、**この 2 つの間の差を「量子化方式の違いで生じる差」の大きさとみなし**、Basalt と CUDA 版の差がその 1.5 倍以内に収まることを求める。1.5 倍は、参照実装との比較(`engine/tests/engine_test.cpp`)で使っている余裕と同じにした。モデルの構造、正規化、位置の扱いなどを誤れば、差は特定の位置だけでなく全体に広がるため、平均だけでなく中央値でも判定する。
+The CUDA version is the baseline because it has the finest coefficients and so the smallest rounding error. llama.cpp's CPU and CUDA versions are both considered correct. **The difference between those two therefore shows how much a different quantization scheme can matter**, and Densil must stay within 1.5 times that difference from the CUDA version. The factor 1.5 is the same margin used against the reference implementation (`engine/tests/engine_test.cpp`). A mistake in the model structure, normalization or positions would spread differences everywhere, not just to certain positions, so the median is checked as well as the mean.
 
-この許容差は、3 者の測定結果を見たあとで決めた。今後の変更の合否には、同じ基準をそのまま使う。
+This tolerance was set after seeing the measurements of all three. Future changes will be judged by the same standard.
 
-### 結果
+### Results
 
-10 系列(コード、日本語、英語、JSON など)、7,794 トークンのうち 698 か所で比べた。CUDA 版を基準とする。
+698 positions out of 7,794 tokens in 10 sequences (code, Japanese, English, JSON and others), with the CUDA version as the baseline:
 
-| 指標 | Basalt | llama.cpp CPU | 許容差 | 判定 |
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
 |---|---|---|---|---|
-| KL ダイバージェンスの平均 | 0.0091 | 0.0138 | 0.0207 以下 | 合格 |
-| 同、中央値 | 0.0024 | 0.0019 | 0.0028 以下 | 合格 |
-| 実際の次のトークンの対数確率の差、平均 | 0.092 | 0.099 | 0.149 以下 | 合格 |
-| 最も確率の高いトークンの一致 | 96.1 % | 95.3 % | 93.3 % 以上 | 合格 |
-| 負の対数尤度(CUDA 版は 3.170) | 3.162 | 3.164 | 差が 0.02 以下 | 合格 |
-| 位置 2,112 以降(140 か所)の KL の平均 | 0.0078 | 0.0238 | 0.0357 以下 | 合格 |
+| KL divergence, mean | 0.0091 | 0.0138 | ≤ 0.0207 | Pass |
+| KL divergence, median | 0.0024 | 0.0019 | ≤ 0.0028 | Pass |
+| Difference in log probability of the actual next token, mean | 0.092 | 0.099 | ≤ 0.149 | Pass |
+| Same most likely token | 96.1% | 95.3% | ≥ 93.3% | Pass |
+| Negative log likelihood (CUDA: 3.170) | 3.162 | 3.164 | Within 0.02 | Pass |
+| KL mean from position 2,112 on (140 positions) | 0.0078 | 0.0238 | ≤ 0.0357 | Pass |
 
-- 最後の行は、ローカル層の範囲(2,048)を超え、古い KV のブロックを返したあとの位置である。離れた位置で差が広がる様子はない。
-- KL の最大値は Basalt が 0.62、CPU 版が 2.21。どちらも、差が大きいのは一部の位置に限られる。
-- 負の対数尤度は 3 者でほぼ等しく、Basalt の予測が全体として悪くなってはいない。
+- The last row covers positions past the local-layer window (2,048), after old KV blocks have been released. The difference shows no sign of growing at distant positions.
+- The largest KL was 0.62 for Densil and 2.21 for the CPU version. In both, large differences are limited to a few positions.
+- Negative log likelihood is almost the same for all three, so Densil's predictions are not worse overall.
 
-### 限界
+### Limits
 
-- 1 つのモデル、10 系列だけの結果である。ほかのモデルでは測り直す。
-- 比べたのは位置ごとの確率で、長い文章を生成したときの品質や、ベンチマークの正答率は測っていない。
-- 許容差の範囲に収まる小さな誤りは、この比較では見つけられない。その部分は参照実装とのテストで補う。
+- This covers one model and 10 sequences only. Other models need their own measurement.
+- It compares probabilities at each position. The quality of long generated texts and benchmark scores was not measured.
+- Small errors within the tolerance cannot be found this way. The tests against the reference implementation cover those.
 
 ## Qwen3.8 27B
 
-2026-12-23 に、同じ方法で測った。配布されている Q4_K_M の GGUF は、FFN が Q4_K、**Attention と出力ヘッドが Q8_0** になっている。このままでは GPU に置く部分だけで 8.6 GB あり、8 GB の VRAM に載らない。Basalt は変換のときに、Attention を Q4_K、出力ヘッドを Q6_K に落とす。その影響を含めて、元の GGUF(llama.cpp CUDA)と比べた。
+Measured the same way on 2026-12-23. The published Q4_K_M GGUF stores the FFN in Q4_K, but **attention and the output head in Q8_0**. The part that must be on the GPU alone is then 8.6 GB, which does not fit in 8 GB of VRAM. Densil converts attention to Q4_K and the output head to Q6_K. The comparison is with the original GGUF (on llama.cpp CUDA), so it includes the effect of that conversion.
 
-比べる相手として、llama.cpp の `llama-quantize` で同じ精度に落とした GGUF も測った。10 系列(コード、日本語、英語、JSON など)、3,134 トークンのうち 389 か所。
+For reference, a GGUF reduced to the same precision with llama.cpp's `llama-quantize` was also measured. The figures cover 389 positions out of 3,134 tokens in 10 sequences (code, Japanese, English, JSON and others).
 
-| 元の GGUF との差 | Basalt | llama.cpp(同じ精度) |
+| Difference from the original GGUF | Densil | llama.cpp (same precision) |
 |---|---|---|
-| KL ダイバージェンスの平均 | 0.0138 | 0.0131 |
-| 同、中央値 | 0.0058 | 0.0047 |
-| 実際の次のトークンの対数確率の差、平均 | 0.098 | 0.092 |
-| 最も確率の高いトークンの一致 | 96.7 % | 96.1 % |
-| 負の対数尤度(元は 1.861) | 1.873 | 1.867 |
+| KL divergence, mean | 0.0138 | 0.0131 |
+| KL divergence, median | 0.0058 | 0.0047 |
+| Difference in log probability of the actual next token, mean | 0.098 | 0.092 |
+| Same most likely token | 96.7% | 96.1% |
+| Negative log likelihood (original: 1.861) | 1.873 | 1.867 |
 
-- 精度を落とした影響は小さく、Muse Glimmer での llama.cpp の CPU 版と CUDA 版の差(KL 0.0138)と同じくらいだった。
-- トークナイザは、記号、結合文字、絵文字、改行を混ぜた 31,528 トークンの文章で、llama.cpp と完全に一致した。チャットテンプレートは、4 つの例で Hugging Face(jinja2)の展開と一致した。
-- 1 系列は最長 512 トークンで、それより長い位置での差は測っていない。
+- The effect of the lower precision is small: about the same as the difference between llama.cpp's CPU and CUDA versions on Muse Glimmer (KL 0.0138).
+- The tokenizer matched llama.cpp exactly on a text of 31,528 tokens that mixed symbols, combining characters, emoji and line breaks. The chat template matched Hugging Face's (jinja2) output in four examples.
+- Each sequence was at most 512 tokens long; differences at later positions were not measured.
 
-## 担当を変えたときの一致
+## Moving work between devices
 
-2 系列、814 トークンのロジットが、次の 4 通りでビット単位で一致した。
+The logits of 2 sequences (814 tokens) matched bit for bit in these four setups:
 
-| 常駐 | 転送 | RAM 側 | まとめて計算するトークン数 | 内蔵 GPU |
+| Layers in VRAM | Layers streamed | Layers on the RAM side | Tokens computed together | Integrated GPU |
 |---|---|---|---|---|
-| 18 | 9 | 25 | 64 | あり |
-| 20 | 0 | 32 | 64 | あり |
-| 5 | 3 | 44 | 16 | あり |
-| 18 | 14 | 20 | 64 | なし |
+| 18 | 9 | 25 | 64 | Yes |
+| 20 | 0 | 32 | 64 | Yes |
+| 5 | 3 | 44 | 16 | Yes |
+| 18 | 14 | 20 | 64 | No |
 
-内蔵 GPU の割合は実行中に自動で変わる。割合を固定した場合の一致は `engine_test.cpp` で確かめている。
+The integrated GPU's share changes automatically while running. `engine_test.cpp` checks fixed shares.
 
-Phase 2 のエンジン(ブロック単位の KV、投機、相乗り)でも、同じ入力のロジットが Phase 1 とビット単位で一致した。VRAM の上限を 3,000 MiB(FFN をすべて RAM 側で計算)と 1,800 MiB(さらに Attention 30 層を RAM に置く)に絞っても変わらない。
+The Phase 2 engine (block-based KV, speculation, batching) also gave logits bit-for-bit identical to Phase 1 for the same input. That stayed true with VRAM limited to 3,000 MiB (all FFN layers on the RAM side) and to 1,800 MiB (30 attention layers in RAM as well).
 
-## 進め方を変えたときの一致
+## Changing how requests run
 
-8 つの質問を 32 トークンずつ生成し、投機なしで 1 件ずつ動かした結果と比べた。半数は greedy、半数はモデルの推奨設定で抽選する。**どの進め方でも、比べたすべてのトークン列が一致した。**
+Replies to eight prompts, 32 tokens each, were compared with running them one at a time without speculation. Half used greedy decoding and half sampled with the model's recommended settings. **Every token sequence compared was identical, however the requests ran.**
 
-| 進め方 | 一致 |
+| How they ran | Matches |
 |---|---|
-| 同時 8 件、投機なし | 8 / 8 |
-| 同時 3 件、n-gram の投機 | 8 / 8 |
-| 1 件ずつ、DFlash-2 の投機 | 8 / 8 |
-| 同時 8 件、DFlash-2 の投機 | 8 / 8 |
-| 同時 4 件、推論中に常駐の層を RAM へ移す | 8 / 8 |
-| 共通の前置きを共有する(4 件) | 4 / 4 |
-| 取り消しを 1,000 回はさんだあと(2 件だけ比較) | 2 / 2 |
+| 8 at once, no speculation | 8 / 8 |
+| 3 at once, n-gram speculation | 8 / 8 |
+| One at a time, DFlash-2 speculation | 8 / 8 |
+| 8 at once, DFlash-2 speculation | 8 / 8 |
+| 4 at once, moving layers from VRAM to RAM during inference | 8 / 8 |
+| Sharing a common prefix (4 requests) | 4 / 4 |
+| After 1,000 cancellations in between (only 2 compared) | 2 / 2 |
 
-抽選の乱数は「シードと位置」だけで決まり、本体の分布から抽選した結果と候補が一致したときにだけ進む。このため、投機の有無で分布が変わらないだけでなく、同じシードなら出力そのものが一致する。
+The random number for sampling depends only on the seed and the position. Speculation advances only when a candidate matches the token sampled from the main model's distribution. So speculation does not just keep the distribution the same: with the same seed, the output itself is the same.
 
-## 出力を制約したときの一致
+## Constrained output
 
-JSON Schema とツールの文法で制約しても、出力は投機の有無によらない。
+Constraining the output with a JSON Schema or a tool grammar also gives the same result with and without speculation.
 
-| 確かめたこと | 結果 |
+| Check | Result |
 |---|---|
-| 投機なしと投機ありのトークン列(4 問 × 110 トークン) | 4 / 4 が一致 |
-| 最後まで生成した JSON がスキーマに合う(6 件、うち 2 件は指示と形が食い違う) | 6 / 6 |
-| ツールの引数が定義に合う(4 回の呼び出し) | 4 / 4 |
-| 模擬の計算エンジンで、履歴によって許すトークンが変わる制約をかけ、定義どおりに 1 つずつ計算した答えと比べる(ランダムな入力) | 一致 |
+| Tokens with and without speculation (4 prompts × 110 tokens) | 4 / 4 match |
+| Finished JSON fits the schema (6 cases; in 2 of them the instructions contradict the schema) | 6 / 6 |
+| Tool arguments fit the definition (4 calls) | 4 / 4 |
+| On a mock engine, with a constraint whose allowed tokens depend on history, results match computing one token at a time by definition (random inputs) | Match |
 
-件数が少ないため、適合率 100% は実測だけでは示せない。根拠は、文法に合わないトークンを抽選の前に必ず除く仕組みにある。
+These samples are too few to prove 100% compliance by measurement alone. The guarantee comes from the mechanism: tokens that break the grammar are always removed before sampling.
 
-## 再実行
+## Running it again
 
 ```powershell
-cargo run --release -p basalt-sched --example check -- <モデル.dnst> n=32
-cargo run --release -p basalt-sched --example grammar -- <モデル.dnst> same
-cargo run --release -p basalt-sched --example grammar -- <モデル.dnst> speed
+cargo run --release -p densil-sched --example check -- <model.dnst> n=32
+cargo run --release -p densil-sched --example grammar -- <model.dnst> same
+cargo run --release -p densil-sched --example grammar -- <model.dnst> speed
 .\tools\drafter\build.ps1 -Source tools\quality\llama_logits.cpp
 $env:PATH = "C:\MyFolder\AI\llama-cpp\bin;$env:PATH"
-.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <本体.gguf> bench\raw\quality.txt cuda.bin cuda
-.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <本体.gguf> bench\raw\quality.txt cpu.bin cpu
-cargo run --release -p basalt-sched --example logits -- <モデル.dnst> bench\raw\quality.txt basalt.bin
-uv run --no-project --python 3.12 --with numpy tools\quality\compare.py bench\raw\quality.txt cuda.bin "Basalt=basalt.bin" "llama CPU=cpu.bin"
+.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <model.gguf> bench\raw\quality.txt cuda.bin cuda
+.\tools\drafter\build\llama_logits.exe C:\MyFolder\AI\llama-cpp\bin <model.gguf> bench\raw\quality.txt cpu.bin cpu
+cargo run --release -p densil-sched --example logits -- <model.dnst> bench\raw\quality.txt densil.bin
+uv run --no-project --python 3.12 --with numpy tools\quality\compare.py bench\raw\quality.txt cuda.bin "Densil=densil.bin" "llama CPU=cpu.bin"
 ```
 
-CPU 版は約 10 分、ほかは 1〜3 分かかる。入力は `bench/raw/sequences.txt`(`tools/drafter/make_sequences.py` で作る)から、1,000 トークン未満の 9 系列と 4,360 トークンの 1 系列を選んだ。
+Replace `C:\MyFolder\AI\llama-cpp\bin` with your llama.cpp folder. The CPU version takes about 10 minutes, the others 1 to 3. The input is 9 sequences under 1,000 tokens and one of 4,360 tokens, taken from `bench/raw/sequences.txt` (made with `tools/drafter/make_sequences.py`).
