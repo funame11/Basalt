@@ -4,8 +4,8 @@
 
 | こう使いたい | 選ぶもの |
 |---|---|
-| 迷っている、日本語やツールを使う | `densil launch qwen3.8` |
-| 速さを優先する | `densil launch muse` |
+| 迷っている、速さを優先する、推論なしで使う | `densil launch qwen3.8` |
+| 配布元が作った 4 bit をそのまま使う | `densil launch muse` |
 | 手元の GGUF を使う | [ほかの GGUF](#ほかの-gguf) |
 
 ## 一覧にあるモデル
@@ -15,26 +15,34 @@
 | | Qwen3.8 27B | Muse Glimmer 1.5 30B |
 |---|---|---|
 | 指定 | `qwen3.8` | `muse` |
-| 取得する大きさ | 21.5 GB | 17.6 GB |
-| 変換後の大きさ | 16.8 GB | 16.2 GB |
-| 重みの精度 | 4 bit(出力ヘッドは 6 bit) | 4 bit |
+| 取得する大きさ | 13.8 GB | 17.6 GB |
+| 変換後の大きさ | 13.1 GB | 16.2 GB |
+| 重みの精度 | 平均で約 3.5 bit(GSQ-RCO IQ3_S) | 4 bit |
 | 投機(DFlash-2) | あり | あり |
-| 同時に進めるリクエスト(既定) | 1 件 | 4 件まで |
+| 同時に進めるリクエスト(既定) | 4 件まで | 4 件まで |
 | 推論の強さ | `none`、`low`、`medium`、`xhigh` | `low`、`medium`、`high`、`xhigh` |
 | ツール呼び出し、JSON Schema | あり | あり |
 | 画像の入力 | なし | なし |
-| 速さ(単一、平均) | 13.8 tok/s | 16.4 tok/s |
-| 配布元 | [ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) | [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
+| 速さ(単一、平均) | 20.9 tok/s | 18.1 tok/s |
+| 配布元 | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF)(ドラフターは [ggml-org](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF)) | [meta-models](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) |
 
 モデルには、それぞれの配布元の利用条件が適用されます。
 
 ### Qwen3.8 の精度
 
-配布されている GGUF は、FFN が 4 bit、Attention と出力ヘッドが 8 bit です。そのままでは 8 GB の VRAM に載らないため、変換のときに Attention を 4 bit、出力ヘッドを 6 bit に落とします。元の GGUF と最も確率の高いトークンが一致した割合は 96.7 % で、llama.cpp を同じ精度にした場合(96.1 %)と同じくらいです([測定](QUALITY.md#qwen38-27b))。
+GSQ-RCO は、行列ごとに 14 種類の形式から選んで、品質の低下を抑えながら小さくした量子化です。Densil は、値を変えずにそのまま使います。広く配布されている Q4_K_M と比べると、取得する大きさは約 3 分の 2 で、品質の低下はわずかです([測定](QUALITY.md#量子化どうしの比較))。
+
+| 選択肢 | 速さ | 使い方 |
+|---|---|---|
+| IQ3_S(標準) | 20.9 tok/s | `densil launch qwen3.8` |
+| IQ3_XXS(さらに速い) | 24.1 tok/s | `densil launch hf:ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF --draft hf:ggml-org/Qwen3.8-27B-GGUF` で選ぶ |
+| Q4_K_M の Attention を 4 bit に落とす | 16.5 tok/s | `densil convert <本体.gguf> --draft <ドラフター.gguf> --quant-attention q4_k --quant-output q6_k -o <名前>.dnst` |
+
+2026-12-24 より前に用意した `qwen3.8` は、3 つ目と同じものです。そのまま使えます。新しい標準に替えるには、モデルのフォルダにある `qwen3.8.dnst` を消してから、もう一度 `densil launch qwen3.8` を実行します。
 
 ### 同時に進める数
 
-API サーバーは、速さを保てる範囲で同時数を決めます。Qwen3.8 はリクエストごとに使う VRAM が多く、8 GB では 1 件です。残りは順番を待ちます。`densil serve <モデル.dnst> --parallel 4` のように指定すると、投機に使うドラフターが VRAM に載らなくなることがあります。
+API サーバーは、速さを保てる範囲で同時数を決めます。一覧の 2 つは、VRAM 8 GB で 4 件までです。残りは順番を待ちます。大きいモデルでは 1 件になることがあります。`densil serve <モデル.dnst> --parallel 8` のように増やすと、投機に使うドラフターが VRAM に載らなくなることがあります。
 
 ### 会話の続き
 
@@ -43,10 +51,17 @@ API サーバーは、速さを保てる範囲で同時数を決めます。Qwen
 ## ほかの GGUF
 
 ```powershell
-densil launch <本体.gguf> --draft <ドラフター.gguf>
+densil launch <本体.gguf> --draft <ドラフター.gguf>    # 手元のファイル
+densil launch hf:<所有者>/<名前>                       # Hugging Face から選ぶ
 ```
 
-重みは写さず、量子化も変えません。
+`hf:` では、配布されている GGUF ごとに、大きさ、この PC での速さの見込み、ドラフターを使えるかを表示します。このとき読むのは目次だけです。1 つ選ぶと、取得して SHA-256 を確かめます。`hf:<所有者>/<名前>/<ファイル.gguf>` でファイルを、`hf:<所有者>/<名前>@<版>` で版を指定できます。
+
+- 「検証済み」は、同じ GGUF を使う llama.cpp と、確率の差が[許容差](QUALITY.md)に収まったファイルです。「未検証」でも動きますが、出力の正しさは確かめていません。
+- DFlash-2 のドラフターが一緒に配布されていれば、自動で使います。別の場所にあるものは、`--draft hf:<所有者>/<名前>` で指定します。
+- 利用条件への同意が要るモデルは、自分で取得してから `densil launch <ファイル.gguf>` で動かしてください。
+
+重みは写さず、量子化も変えません。16 bit だけの GGUF は例外で、4 bit に変換します。
 
 | 種類 | 状態 |
 |---|---|

@@ -37,7 +37,7 @@ The message tells you what is short and by how much.
 | VRAM | Close games, video editors and other apps that use the GPU. Shorten the context, for example `-c 4096`. Add `--no-draft` |
 
 **Loading takes about a minute.**
-This is normal. Densil reads about 17 GB and checks all of it.
+This is normal. Densil reads 13–16 GB and checks all of it.
 
 **The port is already in use.**
 Choose another one, for example `densil launch --serve --port 8081`.
@@ -58,7 +58,7 @@ To watch what is happening, run `densil top` in another window.
 Densil reads input at about 50 tokens per second, so a long document can take minutes. When a later request starts with the same text, Densil reuses the part it has already read.
 
 **Requests sent together run one after another.**
-Densil runs only as many at once as it can without losing speed, and the rest wait. For Qwen3.8 on 8 GB of VRAM, that is one. `densil serve <model.dnst> --parallel 4` raises the number, but each request gets slower. For around 8 at once, adding `--no-draft` gives a higher total speed.
+Densil runs only as many at once as it can without losing speed, and the rest wait. For the built-in models on 8 GB of VRAM, that is 4. `densil serve <model.dnst> --parallel 8` raises the number, but each request gets slower. For around 8 at once, adding `--no-draft` gives a higher total speed.
 
 **"Running without the drafter" or "the plan leaves out the drafter".**
 There is not enough VRAM for speculative decoding, and speed drops to less than half. Close apps that use the GPU, or lower `--parallel`.

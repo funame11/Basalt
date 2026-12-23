@@ -19,9 +19,11 @@ const SITE: &str = "https://huggingface.co";
 const HEAD: u64 = 32 << 20;
 
 /// 同じ GGUF の llama.cpp と、`docs/QUALITY.md` の許容差で一致したファイルの SHA-256。
-const VERIFIED: [&str; 2] = [
+const VERIFIED: [&str; 3] = [
     // Muse-Glimmer-1.5-30B-INT4-Q4_K
     "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+    // Qwen3.8-27B-GSQ-RCO-IQ3_S
+    "64b53b64c7aa39f20a7e54bd80582fe595b1d745624ee8a72e92508c0326d810",
     // Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp
     "63f29a2189a6b4cc31f81e093d3856ad293a5583114439f41ae1ed7af4093262",
 ];

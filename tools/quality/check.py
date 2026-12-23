@@ -3,7 +3,7 @@
   uv run --no-project --python 3.12 --with numpy tools/quality/check.py <モデル.gguf> [--draft ドラフター.gguf] [--keep]
 
 順に、文字の分割、モデル自身の答え、位置ごとの確率を確かめる。すべて合格したら終了コード 0。
-27B で約 12 分かかり、ほとんどは llama.cpp の CPU 版。途中の結果は bench/raw/check/<モデル>/ に残し、
+27B で約 10 分かかり、ほとんどは llama.cpp の CPU 版。途中の結果は bench/raw/check/<モデル>/ に残し、
 同じコマンドで続きから進める。ロジット(約 4 GB)は、終わったら消す(--keep で残す)。
 """
 

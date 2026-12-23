@@ -76,6 +76,7 @@ The minimum is stored as the product `min_base × min_mul` because it needs up t
 | Quantized matrices | As is. Only Q4_K matrices that can move without changing any value become `int4_group` |
 | 16-bit matrices, in a file whose other matrices are quantized | As is |
 | 16-bit and 32-bit matrices, in a file with no quantized matrices | `q4_k`. The output head and the small matrices for linear attention's `α` and `β` become `q6_k` |
+| Matrices named with `--quant-attention` or `--quant-output` in `densil convert` | The given `q4_k` or `q6_k`. Matrices already smaller than that stay as they are |
 | Normalization and other vectors | `f32` |
 | Drafter matrices (Q8_0, BF16 and others) | `q4_k`. Weights not used in matrix products become `bf16` |
 

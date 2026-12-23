@@ -72,8 +72,8 @@ static CATALOG: [Item; 2] = [
         id: "qwen3.8",
         name: "Qwen3.8 27B",
         about: [
-            "adjustable reasoning, or none at all",
-            "推論の強さを選べる。推論なしも可",
+            "the faster of the two, with adjustable reasoning or none",
+            "速さを優先するならこちら。推論なしも可",
         ],
         main: Source {
             repo: QWEN,
@@ -94,7 +94,10 @@ static CATALOG: [Item; 2] = [
     Item {
         id: "muse",
         name: "Muse Glimmer 1.5 30B",
-        about: ["the faster of the two", "速さを優先するならこちら"],
+        about: [
+            "4-bit weights from its own publisher",
+            "配布元が作った 4 bit の重みを使う",
+        ],
         main: Source {
             repo: MUSE,
             revision: MUSE_REVISION,

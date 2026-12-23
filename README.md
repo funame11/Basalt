@@ -30,10 +30,10 @@
 
 | Model | Download | Speed | Good for |
 |---|---|---|---|
-| **Qwen3.8 27B** | 21.5 GB | 13.8 tok/s | Adjustable reasoning, or none at all |
-| **Muse Glimmer 1.5 30B** | 17.6 GB | 16.4 tok/s | The faster of the two |
+| **Qwen3.8 27B** | 13.8 GB | 20.4 tok/s | The faster of the two. Adjustable reasoning, or none at all |
+| **Muse Glimmer 1.5 30B** | 17.6 GB | 17.0 tok/s | Uses its publisher's own 4-bit weights |
 
-Speeds are averages for one request at a time on an RTX 4060 Laptop with 8 GB of VRAM. Both models support tool calls and JSON Schema.
+Speeds are averages for one request at a time on an RTX 4060 Laptop with 8 GB of VRAM. Both models support tool calls and JSON Schema. You can also use GGUF files from your PC or Hugging Face.
 
 Not sure which to pick, or have your own GGUF? [Choose a model](docs/MODELS.md).
 
@@ -60,7 +60,7 @@ densil launch
 | **System** | Windows 11 |
 | **Graphics card** | NVIDIA RTX 20 series or newer, 8 GB of VRAM, driver 580 or newer |
 | **RAM** | 32 GB |
-| **Disk** | About 40 GB during setup, then about 17 GB per model |
+| **Disk** | About 35 GB during setup, then 13–16 GB per model |
 
 Densil has been tested on one PC only: an RTX 4060 Laptop with a Core i7-13620H. Linux is untested.
 
@@ -88,21 +88,21 @@ There is no authentication. By default, only your own PC can connect. [API guide
 
 ## Speed
 
-Compared with llama.cpp (b13525, tuned settings) on the same PC, with weights at the same precision:
+Compared with llama.cpp (b13525, tuned settings) on the same PC, with weights at the same precision (December 24, 2026):
 
 | Speed per request (tok/s) | llama.cpp | Densil | Ratio |
 |---|---|---|---|
-| Qwen3.8 27B, 1 request | 7.1 | **13.8** | 1.95× |
-| Qwen3.8 27B, 4 at once | 2.4 | **5.5** | 2.33× |
-| Muse Glimmer 1.5 30B, 1 request | 4.8 | **16.4** | 3.40× |
-| Muse Glimmer 1.5 30B, 4 at once | 2.2 | **8.3** | 3.78× |
+| Qwen3.8 27B, 1 request | 4.3 | **20.4** | 4.7× |
+| Qwen3.8 27B, 4 at once | 2.9 | **9.9** | 3.4× |
+| Muse Glimmer 1.5 30B, 1 request | 4.7 | **17.0** | 3.6× |
+| Muse Glimmer 1.5 30B, 4 at once | 2.2 | **9.3** | 4.3× |
 
-Both engines use speculative decoding (DFlash-2) here. Without it, llama.cpp is slightly faster on a single Qwen3.8 request: 5.2 against 4.9.
+All of these use speculative decoding. Densil uses DFlash-2. llama.cpp uses DFlash-2 for Muse and the MTP built into the model for Qwen3.8. Without speculation, a single Qwen3.8 request runs at 4.4 against 7.1.
 
 **Where Densil is weak**
 
 - **Long inputs are slow to read**, at about 40–50 tokens per second. A document of a few thousand tokens takes one to two minutes.
-- **With many requests at once**, the first token takes longer than with llama.cpp.
+- **With about 8 requests at once on Muse Glimmer**, the first token takes longer than with llama.cpp.
 - **Under sustained load**, a hot laptop runs 10–20% slower.
 
 [How this was measured, and where Densil loses](docs/BASELINE.md)

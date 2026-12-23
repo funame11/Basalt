@@ -4,6 +4,23 @@
 
 All speeds are in tok/s. "Per request" is the average of (tokens − 1) ÷ (time from the first token to the last), calculated the same way for both engines. "Total with input" includes the time spent reading the input. TTFT is the time to the first token.
 
+## Qwen3.8 27B GSQ-RCO IQ3_S (built-in default)
+
+Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use the same GGUF for the main model, with every weight unchanged. The GPU peaked at 52–66 °C.
+
+| Requests | Speculation | Per request, llama.cpp | Densil | Ratio | Total with input, llama.cpp | Densil | Ratio | TTFT, llama.cpp | Densil |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | On | 4.33 (4.28–4.39) | **20.42** (20.21–20.63) | **4.71** | 3.83 | 16.72 | 4.37 | 3.0 s | 1.0 s |
+| 1 | Off | 4.38 (4.28–4.48) | **7.10** (7.05–7.16) | 1.62 | 3.68 | 6.63 | 1.80 | 2.9 s | 0.8 s |
+| 4 | On | 2.88 (2.67–3.08) | **9.85** (9.85–9.86) | 3.43 | 7.92 | **22.19** | 2.80 | 8.3 s | 4.1 s |
+| 4 | Off | 1.44 (1.44–1.45) | **5.71** (5.70–5.73) | 3.95 | 4.67 | 16.97 | 3.63 | 8.5 s | 3.1 s |
+
+- For speculation, llama.cpp uses the MTP included in the GGUF and Densil uses DFlash-2. The drafters differ, so the gap with speculation on reflects both the engine and the drafter.
+- For llama.cpp (`bench/llama_config_qwen_iq3s.json`), two values for the number of FFN layers on the CPU were tried per condition and the faster was used. That is fewer than for IQ3_XXS. With one request there is no room to put more FFN layers on the GPU (it already uses 7.9 GB of VRAM).
+- Densil was calibrated with `doctor --calibrate` first.
+
+To run it again: `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model qwen3.8-iq3s`.
+
 ## Qwen3.8 27B GSQ-RCO IQ3_XXS
 
 Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use the same GGUF for the main model, with every weight unchanged. The GPU peaked at 55–65 °C.
@@ -28,9 +45,9 @@ Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use th
 
 To run it again: `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model qwen3.8-gsq`.
 
-## Qwen3.8 27B
+## Qwen3.8 27B (previous default)
 
-Measured on 2026-12-23. The two engines ran alternately, twice per condition, with the order reversed the second time. Prompts, context, greedy decoding and power mode are as in [Conditions](#conditions) below. The GPU peaked at 50–59 °C.
+This is the earlier conversion, with attention reduced to 4-bit. Measured on 2026-12-23. The two engines ran alternately, twice per condition, with the order reversed the second time. Prompts, context, greedy decoding and power mode are as in [Conditions](#conditions) below. The GPU peaked at 50–59 °C.
 
 | Requests | Speculation | Per request, llama.cpp | Densil | Ratio | Total with input, llama.cpp | Densil | Ratio | TTFT, llama.cpp | Densil |
 |---|---|---|---|---|---|---|---|---|---|
@@ -70,6 +87,13 @@ Values in parentheses are the two runs.
 - Speed depends heavily on the content: about 21 tok/s for JSON, 18 for English, 15 for code and 11 for Japanese.
 - Four prompts do not represent average real use. In a separate measurement (`width`) of the same four prompts at 128 tokens each, the average was 13.9–14.5 tok/s. The easily predicted opening makes up less of a longer reply.
 - With several requests, those whose input is read later start generating later. This inflates the per-request ratio, so "Total with input" is the better measure there.
+
+On 2026-12-24, only the conditions with speculation and 1 or 4 requests were measured again, after P4-06 changed how layers are placed. The method is the same. The GPU peaked at 56–64 °C.
+
+| Requests | Speculation | Per request, llama.cpp | Densil | Ratio | TTFT, llama.cpp | Densil |
+|---|---|---|---|---|---|---|
+| 1 | On | 4.73 (4.66–4.81) | **17.04** (16.21–17.86) | 3.60 | 3.6 s | 2.6 s |
+| 4 | On | 2.17 (2.07–2.27) | **9.26** (9.23–9.29) | 4.27 | 10.2 s | 10.3 s |
 
 ### Where Densil loses
 
