@@ -124,7 +124,7 @@ impl Server {
         };
         let (client, from) = Client::new(&m);
         let source = "{{ messages[-1].content }}<|go|>";
-        let chat = ChatTemplate::new(source, String::new()).unwrap();
+        let chat = ChatTemplate::new(source, String::new(), String::new()).unwrap();
         let mut app = App::new("m".into(), tokenizer(), Some(chat), [261, 2048], client);
         app.defaults = Sampling::GREEDY;
         let metrics = app.metrics.clone();

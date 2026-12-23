@@ -210,7 +210,7 @@ fn check_text<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<()> {
     let spec = TokenizerSpec::from_meta(&g.meta)?;
     let t = Tokenizer::new(&spec)?;
     if let Some(c) = &spec.chat_template {
-        ChatTemplate::new(c, t.bos_text())?;
+        ChatTemplate::new(c, t.bos_text(), t.eos_text())?;
     }
     Ok(())
 }

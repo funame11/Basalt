@@ -9,10 +9,52 @@ use serde_json::{Map, Value};
 pub struct ChatTemplate {
     env: Environment<'static>,
     bos: String,
+    eos: String,
+    /// `enable_thinking` で推論を省けるか。
+    thinking: bool,
+    /// 呼び出しの番号を、英数字 9 文字に限るか(Mistral)。
+    short_ids: bool,
     /// テンプレートが `developer` の役割を知っているか。
     developer: bool,
     /// 推論の強さの最大が `high` ではなく `xhigh` か。
     xhigh: bool,
+}
+
+/// 展開に使える手数。長い会話でも足りる一方、終わらないテンプレートは 1 秒ほどで止まる。
+const FUEL: u64 = 50_000_000;
+
+/// 番号を、同じものは同じになるように、英数字 9 文字へ直す。
+fn short_id(id: &str) -> String {
+    if id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return id.to_owned();
+    }
+    let mut h = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    let mut next = || {
+        let c = b"0123456789abcdefghijklmnopqrstuvwxyz"[(h % 36) as usize];
+        h /= 36;
+        char::from(c)
+    };
+    (0..9).map(|_| next()).collect()
+}
+
+fn shorten_ids(messages: &mut Value) {
+    let short = |v: Option<&mut Value>| {
+        if let Some(v) = v
+            && let Some(s) = v.as_str().map(short_id)
+        {
+            *v = s.into();
+        }
+    };
+    for m in messages.as_array_mut().into_iter().flatten() {
+        short(m.get_mut("tool_call_id"));
+        let calls = m.get_mut("tool_calls").and_then(Value::as_array_mut);
+        calls
+            .into_iter()
+            .flatten()
+            .for_each(|c| short(c.get_mut("id")));
+    }
 }
 
 /// Python の `json.dumps(ensure_ascii=False)` と同じ区切りで書く。
@@ -96,8 +138,9 @@ fn drop_generation_tags(source: &str) -> String {
 }
 
 impl ChatTemplate {
-    pub fn new(source: &str, bos: String) -> Result<Self> {
+    pub fn new(source: &str, bos: String, eos: String) -> Result<Self> {
         let mut env = Environment::new();
+        env.set_fuel(Some(FUEL));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.set_syntax(
             SyntaxConfig::builder()
@@ -110,6 +153,7 @@ impl ChatTemplate {
         env.add_function("raise_exception", |m: String| -> Result<(), _> {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, m))
         });
+        env.add_function("strftime_now", |f: String| strftime(&f, now()));
         env.add_template_owned("chat", drop_generation_tags(source))
             .map_err(|e| {
                 Error::unsupported(tr!("chat template: {e:#}", "チャットテンプレート: {e:#}"))
@@ -117,6 +161,9 @@ impl ChatTemplate {
         Ok(Self {
             env,
             bos,
+            eos,
+            thinking: source.contains("enable_thinking"),
+            short_ids: source.contains("length 9"),
             developer: source.contains("developer"),
             xhigh: source.contains("'xhigh'") && !source.contains("'high'"),
         })
@@ -142,15 +189,25 @@ impl ChatTemplate {
                 }
             }
         }
+        // ツールを呼んだだけの返事には本文がない。文字列として扱うテンプレート(Qwen3)のために空にする
+        for m in messages.as_array_mut().into_iter().flatten() {
+            if m["role"] == "assistant" && m.get("content").is_none_or(Value::is_null) {
+                m["content"] = "".into();
+            }
+        }
+        if self.short_ids {
+            shorten_ids(&mut messages);
+        }
+        // 推論を省く指定は、テンプレートが知っている変数に読み替える
+        if self.thinking && ctx.get("reasoning_effort").is_some_and(|e| e == "none") {
+            ctx.remove("reasoning_effort");
+            ctx.insert("enable_thinking".into(), false.into());
+        }
         if self.xhigh {
             // OpenAI の API の値を、テンプレートが受け付ける値に読み替える
             match ctx.get("reasoning_effort").and_then(Value::as_str) {
                 Some("high") => drop(ctx.insert("reasoning_effort".into(), "xhigh".into())),
                 Some("minimal") => drop(ctx.insert("reasoning_effort".into(), "low".into())),
-                Some("none") => {
-                    ctx.remove("reasoning_effort");
-                    ctx.insert("enable_thinking".into(), false.into());
-                }
                 _ => {}
             }
         }
@@ -160,6 +217,7 @@ impl ChatTemplate {
         }
         ctx.insert("add_generation_prompt".into(), true.into());
         ctx.insert("bos_token".into(), self.bos.as_str().into());
+        ctx.insert("eos_token".into(), self.eos.as_str().into());
         self.env
             .get_template("chat")
             .and_then(|t| t.render(Serde(&ctx)))
@@ -172,12 +230,49 @@ impl ChatTemplate {
     }
 }
 
+/// 1970-01-01 からの秒数(UTC)。
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// 今日の日付(UTC)。`YYYY-MM-DD`。
 fn today() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    date(secs / 86400)
+    date(now() / 86400)
+}
+
+/// Python の `strftime` のうち、テンプレートで使われる指定だけに対応する。
+fn strftime(format: &str, secs: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let day = date(secs / 86400);
+    let month = day[5..7].parse().map_or("", |m: usize| MONTHS[m - 1]);
+    let part = |unit: u64, of: u64| format!("{:02}", secs / unit % of);
+    [
+        ("%Y", day[..4].to_owned()),
+        ("%m", day[5..7].to_owned()),
+        ("%d", day[8..].to_owned()),
+        ("%B", month.to_owned()),
+        ("%b", month.chars().take(3).collect()),
+        ("%H", part(3600, 24)),
+        ("%M", part(60, 60)),
+        ("%S", part(1, 60)),
+    ]
+    .iter()
+    .fold(format.to_owned(), |s, (k, v)| s.replace(k, v))
 }
 
 /// 1970-01-01 からの日数を暦の日付にする(Howard Hinnant の civil_from_days)。
@@ -198,7 +293,7 @@ mod tests {
     use serde_json::json;
 
     fn render(t: &str, messages: Value) -> Result<String> {
-        ChatTemplate::new(t, "<b>".into())?.render(&messages, None, &Map::new())
+        ChatTemplate::new(t, "<b>".into(), "<e>".into())?.render(&messages, None, &Map::new())
     }
 
     #[test]
@@ -209,6 +304,55 @@ mod tests {
             got,
             r#"<b>{"b": "<日本>&'\"\n", "a": [1, 2.5, true, null, {}]}"#
         );
+    }
+
+    /// Mistral のテンプレートが使うもの。
+    #[test]
+    fn mistral_style_templates_work() {
+        let t = "{% if messages[0].tool_calls[0].id|length != 9 %}{{ raise_exception('length 9') }}{% endif %}\
+            {{ messages[0].tool_calls[0].id == messages[1].tool_call_id }}{{ eos_token }}{{ strftime_now('%Y') | length }}";
+        let v = json!([{"tool_calls": [{"id": "call_0123456789abcdef"}]}, {"tool_call_id": "call_0123456789abcdef"}]);
+        assert_eq!(render(t, v).unwrap(), "True<e>4");
+        assert_eq!(short_id("abcDEF123"), "abcDEF123");
+        assert_ne!(short_id("call_1"), short_id("call_2"));
+        let at = 1_798_070_400 + 3600 * 5 + 7;
+        assert_eq!(
+            strftime("%d %B (%b) %Y-%m %H:%M:%S", at),
+            "24 December (Dec) 2026-12 05:00:07"
+        );
+    }
+
+    /// ツールを呼んだだけの返事は、`content` が null で届く。
+    #[test]
+    fn calls_without_text_are_accepted() {
+        let t = "{{ messages[0].content | length }}{{ '</think>' in messages[0].content }}";
+        for m in [
+            json!({"role": "assistant"}),
+            json!({"role": "assistant", "content": null}),
+        ] {
+            assert_eq!(render(t, json!([m])).unwrap(), "0False");
+        }
+    }
+
+    #[test]
+    fn reasoning_can_be_turned_off() {
+        let t = "{% if enable_thinking is defined and enable_thinking is false %}off{% endif %}";
+        let c = ChatTemplate::new(t, String::new(), String::new()).unwrap();
+        let mut extra = Map::new();
+        assert_eq!(c.render(&json!([]), None, &extra).unwrap(), "");
+        extra.insert("reasoning_effort".into(), "none".into());
+        assert_eq!(c.render(&json!([]), None, &extra).unwrap(), "off");
+    }
+
+    /// 知らない配布元のテンプレートが、いつまでも終わらなくても止まる。
+    #[test]
+    fn endless_templates_are_stopped() {
+        let t = "{% for a in range(100000) %}{% for b in range(100000) %}{% set x = a * b %}{% endfor %}{% endfor %}";
+        let start = std::time::Instant::now();
+        assert!(matches!(render(t, json!([])), Err(Error::Invalid(_))));
+        assert!(start.elapsed().as_secs() < 30);
+        let t = "{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}";
+        assert!(render(t, json!([])).is_err());
     }
 
     #[test]
@@ -222,7 +366,7 @@ mod tests {
     #[test]
     fn names_the_template_does_not_know_are_translated() {
         let t = "{{ messages[0].role }} {{ reasoning_effort|default('xhigh') }} {{ enable_thinking|default(true) }}";
-        let c = ChatTemplate::new(t, String::new()).unwrap();
+        let c = ChatTemplate::new(t, String::new(), String::new()).unwrap();
         for (effort, want) in [
             ("high", "system xhigh True"),
             ("minimal", "system low True"),

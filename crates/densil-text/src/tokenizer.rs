@@ -107,6 +107,13 @@ impl Tokenizer {
             .unwrap_or_default()
     }
 
+    /// 応答の終わりを示すトークン。
+    pub fn eos_text(&self) -> String {
+        let id = self.stops.first();
+        id.and_then(|&s| self.inner.id_to_token(s))
+            .unwrap_or_default()
+    }
+
     /// 生成を止めるトークン。
     pub fn stops(&self) -> &[u32] {
         &self.stops

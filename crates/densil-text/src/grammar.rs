@@ -3,7 +3,7 @@
 //! 応答は推論や途中経過を含む複数のメッセージからなる(`channel.rs`)。制約は本文だけでなく、
 //! 見出しも含めた全体にかける。区切りの制御トークンは、文法で書いた場所にしか出ない。
 
-use crate::calls::Syntax;
+use crate::calls::{CALL_ID, Json, Syntax, Tags};
 use crate::channel::{CALL, END_THINK, Style, THINK};
 use crate::tokenizer::Tokenizer;
 use densil_core::{Error, Result, pick, tr};
@@ -80,7 +80,8 @@ impl Grammars {
             }
             _ => false,
         };
-        self.start(r.lark()?, inside)
+        let trie = self.factory.tok_env().tok_trie();
+        self.start(r.lark(&|t| trie.get_special_token(t))?, inside)
     }
 
     fn start(&self, lark: String, inside: bool) -> Result<Grammar> {
@@ -252,6 +253,19 @@ pub struct Rules {
     pub style: Style,
 }
 
+type Ids<'a> = &'a dyn Fn(&str) -> Option<u32>;
+
+/// 制御トークンを、番号で書く。`[ARGS]` のような名前は、Lark では別の意味になる。
+fn special(name: &str, id: Ids) -> Result<String> {
+    let id = id(name).ok_or_else(|| {
+        Error::unsupported(tr!(
+            "a model without the token {name}",
+            "トークン {name} のないモデル"
+        ))
+    })?;
+    Ok(format!("<[{id}]>"))
+}
+
 /// Lark の文字列にする。書式は JSON の文字列と同じ。
 fn quoted(s: &str) -> String {
     Value::from(s).to_string()
@@ -362,8 +376,8 @@ impl Rules {
         self.format != Format::Text || !self.functions.is_empty()
     }
 
-    /// 応答全体の文法(Lark)。
-    pub fn lark(&self) -> Result<String> {
+    /// 応答全体の文法(Lark)。`id` は、制御トークンの番号を返す。
+    pub fn lark(&self, id: Ids) -> Result<String> {
         let calls: Vec<usize> = match &self.choice {
             Choice::None => Vec::new(),
             Choice::Auto | Choice::Required => (0..self.functions.len()).collect(),
@@ -389,8 +403,8 @@ impl Rules {
             None if self.functions.is_empty() => None,
             None => {
                 return Err(Error::unsupported(pick(
-                    "tool calls for this model (only the formats of Muse Glimmer and Qwen3.5 or later work)",
-                    "このモデルのツール呼び出し(対応しているのは、Muse Glimmer と Qwen3.5 以降の書式です)",
+                    "tool calls for this model (only the formats of Muse Glimmer, Qwen3 or later and Mistral work)",
+                    "このモデルのツール呼び出し(対応しているのは、Muse Glimmer、Qwen3 以降、Mistral の書式です)",
                 )));
             }
         };
@@ -422,18 +436,24 @@ impl Rules {
                 return Ok(g);
             };
             // 呼び出しの前に説明を書いてよいのは、本文の形が決まっていないときだけ
-            let mark = quoted(CALL);
-            let list = format!(
-                "call{}",
-                if again {
-                    format!(" (\"\\n\" {mark} call)*")
-                } else {
-                    String::new()
-                }
-            );
+            let (mark, between, apart) = match syntax {
+                Syntax::Json(j) if j.special => (special(j.mark, id)?, j.between, true),
+                Syntax::Json(j) => (quoted(j.mark), j.between, false),
+                Syntax::Tags(_) => (quoted(CALL), "\n", false),
+            };
+            let between = match between {
+                "" => String::new(),
+                s => quoted(s),
+            };
+            let list = match again {
+                true => format!("call ({between} {mark} call)*"),
+                false => "call".into(),
+            };
             let body = match (forced, self.format == Format::Text) {
                 (true, _) => format!("body: {mark} {list}"),
                 (_, false) => format!("body: answer | {mark} {list}"),
+                // 制御トークンは、本文には出ない
+                _ if apart => format!("body: TEXT | TEXT {mark} {list}"),
                 _ => {
                     line(format!("into[lazy]: /(?s:.*){CALL}/"));
                     line(format!("PLAIN: /(?s:.*)/ & ~/(?s:.*){CALL}(?s:.*)/"));
@@ -441,7 +461,7 @@ impl Rules {
                 }
             };
             line(body);
-            self.calls(&calls, syntax, &mut g)?;
+            self.calls(&calls, syntax, id, &mut g)?;
             return Ok(g);
         }
         line("private: \" to=\" (\"self\" | \"commentary\") <|message|> TEXT".into());
@@ -458,13 +478,13 @@ impl Rules {
         line(format!("last: {last}"));
         line("start: (before <|eom|> <|start|> \"assistant\")* last".into());
         if let (Some(syntax), false) = (syntax, calls.is_empty()) {
-            self.calls(&calls, syntax, &mut g)?;
+            self.calls(&calls, syntax, id, &mut g)?;
         }
         Ok(g)
     }
 
     /// `calls` 番目の関数のどれかを呼ぶ規則。
-    fn calls(&self, calls: &[usize], syntax: &Syntax, g: &mut String) -> Result<()> {
+    fn calls(&self, calls: &[usize], syntax: Syntax, id: Ids, g: &mut String) -> Result<()> {
         let names: Vec<_> = calls.iter().map(|i| format!("call{i}")).collect();
         g.push_str(&format!("call: {}\n", names.join(" | ")));
         for &i in calls {
@@ -474,36 +494,72 @@ impl Rules {
                 Style::Messages => format!("{} <|message|> ", quoted(&format!(" to={}", f.name))),
                 _ => String::new(),
             };
-            f.rules(i, &head, syntax, g)?;
+            f.check()?;
+            match syntax {
+                Syntax::Tags(t) => f.tags(i, &head, t, g)?,
+                Syntax::Json(j) => f.json(i, j, id, g)?,
+            }
         }
         Ok(())
     }
 }
 
 impl Function {
-    /// 関数 `i` を呼ぶメッセージの規則。引数は、どの順に書いてもよいが、同じものは 1 度だけ。
-    fn rules(&self, i: usize, head: &str, syntax: &Syntax, g: &mut String) -> Result<()> {
-        let bad = |m: &str| {
-            Err(Error::invalid(tr!(
-                "function {}: {m}",
-                "関数 {} の{m}",
-                self.name
-            )))
-        };
+    fn bad<T>(&self, m: &str) -> Result<T> {
+        Err(Error::invalid(tr!(
+            "function {}: {m}",
+            "関数 {} の{m}",
+            self.name
+        )))
+    }
+
+    /// 名前と定義の形を確かめる。
+    fn check(&self) -> Result<()> {
         let named = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
         if self.name.is_empty() || self.name.len() > 128 || !self.name.chars().all(named) {
-            return bad(pick(
+            return self.bad(pick(
                 "names can only use letters, digits and _ - . and be up to 128 characters long",
                 "名前には、英数字と _ - . だけを 128 文字まで使えます",
             ));
         }
-        let whole = &self.parameters;
-        if !whole.is_null() && !whole.is_object() {
-            return bad(pick(
+        if !self.parameters.is_null() && !self.parameters.is_object() {
+            return self.bad(pick(
                 "parameters must be an object",
                 " parameters はオブジェクトで指定してください",
             ));
         }
+        Ok(())
+    }
+
+    /// 引数の全体を 1 つの JSON で書く呼び出しの規則。
+    fn json(&self, i: usize, j: &Json, id: Ids, g: &mut String) -> Result<()> {
+        let mut m = self.parameters.as_object().cloned().unwrap_or_default();
+        m.entry("type").or_insert("object".into());
+        // 定義にない引数を書かせない。許すと書いてあれば従う
+        m.entry("properties").or_insert_with(|| json!({}));
+        m.entry("additionalProperties").or_insert(false.into());
+        let value = schema(&Value::from(m), None)?;
+        let head = match j.special {
+            true => format!(
+                "{} ({} /[A-Za-z0-9]{{9}}/)? {}",
+                quoted(&self.name),
+                special(CALL_ID, id)?,
+                special(j.named, id)?
+            ),
+            false => quoted(&format!("{}{}{}", j.open, self.name, j.named)),
+        };
+        let end = match j.end {
+            "" => String::new(),
+            s => quoted(s),
+        };
+        g.push_str(&format!("call{i}: {head} val{i} {end}\nval{i}: {value}\n"));
+        Ok(())
+    }
+
+    /// 引数を 1 つずつタグで囲む呼び出しの規則。引数は、どの順に書いてもよいが、同じものは 1 度だけ。
+    fn tags(&self, i: usize, head: &str, syntax: &Tags, g: &mut String) -> Result<()> {
+        let whole = &self.parameters;
+        let bad = |m: &str| self.bad(m);
         let empty = Map::new();
         let props = self.properties().unwrap_or(&empty);
         if props.len() > 64 {
@@ -598,6 +654,7 @@ impl Function {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::{MISTRAL, QWEN, QWEN3};
     use crate::tokenizer::tests::tiny;
 
     /// 1 バイト = 1 トークンの語彙に、応答の区切りを加えたもの。
@@ -628,7 +685,7 @@ mod tests {
             style: Style::Think {
                 open: true,
                 done: false,
-                calls: false,
+                calls: None,
             },
             ..Rules::default()
         };
@@ -692,7 +749,7 @@ mod tests {
         let closed = rules(Style::Think {
             open: false,
             done: false,
-            calls: false,
+            calls: None,
         });
         let think = "\nまず {考える <b>\n</think>\n\n";
         check(&s, &closed, &format!("<think>{think}{ok}")).unwrap();
@@ -701,19 +758,19 @@ mod tests {
         let open = rules(Style::Think {
             open: true,
             done: false,
-            calls: false,
+            calls: None,
         });
         check(&s, &open, &format!("{think}{ok}")).unwrap();
         assert!(check(&s, &open, ok).is_err());
         let done = rules(Style::Think {
             open: false,
             done: true,
-            calls: false,
+            calls: None,
         });
         check(&s, &done, ok).unwrap();
         assert!(check(&s, &done, &format!("<think>{think}{ok}")).is_err());
-        check(&s, &rules(Style::Plain), ok).unwrap();
-        assert!(check(&s, &rules(Style::Plain), "<think>").is_err());
+        check(&s, &rules(Style::Plain { calls: None }), ok).unwrap();
+        assert!(check(&s, &rules(Style::Plain { calls: None }), "<think>").is_err());
         let tools = Rules {
             functions: vec![Function {
                 name: "f".into(),
@@ -836,7 +893,7 @@ mod tests {
             style: Style::Think {
                 open: true,
                 done: false,
-                calls: true,
+                calls: Some(Syntax::Tags(&QWEN)),
             },
             ..tools(choice, parallel)
         };
@@ -891,6 +948,74 @@ mod tests {
         check(&s, &json, &format!("{think}{{}}")).unwrap();
         check(&s, &json, &format!("{think}{now}")).unwrap();
         assert!(check(&s, &json, &format!("{think}はい")).is_err());
+    }
+
+    /// 引数の全体を JSON で書く 2 つの書式。
+    #[test]
+    fn calls_can_be_written_as_json() {
+        let mut spec = tiny();
+        for t in ["[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"] {
+            spec.tokens.push(t.into());
+            spec.types.push(3);
+        }
+        let t = Tokenizer::new(&spec).unwrap();
+        let s = (t.clone(), Grammars::new(&t, 320).unwrap());
+        let qwen = |name: &str, args: &str| {
+            format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>")
+        };
+        let mistral = |name: &str, args: &str| format!("[TOOL_CALLS]{name}[ARGS]{args}");
+        type Write<'a> = &'a dyn Fn(&str, &str) -> String;
+        for (j, between, call) in [
+            (&QWEN3, "\n", &qwen as Write),
+            (&MISTRAL, "", &mistral as Write),
+        ] {
+            let rules = |choice, parallel| Rules {
+                style: Style::Plain {
+                    calls: Some(Syntax::Json(j)),
+                },
+                ..tools(choice, parallel)
+            };
+            let now = call("now", "{}");
+            let weather = call("get_weather", "{\"city\": \"}\\\"東京\", \"days\": 3}");
+            let two = format!("{now}{between}{weather}");
+            let r = rules(Choice::Auto, true);
+            for t in ["こんにちは {}", &now, &two, &format!("調べます。{weather}")] {
+                check(&s, &r, t).unwrap_or_else(|i| panic!("{i}: {t}"));
+            }
+            for t in [
+                call("missing", "{}"),
+                call("now", "{\"city\": \"x\"}"),
+                call("get_weather", "{}"),
+                call("get_weather", "{\"city\": 3}"),
+                call("get_weather", "{\"city\": \"x\", \"days\": 0}"),
+                format!("{now}終わり"),
+            ] {
+                assert!(check(&s, &r, &t).is_err(), "{t}");
+            }
+            for (choice, parallel, want) in [
+                (Choice::Auto, false, [true, true, true, false]),
+                (Choice::Required, true, [false, true, true, true]),
+                (
+                    Choice::Function("now".into()),
+                    true,
+                    [false, true, false, false],
+                ),
+            ] {
+                let r = rules(choice, parallel);
+                let got = ["はい", &now, &weather, &two].map(|t| check(&s, &r, t).is_ok());
+                assert_eq!(got, want, "{:?} {parallel}", r.choice);
+            }
+        }
+        let r = Rules {
+            style: Style::Plain {
+                calls: Some(Syntax::Json(&MISTRAL)),
+            },
+            ..tools(Choice::Auto, true)
+        };
+        check(&s, &r, "[TOOL_CALLS]now[CALL_ID]abc123XYZ[ARGS]{}").unwrap();
+        assert!(check(&s, &r, "[TOOL_CALLS]now[CALL_ID]abc[ARGS]{}").is_err());
+        // 制御トークンのない語彙では使えない
+        assert!(matches!(setup().1.compile(&r), Err(Error::Unsupported(_))));
     }
 
     #[test]

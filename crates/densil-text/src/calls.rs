@@ -10,14 +10,23 @@
 //!
 //! Qwen は同じ内容を `<tool_call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n</function>\n</tool_call>`
 //! と書く。文字列はそのまま、ほかの値は JSON で書かれる。どちらかは、関数の定義で決まる。
+//!
+//! Qwen3 と Mistral は、引数の全体を 1 つの JSON のオブジェクトで書く。
 
 use crate::grammar::{Function, Kind, kind};
 use serde_json::Value;
 
-/// 呼び出しの書式。`invoke` + 名前 + `named` + 改行、`parameter` + 名前 + `value` + 値 + `close` + 改行の
+/// 呼び出しの書式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Syntax {
+    Tags(&'static Tags),
+    Json(&'static Json),
+}
+
+/// 引数を 1 つずつタグで囲む書式。`invoke` + 名前 + `named` + 改行、`parameter` + 名前 + `value` + 値 + `close` + 改行の
 /// 繰り返し、`end` の順に並ぶ。
 #[derive(Debug, PartialEq, Eq)]
-pub struct Syntax {
+pub struct Tags {
     /// 書き出しと、最後に付くもの。
     pub(crate) before: &'static str,
     pub(crate) after: &'static str,
@@ -31,7 +40,7 @@ pub struct Syntax {
     pub(crate) escaped: bool,
 }
 
-pub static MUSE: Syntax = Syntax {
+pub static MUSE: Tags = Tags {
     before: "<atem:function_calls>\n",
     after: "\n</atem:function_calls>",
     invoke: "<atem:invoke name=\"",
@@ -44,7 +53,7 @@ pub static MUSE: Syntax = Syntax {
 };
 
 /// `<tool_call>` に続く部分。
-pub static QWEN: Syntax = Syntax {
+pub static QWEN: Tags = Tags {
     before: "\n",
     after: "\n</tool_call>",
     invoke: "<function=",
@@ -56,7 +65,73 @@ pub static QWEN: Syntax = Syntax {
     escaped: false,
 };
 
+/// 引数を 1 つの JSON で書く書式。`mark` + `open` + 名前 + `named` + JSON + `end` の順に並ぶ。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Json {
+    pub(crate) mark: &'static str,
+    /// `mark` と `named` が制御トークンか。
+    pub(crate) special: bool,
+    /// 続けて呼ぶときに、間に書くもの。
+    pub(crate) between: &'static str,
+    pub(crate) open: &'static str,
+    pub(crate) named: &'static str,
+    pub(crate) end: &'static str,
+}
+
+pub static QWEN3: Json = Json {
+    mark: "<tool_call>",
+    special: false,
+    between: "\n",
+    open: "\n{\"name\": \"",
+    named: "\", \"arguments\": ",
+    end: "}\n</tool_call>",
+};
+
+/// 名前と `[ARGS]` の間に、`[CALL_ID]` と 9 文字の番号が入ることもある。
+pub static MISTRAL: Json = Json {
+    mark: "[TOOL_CALLS]",
+    special: true,
+    between: "",
+    open: "",
+    named: "[ARGS]",
+    end: "",
+};
+
+pub(crate) const CALL_ID: &str = "[CALL_ID]";
+
+/// 分かれて届く JSON の、最初の値(オブジェクト)が終わる位置を探す。
+#[derive(Default)]
+pub(crate) struct Object {
+    depth: usize,
+    string: bool,
+    escape: bool,
+}
+
+impl Object {
+    /// `s` の中で終われば、その次の位置を返す。
+    pub(crate) fn end(&mut self, s: &str) -> Option<usize> {
+        for (i, b) in s.bytes().enumerate() {
+            match (self.string, b) {
+                (true, _) if self.escape => self.escape = false,
+                (true, b'\\') => self.escape = true,
+                (_, b'"') => self.string = !self.string,
+                (false, b'{' | b'[') => self.depth += 1,
+                (false, b'}' | b']') => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 enum State {
+    /// 引数がそのまま JSON で届く。
+    Json(Object),
     /// 関数の名前を待っている。
     Head,
     /// 次の引数か、終わりを待っている。
@@ -68,7 +143,8 @@ enum State {
 
 /// 1 回の呼び出し。返す断片をつなぐと、JSON のオブジェクトになる。
 pub struct Arguments {
-    syntax: &'static Syntax,
+    /// 引数が JSON で届くときは使わない。
+    syntax: &'static Tags,
     /// 関数の定義。知らない関数なら `None`。
     function: Option<Function>,
     state: State,
@@ -104,11 +180,15 @@ pub fn partial(s: &str, mark: &str) -> usize {
 }
 
 impl Arguments {
-    pub fn new(function: Option<Function>, syntax: &'static Syntax) -> Self {
+    pub fn new(function: Option<Function>, syntax: Syntax) -> Self {
+        let (syntax, state) = match syntax {
+            Syntax::Tags(t) => (t, State::Head),
+            Syntax::Json(_) => (&QWEN, State::Json(Object::default())),
+        };
         Self {
             syntax,
             function,
-            state: State::Head,
+            state,
             buffer: String::new(),
             any: false,
         }
@@ -141,11 +221,18 @@ impl Arguments {
     }
 
     pub fn push(&mut self, text: &str) -> String {
+        if let State::Json(o) = &mut self.state {
+            if o.end(text).is_some() {
+                self.state = State::Done;
+            }
+            return text.to_owned();
+        }
         self.buffer.push_str(text);
         let mut out = String::new();
         let syntax = self.syntax;
         loop {
             match self.state {
+                State::Json(_) => unreachable!("handled above"),
                 State::Head => {
                     if self.attribute(syntax.invoke, syntax.named).is_none() {
                         return out;
@@ -237,7 +324,7 @@ mod tests {
             "a\"<&": "", "maybe": null});
         let chars: Vec<char> = TEXT.chars().collect();
         for n in [1, 2, 3, 7, 20, chars.len()] {
-            let mut a = Arguments::new(Some(function()), &MUSE);
+            let mut a = Arguments::new(Some(function()), Syntax::Tags(&MUSE));
             let out: String = chars
                 .chunks(n)
                 .map(|c| a.push(&c.iter().collect::<String>()))
@@ -254,7 +341,7 @@ mod tests {
         let want = json!({"text": " 1\n</para \"&lt;\n", "n": 3, "list": [1]});
         let chars: Vec<char> = text.chars().collect();
         for n in [1, 2, 5, chars.len()] {
-            let mut a = Arguments::new(Some(function()), &QWEN);
+            let mut a = Arguments::new(Some(function()), Syntax::Tags(&QWEN));
             let parts = chars.chunks(n).map(|c| c.iter().collect::<String>());
             let out: String = parts.map(|c| a.push(&c)).collect();
             assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), want, "{n}");
@@ -264,7 +351,7 @@ mod tests {
 
     #[test]
     fn strings_stream_without_waiting_for_the_end() {
-        let mut a = Arguments::new(Some(function()), &MUSE);
+        let mut a = Arguments::new(Some(function()), Syntax::Tags(&MUSE));
         let head = a.push("<atem:invoke name=\"f\">\n<atem:parameter name=\"text\">ab<");
         assert_eq!(head, "{\"text\": \"ab");
         assert_eq!(a.push("c"), "<c");
@@ -273,10 +360,10 @@ mod tests {
 
     #[test]
     fn unknown_functions_still_give_json() {
-        let mut a = Arguments::new(None, &MUSE);
+        let mut a = Arguments::new(None, Syntax::Tags(&MUSE));
         let out = a.push("<atem:invoke name=\"g\"><atem:parameter name=\"x\">a b</atem:parameter><atem:parameter name=\"y\">1</atem:parameter></atem:invoke>");
         assert_eq!(out, "{\"x\": \"a b\", \"y\": 1}");
-        let mut a = Arguments::new(None, &MUSE);
+        let mut a = Arguments::new(None, Syntax::Tags(&MUSE));
         assert_eq!(a.push("<atem:invoke name=\"g\">\n</atem:invoke>"), "{}");
     }
 }

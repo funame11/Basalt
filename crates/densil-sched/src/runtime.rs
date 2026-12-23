@@ -205,7 +205,11 @@ impl Prepared {
         let spec = self.file.tokenizer()?;
         let tokenizer = Tokenizer::new(&spec)?;
         let chat = match &spec.chat_template {
-            Some(t) => Some(ChatTemplate::new(t, tokenizer.bos_text())?),
+            Some(t) => Some(ChatTemplate::new(
+                t,
+                tokenizer.bos_text(),
+                tokenizer.eos_text(),
+            )?),
             None => None,
         };
         let (s, p) = (self.shape, &self.plan);
