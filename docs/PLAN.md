@@ -6,7 +6,7 @@
 - Written: 2026-12-22
 - Updated: 2026-12-23 (renamed from Basalt to Densil, MIT license chosen, documentation moved to English with a Japanese version)
 - Design: [DESIGN.md](DESIGN.md)
-- Status: gate G2 decided to continue, and Phase 3 is under way. The checkboxes in section 5 show what is done
+- Status: gate G2 decided to continue, and Phase 3 is finished except for P3-16 and P3-18. Phase 4 ([PHASE4.md](PHASE4.md)) is under way. The checkboxes in section 5 and in `PHASE4.md` show what is done
 
 "The owner" is the project owner, who makes the decisions marked as such.
 
@@ -153,7 +153,7 @@ throughput = total accepted tokens ÷ step time
 3. Mark it `[x]` only after actually checking the completion criteria, and leave one line on measurements or decisions in "7. Log".
 4. If the criteria cannot be met, leave it `[ ]` and record what was tried and what happened. Never loosen the criteria to call it done.
 5. Tasks marked [needs approval] need the owner's approval before they start. The owner decides at each [gate].
-6. Commit and push only when the owner says so. For Phases 0 to 3, committing, pushing, opening pull requests and merging are allowed (2026-12-22).
+6. Commit and push only when the owner says so. For Phases 0 to 3, committing, pushing, opening pull requests and merging are allowed (2026-12-22). The same goes for Phase 4, where downloads are free as well (2026-12-23).
 
 Criteria common to all tasks:
 
@@ -453,6 +453,10 @@ Criteria common to all tasks:
   - Depends on: P3-16, P3-17
   - Done when: every item in section 6 has a result or a reason for missing it. The final benchmarks are measured again
 
+### Phase 4: Free choice of models and quantization, and tuning to the PC
+
+The design and the tasks (P4-01 to P4-29) are in [PHASE4.md](PHASE4.md). P3-16 and P3-18 follow after it.
+
 ## 6. Acceptance criteria and the specification
 
 Values marked "provisional" are not in the specification; this plan set them for now, to be settled at G0 or G1.
@@ -501,6 +505,7 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-23 **Phase 4 started (the owner's decision).** The four goals and the plan are in `PHASE4.md`. Commits, pushes, pull requests, merges and downloads are allowed. The first draft, which made everything Q4_K and left out formats below 4 bits, was dropped. Layers are split while every matrix keeps its precision.
 - 2026-12-23 **P3-17 done.** Densil has a logo, and its messages, `--help` and API errors are in English by default. `densil lang ja` or `DENSIL_LANG=ja` switches them to Japanese. The engine follows the same setting through `densil_set_language` (ABI v5). The first release is v0.1.0. Depending on P3-16 was dropped: the 8-hour test is on hold, so P3-18 waits for it instead.
 - 2026-12-23 **Renamed from Basalt to Densil (the owner's decision).** This covers the command, crates, C ABI, environment variables, metrics and data folders. The first 8 bytes of `.dnst` changed from `BSLTDNST` to `DNSLDNST`, so files converted earlier need converting again. The license is MIT. The documentation is now in English, with a Japanese version in `docs/ja/`.
 - 2026-12-23 **P3-16a done.** For Qwen3.8 27B, KL from the original GGUF is 0.0138 (0.0131 for llama.cpp at the same precision). Token sequences matched with simultaneous requests, speculation, shared prefixes, moving layers and cancellation. Conversation, JSON Schema and tool calls passed with the official client. One request averages 13.8 tok/s, 1.95 times llama.cpp at the same precision. Only one request without speculation loses, at 0.94 times. The Llama family and Qwen3 stay marked as not tested with real models.
