@@ -4,6 +4,30 @@
 
 All speeds are in tok/s. "Per request" is the average of (tokens − 1) ÷ (time from the first token to the last), calculated the same way for both engines. "Total with input" includes the time spent reading the input. TTFT is the time to the first token.
 
+## Qwen3.8 27B GSQ-RCO IQ3_XXS
+
+Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use the same GGUF for the main model, with every weight unchanged. The GPU peaked at 55–65 °C.
+
+| Requests | Speculation | Per request, llama.cpp | Densil | Ratio | Total with input, llama.cpp | Densil | Ratio | TTFT, llama.cpp | Densil |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | On | 6.21 (6.18–6.24) | **23.40** (23.07–23.73) | **3.77** | 5.38 | 20.27 | 3.77 | 2.3 s | 0.7 s |
+| 1 | Off | 7.35 (7.34–7.35) | **9.11** (9.10–9.12) | 1.24 | 6.08 | 8.50 | 1.40 | 2.0 s | 0.6 s |
+| 4 | On | 3.68 (3.62–3.74) | **11.72** (11.59–11.85) | 3.18 | 10.84 | **30.68** | 2.83 | 5.9 s | 2.7 s |
+| 4 | Off | 2.06 (2.05–2.07) | **7.14** (7.12–7.15) | 3.46 | 6.73 | 21.51 | 3.20 | 5.7 s | 2.3 s |
+
+- For speculation, llama.cpp used the MTP included in the GGUF. In the settings tried it was faster (5.3–6.9 tok/s) than DFlash-2 (3.0–3.5 tok/s). Even so, a single request on llama.cpp is faster without speculation. Densil uses DFlash-2.
+- Both engines were set up for this model (`bench/llama_config_qwen_gsq.json` for llama.cpp, `doctor --calibrate` for Densil).
+- Densil's Qwen3.8 27B (4-bit), measured the same day under the same conditions, is below. GSQ-RCO is 1.4–2.8 times as fast. The figures in the next section predate the new placement from P4-06.
+
+| Requests | Speculation | Per request | Total with input | TTFT |
+|---|---|---|---|---|
+| 1 | On | 16.51 (16.13–16.88) | 13.55 | 1.3 s |
+| 1 | Off | 5.01 (4.90–5.11) | 4.60 | 1.3 s |
+| 4 | On | 4.19 (4.00–4.37) | 12.96 | 4.2 s |
+| 4 | Off | 4.38 (4.14–4.61) | 12.82 | 4.3 s |
+
+To run it again: `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model qwen3.8-gsq`.
+
 ## Qwen3.8 27B
 
 Measured on 2026-12-23. The two engines ran alternately, twice per condition, with the order reversed the second time. Prompts, context, greedy decoding and power mode are as in [Conditions](#conditions) below. The GPU peaked at 50–59 °C.

@@ -15,7 +15,7 @@ def positions(path):
     for s in range(v[0]):
         n = v[i + 1]
         t = v[i + 2:i + 2 + n]
-        stride = 16 if n > 1024 else 8
+        stride = int(os.environ.get("STRIDE", 16 if n > 1024 else 8))
         rows += [(s, p, t[p + 1] if p + 1 < n else -1) for p in range(stride - 1, n, stride)]
         i += 2 + n
     return rows
@@ -81,4 +81,5 @@ def main():
         sys.exit(bad > 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -182,7 +182,7 @@ The effects were measured in the engine itself. Only one new idea was adopted.
 | Idea | Measured effect | Decision |
 |---|---|---|
 | Copy the CPU's results to the GPU in one go before using them | At T = 12, a step went from 274 to 267 ms (3 alternating pairs). At T = 8, within normal variation | **Adopted** |
-| Shrink the VRAM headroom | About 222 ms with 4 resident layers and 190 ms with 10; about 5 ms per layer | Already in use. The headroom is 128 MiB, and nearly all of the budget the OS allows is used |
+| Shrink the VRAM headroom | About 222 ms with 4 resident layers and 190 ms with 10; about 5 ms per layer | Already in use. The headroom is 192 MiB (about 100 MiB for CUDA itself, plus enough free space that the engine does not wrongly detect a shortage), and nearly all of the budget the OS allows is used |
 | Submit the next GPU commands early, while waiting for the CPU | In an isolated test, about 70–190 µs less per layer from signal to result: 2–6 ms (1–3%) over 30 layers | Not adopted. The program stopped responding in a test that paused it for a few seconds, and the cause was not found |
 | Lossless compression of the weights | An upper bound, with 16% less to transfer and free decompression: 191 to 184 ms (3.4%) at T = 8, 268 to 247 ms (7.7%) at T = 16 | Not adopted. Even the upper bound is small at T = 8, the usual case for one request |
 
