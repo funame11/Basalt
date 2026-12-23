@@ -17,7 +17,9 @@ pub struct Tuner {
     /// 実測で更新する係数。
     live: Calibration,
     plan: Plan,
+    /// 1 層の重み。送るときと、RAM 側で計算するとき。
     ffn: f64,
+    ffn_ram: f64,
     /// 毎ステップ必ず送る量(Attention)。
     always: f64,
     /// 固定する場合の、転送する層の数。
@@ -37,6 +39,7 @@ impl Tuner {
             live: c.clone(),
             plan: plan.clone(),
             ffn: s.ffn_layer as f64,
+            ffn_ram: s.ffn_ram as f64,
             always: plan.ram.attn as f64,
             fixed,
             streamed: plan.count(Place::Streamed),
@@ -71,14 +74,18 @@ impl Tuner {
         self.plan.movable.iter().filter(|&&m| m).count() as u32
     }
 
+    /// GPU が FFN を計算する層の数。
+    fn gpu_layers(&self, streamed: u32) -> u32 {
+        self.plan.count(Place::Resident) - self.evicted + streamed
+    }
+
     /// (RAM 側の計算が終わるまでの秒数、転送が終わるまでの秒数)
     fn parts(&self, streamed: u32, t: f64) -> (f64, f64) {
         let p = self.live.at(t);
         let layers = self.plan.layers.len() as u32;
-        let resident = self.plan.count(Place::Resident) - self.evicted;
-        let gpu = resident + streamed;
+        let gpu = self.gpu_layers(streamed);
         let sent = f64::from(streamed) * self.ffn + self.always;
-        let ram = f64::from(layers - gpu) * self.ffn;
+        let ram = f64::from(layers - gpu) * self.ffn_ram;
         let ram = match layers - gpu {
             0 => 0.0,
             _ => (ram + p.drag * sent) / (p.ram_side * 1e9),
@@ -159,7 +166,7 @@ impl Tuner {
             // 律速でなければ、少なくともこれだけは出ている
             ratio(sent / step / 1e9, p.pcie).max(1.0)
         };
-        let gpu = self.plan.layers.len() as u32 - s_ram_layers(s, self.ffn);
+        let gpu = self.gpu_layers(self.streamed);
         let rest = (step - sec(s.ram_ns) - f64::from(gpu) * gpu_ffn_s(t)).max(1e-3);
         // 転送待ちが混ざっていれば、直列時間はこれより短いことしか分からない
         let serial = match ratio(rest, p.serial_s) {
@@ -176,11 +183,6 @@ impl Tuner {
     }
 }
 
-/// このステップで RAM 側が計算した層の数。
-fn s_ram_layers(s: &Stats, ffn: f64) -> u32 {
-    (s.ram_bytes as f64 / s.steps.max(1) as f64 / ffn).round() as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +194,9 @@ mod tests {
         let s = Sizes {
             n_layer: 52,
             ffn_layer: FFN,
+            ffn_ram: FFN,
+            ffn_backed: FFN,
+            ffn_total: 52 * FFN,
             attn_layer: 44_000_000,
             attn_total: 52 * 44_000_000,
             head: 699_000_000,
@@ -200,7 +205,6 @@ mod tests {
             kv: 200_000_000,
             work: 60_000_000,
             state: 0,
-            fixed: None,
         };
         let b = Budget {
             vram: 7_300_000_000,

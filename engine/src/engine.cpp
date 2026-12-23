@@ -27,13 +27,10 @@ const densil_config& checked(const densil_config& c) {
   need((c.head_dim == 128 || c.head_dim == 256) && c.n_kv_head && c.n_head % c.n_kv_head == 0, tr("the head size must be 128 or 256", "ヘッドの大きさは 128 か 256"));
   need(c.n_head * c.head_dim % 512 == 0, tr("the attention width must be a multiple of 512", "Attention の幅は 512 の倍数"));
   need(c.rope_dims <= c.head_dim && c.rope_dims % 2 == 0, tr("number of elements RoPE rotates", "RoPE で回す要素の数"));
-  const bool blocks = c.features & DENSIL_MODEL_BLOCK_WEIGHTS;
-  need(!blocks || !c.draft, tr("weights whose format differs between matrices cannot be combined with a drafter", "行列ごとに形式が違う重みは、ドラフターと組み合わせられません"));
-  need(blocks || c.matrix_encoding == DENSIL_ENC_INT4_GROUP || c.matrix_encoding == DENSIL_ENC_Q4_K, tr("format of the layer matrices", "層の行列の形式"));
-  need(blocks || c.head_encoding == DENSIL_ENC_INT4_GROUP || c.head_encoding == DENSIL_ENC_Q4_K || c.head_encoding == DENSIL_ENC_Q6_K, tr("format of the output head", "出力ヘッドの形式"));
+  need(c.tensors && c.n_tensors, tr("list of tensors", "テンソルの一覧"));
+  need(!(c.features & DENSIL_MODEL_NO_PRE_NORM) && c.embed_scale == 1 && c.residual_scale == 1 && c.attn_scale == 0 && c.rope_scale == 1 && c.temp_beta == 0, tr("norms or multipliers of this architecture", "この構造の正規化か係数"));
   const bool linear = std::any_of(c.layers, c.layers + c.n_layer, [](const densil_layer& l) { return l.linear != 0; });
   if (linear) {
-    need(!blocks, tr("linear attention with weights whose format differs between matrices", "行列ごとに形式が違う重みと、線形 Attention の組み合わせ"));
     need(c.linear_key_heads && c.linear_heads && c.linear_heads % c.linear_key_heads == 0 && c.linear_heads % 16 == 0, tr("number of linear attention heads", "線形 Attention のヘッド数"));
     need(c.linear_kernel >= 2 && c.linear_kernel <= 16 && c.states && c.states <= MAX_BATCH, tr("linear attention settings", "線形 Attention の設定"));
   }
@@ -44,13 +41,11 @@ const densil_config& checked(const densil_config& c) {
     const densil_layer& y = c.layers[l];
     need(y.ffn_place <= DENSIL_PLACE_RAM && (y.ffn_copies & ~7u) == 0 && (y.ffn_copies >> y.ffn_place & 1), tr("FFN placement", "FFN の担当"));
     need(y.attn_place <= DENSIL_PLACE_STREAMED, tr("attention placement", "Attention の担当"));
-    need(!blocks || (y.ffn_place == DENSIL_PLACE_RESIDENT && y.ffn_copies == 1 && y.attn_place == DENSIL_PLACE_RESIDENT), tr("weights whose format differs between matrices must all be in VRAM", "行列ごとに形式が違う重みは、すべて VRAM に置く必要があります"));
   }
   if (const densil_draft_config* d = c.draft) {
     need(d->n_layer && d->d_ff && d->d_ff % 512 == 0, tr("drafter dimensions", "ドラフターの寸法"));
     need(d->n_kv_head && d->n_head % d->n_kv_head == 0 && d->n_head / d->n_kv_head % 4 == 0 && d->n_head * HEAD_DIM % 512 == 0, tr("number of drafter heads", "ドラフターのヘッド数"));
     need(d->block >= 2 && d->block <= c.max_batch && d->block - 1 <= c.max_picks && d->top_k && d->top_k <= 64, tr("drafter block", "ドラフターのブロック"));
-    need(d->matrix_encoding == DENSIL_ENC_INT4_GROUP || d->matrix_encoding == DENSIL_ENC_Q4_K, tr("format of the drafter matrices", "ドラフターの行列の形式"));
     need(d->rank && d->rank % 8 == 0 && d->conv_kernel && d->conv_group && c.d_model % d->conv_group == 0, tr("drafter candidate selection and convolution", "ドラフターの候補選択と畳み込み"));
     need(d->window && d->mask_token < c.vocab && d->n_targets && d->targets, tr("drafter settings", "ドラフターの設定"));
     for (uint32_t i = 0; i < d->n_targets; ++i) need(d->targets[i] < c.n_layer && (!i || d->targets[i] > d->targets[i - 1]), tr("layers the drafter refers to", "ドラフターが参照する層"));
@@ -65,69 +60,74 @@ float next_share(float f, double cpu, double igpu) {
 int ceil_div(int a, int b) { return (a + b - 1) / b; }
 }  // namespace
 
-Engine::GpuFfn Engine::gpu_ffn(uint8_t* p, int d, int ff, Enc e) {
-  return {Mat::at(p, 2 * ff, d, e), Mat::at(p + pages(Mat::bytes(2 * ff, d, e)), d, ff, e)};
+void Stack::add(Enc e, int n) {
+  if (!parts.empty() && parts.back().enc == e && parts.back().rows % 32 == 0) parts.back().rows += n;
+  else parts.push_back({e, rows, n, 0});
+  rows += n, bytes = 0, weights = 0;
+  for (Part& p : parts) p.at = bytes, bytes += pages(Mat::bytes(ceil_div(p.rows, 32) * 32, cols, p.enc)), weights += Mat::bytes(p.rows, cols, p.enc);
 }
-Engine::GpuAttn Engine::gpu_attn(uint8_t* p, bool linear) const {
-  const int in = linear ? LC_ + LV_ : (has(DENSIL_MODEL_ATTN_GATE) ? 2 : 1) * QD_ + 2 * KD_;
-  return {Mat::at(p, in, D_, enc_), Mat::at(p + pages(Mat::bytes(in, D_, enc_)), D_, linear ? LV_ : QD_, enc_)};
+Mat Stack::mat(uint8_t* p, const Part& s, int from, int n) const {
+  const Mat m = Mat::at(p + s.at, ceil_div(s.rows, 32) * 32, cols, s.enc);
+  const Mat::Parts z = Mat::parts(s.enc);
+  const size_t o = size_t(from) * m.groups();
+  return {m.codes + o * z.codes, m.aux + o * z.aux, m.mul + o * z.mul, n, cols, s.enc};
 }
-Engine::GpuAttn Engine::draft_attn(uint8_t* p) const {
-  const int q = int(dc_.n_head) * HEAD_DIM, in = q + 2 * int(dc_.n_kv_head) * HEAD_DIM;
-  return {Mat::at(p, in, D_, denc_), Mat::at(p + pages(Mat::bytes(in, D_, denc_)), D_, q, denc_)};
+bool Stack::uses(bool (*f)(Enc)) const {
+  return std::any_of(parts.begin(), parts.end(), [&](const Part& p) { return f(p.enc); });
 }
-size_t Engine::ffn_bytes() const {
-  const GpuFfn f = gpu_ffn(nullptr);
-  return pages(f.gate_up.bytes()) + pages(f.down.bytes());
-}
-size_t Engine::attn_bytes(bool linear) const {
-  const GpuAttn a = gpu_attn(nullptr, linear);
-  return pages(a.in.bytes()) + pages(a.out.bytes());
-}
-Mat Engine::ram_ffn_part(const Layer& l, Kind k) const {
-  const size_t n = pages(Mat::bytes(FF_, D_, enc_));
-  if (k == FfnDown) return Mat::at(l.ram.data() + 2 * n, D_, FF_, enc_);
-  return Mat::at(l.ram.data() + (k == FfnUp ? n : 0), FF_, D_, enc_);
+
+// kinds の順に、行列をつなぐ。
+Stack Engine::stack(uint32_t draft, uint32_t layer, std::initializer_list<uint32_t> kinds) const {
+  Stack s;
+  for (uint32_t k : kinds) {
+    const auto at = tensors_.find({draft, layer, k});
+    if (at == tensors_.end()) continue;
+    s.cols = int(at->second[0].cols);
+    for (const densil_tensor& t : at->second) s.add(Enc(t.encoding), int(t.rows));
+  }
+  return s;
 }
 
 Engine::Engine(const densil_config& c)
     : c_(checked(c)), D_(int(c.d_model)), FF_(int(c.d_ff)), HD_(int(c.head_dim)), QD_(int(c.n_head * c.head_dim)), KD_(int(c.n_kv_head * c.head_dim)), V_(int(c.vocab)),
-      rope_dims_(int(c.rope_dims ? c.rope_dims : c.head_dim)), LC_(int(2 * c.linear_key_heads + c.linear_heads) * HEAD_DIM), LV_(int(c.linear_heads) * HEAD_DIM), enc_(Enc(c.matrix_encoding)),
+      rope_dims_(int(c.rope_dims ? c.rope_dims : c.head_dim)), LC_(int(2 * c.linear_key_heads + c.linear_heads) * HEAD_DIM), LV_(int(c.linear_heads) * HEAD_DIM),
       vnni_(cpu_has_vnni()), pool_(choose_cores(c.threads)), layers_(c.n_layer) {
-  if (c.draft) dc_ = *c.draft, denc_ = Enc(dc_.matrix_encoding), targets_.assign(dc_.targets, dc_.targets + dc_.n_targets), draft_.resize(dc_.n_layer);
+  if (c.draft) dc_ = *c.draft, targets_.assign(dc_.targets, dc_.targets + dc_.n_targets), draft_.resize(dc_.n_layer);
   const bool drafts = !draft_.empty();
   const int dq = int(dc_.n_head) * HEAD_DIM, dkv = int(dc_.n_kv_head) * HEAD_DIM, wide_ff = std::max(FF_, int(dc_.d_ff));
   const size_t T = c.max_batch, O = c.max_picks, widest = size_t(std::max({D_, wide_ff, QD_, dq, int(dc_.n_targets) * D_, LV_})), groups = widest / GROUP;
-  const size_t ffn_ram = 2 * pages(Mat::bytes(FF_, D_, enc_)) + pages(Mat::bytes(D_, FF_, enc_));
   stride_ = ceil_div(int(c.context), KV_BLOCK);
-  // 行列ごとに形式が違うと、大きさが層によって違うので、読み込むときに 1 つずつ確保する
-  const bool blocks = has(DENSIL_MODEL_BLOCK_WEIGHTS);
   if (c.rope_factors) rope_factors_.assign(c.rope_factors, c.rope_factors + rope_dims_ / 2);
 
   // 1. VRAM。途中で返すことのある FFN と転送先だけを、別々に確保する
   global_ = {.heads = int(c.n_kv_head), .blocks = int(c.global_blocks), .q8 = true, .dim = HD_};
   local_ = {.heads = int(c.n_kv_head), .blocks = int(c.local_blocks), .dim = HD_};
   states_ = {.heads = int(c.linear_heads), .keys = int(c.linear_key_heads), .kernel = int(c.linear_kernel)};
+  for (uint32_t i = 0; i < c.n_layer; ++i) layers_[i].linear = c.layers[i].linear;
+  plan_tensors(c);
   size_t resident = 0;
   for (uint32_t i = 0; i < c.n_layer; ++i) {
     Layer& l = layers_[i];
+    l.attn = {l.linear ? stack(0, i, {LinearIn}) : stack(0, i, {AttnQ, AttnK, AttnV, AttnGate}), stack(0, i, {l.linear ? LinearOut : AttnOutput})};
+    l.ffn = {stack(0, i, {FfnGate, FfnUp}), stack(0, i, {FfnDown})};
     l.place = c.layers[i].ffn_place, l.copies = c.layers[i].ffn_copies, l.attn_place = c.layers[i].attn_place;
-    l.window = int(c.layers[i].window), l.linear = c.layers[i].linear;
+    l.window = int(c.layers[i].window);
     l.kv = l.linear ? states_.layers++ : l.window ? local_.layers++ : global_.layers++;
-    if (l.attn_place == DENSIL_PLACE_RESIDENT && !blocks) gpu_.reserve(&l.attn, attn_bytes(l.linear));
+    if (l.attn_place == DENSIL_PLACE_RESIDENT) gpu_.reserve(&l.attn_at, l.attn.bytes());
     for (float** p : {&l.attn_norm, &l.ffn_norm}) gpu_.reserve(p, size_t(D_) * 4);
     if (has(DENSIL_MODEL_POST_NORM))
       for (float** p : {&l.attn_post, &l.ffn_post}) gpu_.reserve(p, size_t(D_) * 4);
     if (l.linear) {
-      gpu_.reserve(&l.ctl, Mat::bytes(2 * int(c.linear_heads), D_, Enc::Q6K));
+      l.ctl = stack(0, i, {LinearCtl});
+      gpu_.reserve(&l.ctl_at, l.ctl.bytes);
       gpu_.reserve(&l.conv, size_t(LC_) * c.linear_kernel * 4), gpu_.reserve(&l.norm, HEAD_DIM * 4);
       for (float** p : {&l.decay, &l.bias}) gpu_.reserve(p, c.linear_heads * 4);
     } else if (has(DENSIL_MODEL_QK_NORM)) {
       for (float** p : {&l.q_norm, &l.k_norm}) gpu_.reserve(p, size_t(HD_) * 4);
     }
-    if (l.place == DENSIL_PLACE_RESIDENT && !blocks) resident += ffn_bytes();
-    if (l.place == DENSIL_PLACE_STREAMED) ring_bytes_ = std::max(ring_bytes_, ffn_bytes());
-    if (l.attn_place == DENSIL_PLACE_STREAMED) ring_bytes_ = std::max(ring_bytes_, attn_bytes(l.linear));
+    if (l.place == DENSIL_PLACE_RESIDENT) resident += l.ffn.bytes();
+    if (l.place == DENSIL_PLACE_STREAMED) ring_bytes_ = std::max(ring_bytes_, l.ffn.bytes());
+    if (l.attn_place == DENSIL_PLACE_STREAMED) ring_bytes_ = std::max(ring_bytes_, l.attn.bytes());
   }
   if (global_.layers) gpu_.reserve_kv(global_);
   if (local_.layers) gpu_.reserve_kv(local_);
@@ -140,24 +140,26 @@ Engine::Engine(const densil_config& c)
     draft_kv_ = {.layers = int(dc_.n_layer), .heads = int(dc_.n_kv_head), .blocks = int(c.local_blocks)};
     gpu_.reserve_kv(draft_kv_);
     const size_t rows = 2 * size_t(dc_.conv_kernel) * (D_ / dc_.conv_group), conv = rows * D_ * 2, base = 2 * size_t(dc_.conv_kernel) * D_ * 4;
-    for (DraftLayer& l : draft_) {
-      gpu_.reserve(&l.attn, pages(Mat::bytes(dq + 2 * dkv, D_, denc_)) + pages(Mat::bytes(D_, dq, denc_)));
-      gpu_.reserve(&l.ffn, pages(Mat::bytes(2 * int(dc_.d_ff), D_, denc_)) + pages(Mat::bytes(D_, int(dc_.d_ff), denc_)));
+    for (uint32_t i = 0; i < dc_.n_layer; ++i) {
+      DraftLayer& l = draft_[i];
+      l.attn = {stack(1, i, {AttnQ, AttnK, AttnV}), stack(1, i, {AttnOutput})};
+      l.ffn = {stack(1, i, {FfnGate, FfnUp}), stack(1, i, {FfnDown})};
+      gpu_.reserve(&l.attn_at, l.attn.bytes()), gpu_.reserve(&l.ffn_at, l.ffn.bytes());
       gpu_.reserve(&l.attn_conv, conv), gpu_.reserve(&l.ffn_conv, conv);
       gpu_.reserve(&l.attn_base, base), gpu_.reserve(&l.ffn_base, base);
       gpu_.reserve(&l.attn_norm, size_t(D_) * 4), gpu_.reserve(&l.ffn_norm, size_t(D_) * 4);
       gpu_.reserve(&l.q_norm, HEAD_DIM * 4), gpu_.reserve(&l.k_norm, HEAD_DIM * 4);
     }
-    gpu_.reserve(&feat_mem_, Mat::bytes(D_, int(dc_.n_targets) * D_, denc_));
+    feat_in_ = stack(1, DENSIL_NO_LAYER, {FeatureProj});
+    gpu_.reserve(&feat_at_, feat_in_.bytes);
     gpu_.reserve(&feat_norm_, size_t(D_) * 4), gpu_.reserve(&draft_norm_, size_t(D_) * 4);
     gpu_.reserve(&selector_, size_t(dc_.rank) * D_ * 2);
     gpu_.reserve(&feat_, size_t(dc_.n_targets) * D_ * T * 4);
     gpu_.reserve(&dyn_, rows * T * 4);
   }
-  const Enc head = Enc(c.head_encoding);
-  if (!blocks) gpu_.reserve(&head_mem_, Mat::bytes(V_, D_, head));
-  const bool subs = blocks || enc_ == Enc::Q4K || denc_ == Enc::Q4K || head == Enc::Q4K;  // Q4_K の計算だけが、32 要素ごとの和を使う
-  if (subs) gpu_.reserve(&x_.sub, groups * T * 8 * 4);
+  head_ = stack(0, DENSIL_NO_LAYER, {Output});
+  gpu_.reserve(&head_at_, head_.bytes);
+  if (std::any_of(c.tensors, c.tensors + c.n_tensors, [](const densil_tensor& t) { return known(t.encoding) && uses_sub(Enc(t.encoding)); })) gpu_.reserve(&x_.sub, groups * T * 8 * 4);
   gpu_.reserve(&out_norm_, size_t(D_) * 4);
   gpu_.reserve(&x_.q, widest * T);
   gpu_.reserve(&x_.sum, groups * T * 4);
@@ -174,17 +176,29 @@ Engine::Engine(const densil_config& c)
   if (separate > c.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (the FFN alone needs ", "VRAM の予算を超えます(FFN だけで ") + std::to_string(separate >> 20) + " MiB)");
   vram_used_ = gpu_.commit(c.vram_budget - separate) + separate;
   for (Layer& l : layers_)
-    if (l.place == DENSIL_PLACE_RESIDENT && !blocks) l.vram = gpu_.alloc(ffn_bytes());
+    if (l.place == DENSIL_PLACE_RESIDENT) l.vram = gpu_.alloc(l.ffn.bytes());
   if (ring_bytes_)
     for (auto& r : ring_) r = gpu_.alloc(ring_bytes_);
-  if (!blocks) head_ = Mat::at(head_mem_, V_, D_, head);
 
   // 2. RAM。固定メモリは転送する層と、小さな受け渡し領域だけに使う
   bool any_ram = false;
-  for (Layer& l : layers_) {
-    if (l.attn_place == DENSIL_PLACE_STREAMED) l.attn = gpu_.pinned(attn_bytes(l.linear), c.pinned_budget);
-    if (l.copies >> DENSIL_PLACE_STREAMED & 1) l.pinned = gpu_.pinned(ffn_bytes(), c.pinned_budget);
-    if (l.copies >> DENSIL_PLACE_RAM & 1) l.ram = HostMem(ffn_ram), ram_used_ += l.ram.size(), any_ram = true;
+  for (uint32_t i = 0; i < c.n_layer; ++i) {
+    Layer& l = layers_[i];
+    if (l.attn_place == DENSIL_PLACE_STREAMED) l.attn_at = gpu_.pinned(l.attn.bytes(), c.pinned_budget);
+    if (l.copies >> DENSIL_PLACE_STREAMED & 1) l.pinned = gpu_.pinned(l.ffn.bytes(), c.pinned_budget);
+    if (!(l.copies >> DENSIL_PLACE_RAM & 1)) continue;
+    any_ram = true;
+    const std::pair<Mat*, Kind> mats[] = {{&l.gate, FfnGate}, {&l.up, FfnUp}, {&l.down, FfnDown}};
+    size_t n = 0;
+    for (int pass = 0; pass < 2; ++pass, n = 0) {  // 1 度目で大きさを数える
+      for (const auto& [m, k] : mats) {
+        const densil_tensor& t = tensors_.at({0, i, k})[0];
+        const Enc from = Enc(t.encoding), to = ram_form(from);
+        if (pass) *m = Mat::at(l.ram.data() + n, int(t.rows), int(t.cols), to);
+        n += pages(Mat::bytes(int(t.rows), int(t.cols), to)), l.same &= from == to;
+      }
+      if (!pass) l.ram = HostMem(n), ram_used_ += l.ram.size();
+    }
   }
   if (drafts) {
     selector_prev_ = HostMem(size_t(V_) * dc_.rank * 2), selector_next_ = HostMem(size_t(V_) * dc_.rank * 2);
@@ -228,9 +242,9 @@ Engine::Engine(const densil_config& c)
   if (igpu_) {
     try {
       const auto id = [&](const HostMem& m) { return igpu_->share(m.data(), m.size()); };
-      const bool q4 = enc_ == Enc::Q4K;
-      ids_ = {igpu_->share(q1_.host, D_ * T), q4 ? igpu_->share(sub1_.host, D_ / GROUP * T * 32) : igpu_->share(sum1_.host, (D_ / GROUP * T + 8) * 4), igpu_->share(scale1_.host, (D_ / GROUP * T + 8) * 4),
-              id(g_), id(u_), id(q2_), id(q4 ? sub2_ : sum2_), id(scale2_), igpu_->share(y_.host, D_ * T * 4)};
+      const size_t sums = (D_ / GROUP * T + 8) * 4;
+      ids_ = {igpu_->share(q1_.host, D_ * T), igpu_->share(sum1_.host, sums), igpu_->share(sub1_.host, D_ / GROUP * T * 32), igpu_->share(scale1_.host, sums),
+              id(g_), id(u_), id(q2_), id(sum2_), id(sub2_), id(scale2_), igpu_->share(y_.host, D_ * T * 4)};
       for (Layer& l : layers_)
         if (l.ram.size()) l.ram_id = id(l.ram);
     } catch (const Error& e) {
@@ -239,7 +253,7 @@ Engine::Engine(const densil_config& c)
     }
   }
   for (auto& s : share_) s[0] = s[1] = .5f;
-  c_.layers = nullptr, c_.draft = nullptr, dc_.targets = nullptr, c_.rope_factors = nullptr;  // 呼び出し側の領域は、この後は使わない
+  c_.layers = nullptr, c_.draft = nullptr, c_.tensors = nullptr, dc_.targets = nullptr, c_.rope_factors = nullptr;  // 呼び出し側の領域は、この後は使わない
 }
 
 Engine::~Engine() {
@@ -253,10 +267,11 @@ Engine::~Engine() {
 
 // ---- 重みの読み込み ----
 
-std::pair<int, int> Engine::shape(const densil_tensor& t) const {
-  if (t.draft) {
+std::pair<int, int> Engine::shape(const Id& id) const {
+  const auto [draft, layer, kind] = id;
+  if (draft) {
     const int q = int(dc_.n_head) * HEAD_DIM, kv = int(dc_.n_kv_head) * HEAD_DIM, ff = int(dc_.d_ff), taps = 2 * int(dc_.conv_kernel);
-    switch (t.kind) {
+    switch (kind) {
       case AttnQ: return {q, D_};
       case AttnK:
       case AttnV: return {kv, D_};
@@ -281,7 +296,7 @@ std::pair<int, int> Engine::shape(const densil_tensor& t) const {
       default: fail(DENSIL_INVALID, tr("the drafter has no such kind of tensor", "ドラフターにないテンソルの種類"));
     }
   }
-  switch (t.kind) {
+  switch (kind) {
     case TokenEmbd:
     case Output: return {V_, D_};
     case AttnQ:
@@ -291,6 +306,9 @@ std::pair<int, int> Engine::shape(const densil_tensor& t) const {
     case AttnOutput: return {D_, QD_};
     case AttnQNorm:
     case AttnKNorm: return {1, HD_};
+    case AttnQBias: return {1, QD_};
+    case AttnKBias:
+    case AttnVBias: return {1, KD_};
     case LinearIn: return {LC_ + LV_, D_};
     case LinearCtl: return {2 * states_.heads, D_};
     case LinearConv: return {LC_, states_.kernel};
@@ -307,7 +325,7 @@ std::pair<int, int> Engine::shape(const densil_tensor& t) const {
 
 // 本体の、その種類の層にあるテンソルか。
 bool Engine::has_kind(uint32_t kind, bool linear) const {
-  if (kind >= LinearIn) return linear && kind < AllKinds;
+  if (kind >= LinearIn) return linear && kind <= LinearOut;
   switch (kind) {
     case AttnQ:
     case AttnK:
@@ -322,103 +340,124 @@ bool Engine::has_kind(uint32_t kind, bool linear) const {
   }
 }
 
+// 渡されるテンソルの一覧が、モデルの構造に合い、すべてそろっているかを確かめる。
+void Engine::plan_tensors(const densil_config& c) {
+  const auto who = [](const Id& id) { return (id[0] ? tr("drafter tensor ", "ドラフターのテンソル ") : tr("tensor ", "テンソル ")) + std::to_string(id[2]); };
+  for (uint32_t i = 0; i < c.n_tensors; ++i) tensors_[{c.tensors[i].draft, c.tensors[i].layer, c.tensors[i].kind}].push_back(c.tensors[i]);
+  size_t found = 0;
+  const auto expect = [&](const Id& id) {
+    const auto at = tensors_.find(id);
+    if (at == tensors_.end()) fail(DENSIL_INVALID, who(id) + tr(" is missing", " がありません"));
+    ++found;
+    auto& v = at->second;
+    std::sort(v.begin(), v.end(), [](const densil_tensor& a, const densil_tensor& b) { return a.first_row < b.first_row; });
+    const auto [rows, cols] = shape(id);
+    const uint32_t kind = id[2];
+    const bool wide = id[0] && (kind == SelectorHidden || kind == SelectorPrev || kind == SelectorNext || kind == AttnConvProj || kind == FfnConvProj);
+    const bool plain = rows == 1 || kind == LinearConv || (id[0] && (kind == AttnConvBase || kind == FfnConvBase));
+    const bool whole = plain || wide || (!id[0] && kind == TokenEmbd) || kind == FfnGate || kind == FfnUp || kind == FfnDown;
+    uint32_t row = 0;
+    for (const densil_tensor& t : v) {
+      if (t.first_row != row || !t.rows || int(t.cols) != cols || t.rows > uint32_t(rows) - row) fail(DENSIL_INVALID, who(id) + tr(": wrong size", " の寸法"));
+      row += t.rows;
+      if (plain ? t.encoding != DENSIL_ENC_F32 : wide ? t.encoding != DENSIL_ENC_BF16 : !known(t.encoding)) fail(DENSIL_UNSUPPORTED, who(id) + tr(": wrong format", " の形式"));
+      const size_t n = size_t(t.rows) * t.cols;
+      if (t.bytes != (plain ? n * 4 : wide ? n * 2 : Mat::bytes(int(t.rows), cols, Enc(t.encoding)))) fail(DENSIL_INVALID, tr("length of the tensor data", "テンソルの大きさ"));
+    }
+    if (int(row) != rows) fail(DENSIL_INVALID, who(id) + tr(": wrong size", " の寸法"));
+    if (whole && v.size() > 1) fail(DENSIL_UNSUPPORTED, who(id) + tr(": cannot be split by rows", " は、行で分けて渡せません"));
+  };
+  for (uint32_t k : {TokenEmbd, OutputNorm, Output}) expect({0, DENSIL_NO_LAYER, k});
+  for (uint32_t l = 0; l < c.n_layer; ++l)
+    for (uint32_t k = AttnNorm; k < AllKinds; ++k)
+      if (has_kind(k, layers_[l].linear)) expect({0, l, k});
+  if (!draft_.empty()) {
+    for (uint32_t k : {OutputNorm, FeatureProj, FeatureNorm, SelectorHidden, SelectorPrev, SelectorNext}) expect({1, DENSIL_NO_LAYER, k});
+    for (uint32_t l = 0; l < dc_.n_layer; ++l)
+      for (uint32_t k : {AttnNorm, AttnQ, AttnK, AttnV, AttnOutput, AttnQNorm, AttnKNorm, FfnNorm, FfnGate, FfnUp, FfnDown, AttnConvBase, AttnConvProj, FfnConvBase, FfnConvProj}) expect({1, l, k});
+  }
+  if (found != tensors_.size()) fail(DENSIL_INVALID, tr("a tensor this architecture does not have", "この構造にないテンソルがあります"));
+  n_tensors_ = c.n_tensors;
+}
+
 void* Engine::tensor_begin(const densil_tensor& t) {
   if (ready_ || open_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
-  const bool linear = !t.draft && t.layer < layers_.size() && layers_[t.layer].linear;
-  if (t.draft > 1 || (t.draft && (t.kind >= DraftKindCount || draft_.empty())) || (!t.draft && !has_kind(t.kind, linear))) fail(DENSIL_INVALID, tr("kind of tensor", "テンソルの種類"));
-  const bool per_layer = t.kind >= AttnNorm && !(t.kind >= FeatureProj && t.kind <= SelectorNext);
-  if (per_layer ? t.layer >= (t.draft ? dc_.n_layer : c_.n_layer) : t.layer != DENSIL_NO_LAYER) fail(DENSIL_INVALID, tr("layer number of the tensor", "テンソルの層番号"));
-  const auto [rows, cols] = shape(t);
-  const std::string who = (t.draft ? tr("drafter tensor ", "ドラフターのテンソル ") : tr("tensor ", "テンソル ")) + std::to_string(t.kind);
-  if (int(t.rows) != rows || int(t.cols) != cols) fail(DENSIL_INVALID, who + tr(": wrong size", " の寸法"));
-  const bool base = t.kind == AttnConvBase || t.kind == FfnConvBase;
-  const bool wide = t.kind == SelectorHidden || t.kind == SelectorPrev || t.kind == SelectorNext || t.kind == AttnConvProj || t.kind == FfnConvProj;
-  uint32_t want = rows == 1 || base || t.kind == LinearConv ? DENSIL_ENC_F32 : wide ? DENSIL_ENC_BF16 : t.draft ? uint32_t(denc_) : uint32_t(enc_);
-  if (t.kind == LinearCtl) want = DENSIL_ENC_Q6_K;
-  if (!t.draft && t.kind == Output) want = c_.head_encoding;
-  const bool any = has(DENSIL_MODEL_BLOCK_WEIGHTS) || (!t.draft && t.kind == TokenEmbd);
-  if (rows > 1 && any && (t.encoding == DENSIL_ENC_INT4_GROUP || t.encoding == DENSIL_ENC_Q4_K || t.encoding == DENSIL_ENC_Q6_K)) want = t.encoding;
-  if (t.encoding != want) fail(DENSIL_UNSUPPORTED, who + tr(": wrong format", " の形式"));
-  const size_t n = size_t(rows) * cols;
-  if (t.bytes != (want == DENSIL_ENC_F32 ? n * 4 : want == DENSIL_ENC_BF16 ? n * 2 : Mat::bytes(rows, cols, Enc(want)))) fail(DENSIL_INVALID, tr("length of the tensor data", "テンソルの大きさ"));
-  if (loaded_.contains({t.draft, t.layer, t.kind})) fail(DENSIL_INVALID, tr("the same tensor was passed twice", "同じテンソルを 2 度渡しています"));
-  const bool ffn = t.kind == FfnGate || t.kind == FfnUp || t.kind == FfnDown;
-  if (t.kind == TokenEmbd) {
+  const auto at = tensors_.find({t.draft, t.layer, t.kind});
+  const auto same = [&](const densil_tensor& p) { return p.first_row == t.first_row && p.rows == t.rows && p.cols == t.cols && p.encoding == t.encoding && p.bytes == t.bytes; };
+  if (at == tensors_.end() || std::none_of(at->second.begin(), at->second.end(), same)) fail(DENSIL_INVALID, tr("tensor ", "テンソル ") + std::to_string(t.kind) + tr(" is not in the list passed at creation", " は、作るときに渡した一覧にありません"));
+  if (loaded_.contains({t.draft, t.layer, t.kind, t.first_row})) fail(DENSIL_INVALID, tr("the same tensor was passed twice", "同じテンソルを 2 度渡しています"));
+  if (!t.draft && t.kind == TokenEmbd) {
     embed_ = HostMem(t.bytes), ram_used_ += t.bytes;
     embed_mat_ = Mat::at(embed_.data(), V_, D_, Enc(t.encoding));
     dst_ = embed_.data();
-  } else if (t.kind == SelectorPrev || t.kind == SelectorNext) {
+  } else if (t.draft && (t.kind == SelectorPrev || t.kind == SelectorNext)) {
     dst_ = (t.kind == SelectorPrev ? selector_prev_ : selector_next_).data();
-  } else if (!t.draft && ffn && layers_[t.layer].ram.size()) {
-    dst_ = ram_ffn_part(layers_[t.layer], Kind(t.kind)).codes;
   } else {
     if (staging_.size() < t.bytes) staging_ = HostMem(t.bytes);
     dst_ = staging_.data();
+    if (Mat* m = ram_matrix(t); m && m->enc == Enc(t.encoding)) dst_ = m->codes;
   }
   open_ = t;
   return dst_;
+}
+
+// RAM 側で計算するための写しの場所。なければ空
+Mat* Engine::ram_matrix(const densil_tensor& t) {
+  if (t.draft || (t.kind != FfnGate && t.kind != FfnUp && t.kind != FfnDown)) return nullptr;
+  Layer& l = layers_[t.layer];
+  return !l.ram.size() ? nullptr : t.kind == FfnGate ? &l.gate : t.kind == FfnUp ? &l.up : &l.down;
 }
 
 void Engine::tensor_commit() {
   if (!open_) fail(DENSIL_INVALID, tr("no tensor is being written", "書き込み中のテンソルがありません"));
   const densil_tensor t = *open_;
   open_.reset();
-  loaded_.insert({t.draft, t.layer, t.kind});
-  const Mat src = t.encoding == DENSIL_ENC_F32 || t.encoding == DENSIL_ENC_BF16 ? Mat{} : Mat::at(dst_, int(t.rows), int(t.cols), Enc(t.encoding));
+  loaded_.insert({t.draft, t.layer, t.kind, t.first_row});
+  const Mat src = known(t.encoding) ? Mat::at(dst_, int(t.rows), int(t.cols), Enc(t.encoding)) : Mat{};
   const auto raw = [&](void* p) { gpu_.upload(p, dst_, t.bytes); };
-  const auto mat = [&](const Mat& m, int at) { gpu_.upload_matrix(src, m, at, pool_); };
-  // 固定メモリに、GPU 用の並びで置く
-  const auto pin = [&](const Mat& m, int at) { pool_.each(src.rows, 32, [&](int a, int b) { to_gpu_layout(src, a, b, m, at); }); };
-  if (t.kind == TokenEmbd || t.kind == SelectorPrev || t.kind == SelectorNext) return;
+  // p に置いた行列の、行 base から先が t.kind。pinned なら、固定メモリに GPU 用の並びで置く
+  const auto mat = [&](const Stack& s, uint8_t* p, int base, bool pinned = false) {
+    const int row = base + int(t.first_row);
+    const Stack::Part& part = *std::find_if(s.parts.begin(), s.parts.end(), [&](const auto& q) { return row < q.row + q.rows; });
+    const Mat m = s.mat(p, part, 0, part.rows);
+    if (pinned) pool_.each(src.rows, 32, [&](int a, int b) { to_gpu_layout(src, a, b, m, row - part.row); });
+    else gpu_.upload_matrix(src, m, row - part.row, pool_);
+  };
   if (t.draft) {
+    if (t.kind == SelectorPrev || t.kind == SelectorNext) return;
     if (t.kind == OutputNorm) return raw(draft_norm_);
     if (t.kind == FeatureNorm) return raw(feat_norm_);
-    if (t.kind == FeatureProj) return mat(Mat::at(feat_mem_, D_, int(dc_.n_targets) * D_, denc_), 0);
+    if (t.kind == FeatureProj) return mat(feat_in_, feat_at_, 0);
     if (t.kind == SelectorHidden) return raw(selector_);
     DraftLayer& l = draft_[t.layer];
-    const GpuAttn a = draft_attn(l.attn);
-    const GpuFfn f = gpu_ffn(l.ffn, D_, int(dc_.d_ff), denc_);
     const int q = int(dc_.n_head) * HEAD_DIM, kv = int(dc_.n_kv_head) * HEAD_DIM;
     switch (t.kind) {
-      case AttnQ: return mat(a.in, 0);
-      case AttnK: return mat(a.in, q);
-      case AttnV: return mat(a.in, q + kv);
-      case AttnOutput: return mat(a.out, 0);
+      case AttnQ: return mat(l.attn.in, l.attn_at, 0);
+      case AttnK: return mat(l.attn.in, l.attn_at, q);
+      case AttnV: return mat(l.attn.in, l.attn_at, q + kv);
+      case AttnOutput: return mat(l.attn.out, l.attn_at + l.attn.in.bytes, 0);
       case AttnNorm: return raw(l.attn_norm);
       case AttnQNorm: return raw(l.q_norm);
       case AttnKNorm: return raw(l.k_norm);
       case FfnNorm: return raw(l.ffn_norm);
-      case FfnGate: return mat(f.gate_up, 0);
-      case FfnUp: return mat(f.gate_up, int(dc_.d_ff));
-      case FfnDown: return mat(f.down, 0);
+      case FfnGate: return mat(l.ffn.in, l.ffn_at, 0);
+      case FfnUp: return mat(l.ffn.in, l.ffn_at, int(dc_.d_ff));
+      case FfnDown: return mat(l.ffn.out, l.ffn_at + l.ffn.in.bytes, 0);
       case AttnConvBase: return raw(l.attn_base);
       case FfnConvBase: return raw(l.ffn_base);
       case AttnConvProj: return raw(l.attn_conv);
       default: return raw(l.ffn_conv);
     }
   }
-  if (has(DENSIL_MODEL_BLOCK_WEIGHTS) && t.rows > 1) {
-    if (vram_used_ + pages(t.bytes) > c_.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (partway through the weights: ", "VRAM の予算を超えます(重みの途中で ") + std::to_string((vram_used_ + t.bytes) >> 20) + tr(" MiB, budget ", " MiB、予算 ") + std::to_string(c_.vram_budget >> 20) + " MiB)");
-    Mat& m = t.kind == Output ? head_ : layers_[t.layer].weights[t.kind];
-    m = Mat::at(gpu_.alloc(t.bytes), int(t.rows), int(t.cols), Enc(t.encoding));
-    vram_used_ += pages(t.bytes);
-    return mat(m, 0);
-  }
-  if (t.kind == Output) return mat(head_, 0);
+  if (t.kind == TokenEmbd) return;
+  if (t.kind == Output) return mat(head_, head_at_, 0);
   if (t.kind == OutputNorm) return raw(out_norm_);
   Layer& l = layers_[t.layer];
-  const auto attn = [&](bool out, int at) {
-    const GpuAttn a = gpu_attn(l.attn, l.linear);
-    const Mat& m = out ? a.out : a.in;
-    l.attn_place == DENSIL_PLACE_RESIDENT ? mat(m, at) : pin(m, at);
-  };
+  const auto attn = [&](bool out, int at) { mat(out ? l.attn.out : l.attn.in, l.attn_at + (out ? l.attn.in.bytes : 0), at, l.attn_place == DENSIL_PLACE_STREAMED); };
   const auto ffn = [&](bool down, int at) {
-    const auto part = [&](uint8_t* p) {
-      const GpuFfn f = gpu_ffn(p);
-      return down ? f.down : f.gate_up;
-    };
-    if (l.vram) mat(part(l.vram), at);
-    if (l.pinned) pin(part(l.pinned), at);
+    if (l.vram) mat(down ? l.ffn.out : l.ffn.in, l.vram + (down ? l.ffn.in.bytes : 0), at);
+    if (l.pinned) mat(down ? l.ffn.out : l.ffn.in, l.pinned + (down ? l.ffn.in.bytes : 0), at, true);
+    if (const Mat* m = ram_matrix(t); m && m->enc != src.enc) pool_.each(src.rows, 32, [&](int a, int b) { to_ram_layout(src, a, b, *m); });
   };
   switch (t.kind) {
     case AttnQ: return attn(false, 0);
@@ -434,7 +473,7 @@ void Engine::tensor_commit() {
     case FfnPostNorm: return raw(l.ffn_post);
     case LinearIn: return attn(false, 0);
     case LinearOut: return attn(true, 0);
-    case LinearCtl: return mat(Mat::at(l.ctl, int(t.rows), D_, Enc::Q6K), 0);
+    case LinearCtl: return mat(l.ctl, l.ctl_at, 0);
     case LinearConv: return raw(l.conv);
     case LinearDecay: return raw(l.decay);
     case LinearBias: return raw(l.bias);
@@ -447,11 +486,7 @@ void Engine::tensor_commit() {
 
 void Engine::ready() {
   if (ready_ || open_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
-  size_t each = 0;
-  for (const Layer& l : layers_)
-    for (uint32_t k = AttnNorm; k < AllKinds; ++k) each += has_kind(k, l.linear);
-  const size_t need = 3 + each + (draft_.empty() ? 0 : 6 + draft_.size() * 15);
-  if (loaded_.size() != need) fail(DENSIL_INVALID, tr("weights are missing (", "重みがそろっていません(") + std::to_string(loaded_.size()) + " / " + std::to_string(need) + ")");
+  if (loaded_.size() != n_tensors_) fail(DENSIL_INVALID, tr("weights are missing (", "重みがそろっていません(") + std::to_string(loaded_.size()) + " / " + std::to_string(n_tensors_) + ")");
   staging_ = HostMem();
   pcie_peak_ = gpu_.measure_pcie(gu_, size_t(2 * FF_) * c_.max_batch * 4);
   start_stream();
@@ -462,8 +497,8 @@ void Engine::ready() {
 void Engine::start_stream() {
   std::vector<Gpu::Item> items;
   for (const Layer& l : layers_) {
-    if (l.attn_place == DENSIL_PLACE_STREAMED) items.push_back({l.attn, attn_bytes(l.linear)});
-    if (l.place == DENSIL_PLACE_STREAMED) items.push_back({l.pinned, ffn_bytes()});
+    if (l.attn_place == DENSIL_PLACE_STREAMED) items.push_back({l.attn_at, l.attn.bytes()});
+    if (l.place == DENSIL_PLACE_STREAMED) items.push_back({l.pinned, l.ffn.bytes()});
   }
   gpu_.stream_start(std::move(items), ring_);
 }
@@ -472,31 +507,31 @@ void Engine::set_places(const uint32_t* places, uint32_t n) {
   std::lock_guard g(m_);
   check_idle();
   if (!places || n != c_.n_layer) fail(DENSIL_INVALID, tr("number of placements", "担当の数"));
-  if (has(DENSIL_MODEL_BLOCK_WEIGHTS)) {
-    if (std::any_of(places, places + n, [](uint32_t p) { return p != DENSIL_PLACE_RESIDENT; })) fail(DENSIL_UNSUPPORTED, tr("weights whose format differs between matrices cannot leave VRAM", "行列ごとに形式が違う重みは、VRAM から動かせません"));
-    return;
-  }
   size_t used = vram_used_;
-  bool streams = false, changed = false;
+  size_t ring = ring_bytes_;
+  bool changed = false;
   for (uint32_t i = 0; i < n; ++i) {
     const Layer& l = layers_[i];
     const uint32_t p = places[i];
     if (p > DENSIL_PLACE_RAM) fail(DENSIL_INVALID, tr("layer placement", "層の担当"));
-    if (p == DENSIL_PLACE_STREAMED ? !l.pinned : p == DENSIL_PLACE_RAM ? !l.ram.size() : !l.vram && !l.pinned && !l.ram.size())
+    if (p == DENSIL_PLACE_STREAMED ? !l.pinned : p == DENSIL_PLACE_RAM ? !l.ram.size() : !l.vram && !l.pinned && !l.away.size() && !(l.ram.size() && l.same))
       fail(DENSIL_INVALID, tr("layer ", "層 ") + std::to_string(i) + tr(": the weights are not in the new place", " の重みは、移す先にありません"));
     if (p != DENSIL_PLACE_RESIDENT && l.vram && !l.pinned && !l.ram.size()) fail(DENSIL_INVALID, tr("a layer without another copy of its weights cannot leave VRAM", "重みの写しがない層は、VRAM から外せません"));
-    if (p == DENSIL_PLACE_RESIDENT && !l.vram) used += ffn_bytes();
-    if (p != DENSIL_PLACE_RESIDENT && l.vram) used -= ffn_bytes();
-    streams |= p == DENSIL_PLACE_STREAMED;
+    if (p == DENSIL_PLACE_RESIDENT && !l.vram) used += l.ffn.bytes();
+    if (p != DENSIL_PLACE_RESIDENT && l.vram) used -= l.ffn.bytes();
+    if (p == DENSIL_PLACE_STREAMED) ring = std::max(ring, l.ffn.bytes());
     changed |= p != l.place;
   }
   if (!changed) return;
-  const size_t ring = streams && ring_bytes_ < ffn_bytes() ? ffn_bytes() : ring_bytes_;
   used += 2 * (ring - ring_bytes_);
   if (used > c_.vram_budget) fail(DENSIL_NO_MEMORY, tr("over the VRAM budget (needs ", "VRAM の予算を超えます(必要 ") + std::to_string(used >> 20) + tr(" MiB, budget ", " MiB、予算 ") + std::to_string(c_.vram_budget >> 20) + " MiB)");
   gpu_.stream_start({}, ring_);  // 転送中の重みを使い終えてから動かす
   for (uint32_t i = 0; i < n; ++i)
-    if (Layer& l = layers_[i]; places[i] != DENSIL_PLACE_RESIDENT && l.vram) gpu_.free(l.vram), l.vram = nullptr, l.place = places[i], vram_used_ -= ffn_bytes();
+    if (Layer& l = layers_[i]; places[i] != DENSIL_PLACE_RESIDENT && l.vram) {
+      const size_t size = l.ffn.bytes();
+      if (!l.pinned && !l.same) l.away = HostMem(size), ram_used_ += size, gpu_.download(l.away.data(), l.vram, size);
+      gpu_.free(l.vram), l.vram = nullptr, l.place = places[i], vram_used_ -= size;
+    }
   try {
     if (ring != ring_bytes_) {
       for (auto& r : ring_) {
@@ -509,14 +544,19 @@ void Engine::set_places(const uint32_t* places, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) {
       Layer& l = layers_[i];
       if (places[i] == DENSIL_PLACE_RESIDENT && !l.vram) {
-        uint8_t* p = gpu_.alloc(ffn_bytes());
-        vram_used_ += ffn_bytes();
-        if (l.pinned) gpu_.upload(p, l.pinned, ffn_bytes());
-        else {
-          const GpuFfn f = gpu_ffn(p);
-          gpu_.upload_matrix(ram_ffn_part(l, FfnGate), f.gate_up, 0, pool_);
-          gpu_.upload_matrix(ram_ffn_part(l, FfnUp), f.gate_up, FF_, pool_);
-          gpu_.upload_matrix(ram_ffn_part(l, FfnDown), f.down, 0, pool_);
+        const size_t size = l.ffn.bytes();
+        uint8_t* p = gpu_.alloc(size);
+        vram_used_ += size;
+        if (l.pinned) {
+          gpu_.upload(p, l.pinned, size);
+        } else if (!l.same) {
+          gpu_.upload(p, l.away.data(), size);
+          l.away = HostMem(), ram_used_ -= size;
+        } else {
+          for (const auto& [m, s, at, row] : {std::tuple{&l.gate, &l.ffn.in, p, 0}, {&l.up, &l.ffn.in, p, FF_}, {&l.down, &l.ffn.out, p + l.ffn.in.bytes, 0}}) {
+            const Stack::Part& part = *std::find_if(s->parts.begin(), s->parts.end(), [&](const auto& q) { return row < q.row + q.rows; });
+            gpu_.upload_matrix(*m, s->mat(at, part, 0, part.rows), row - part.row, pool_);
+          }
         }
         l.vram = p;
       }
@@ -731,7 +771,7 @@ void Engine::loop() {
 void Engine::step(const Job& j) {
   const auto start = Clock::now();
   const int T = int(j.tokens.size()), heads = int(c_.n_head);
-  const bool blocks = has(DENSIL_MODEL_BLOCK_WEIGHTS), gated = has(DENSIL_MODEL_ATTN_GATE);
+  const bool gated = has(DENSIL_MODEL_ATTN_GATE);
   pool_.each(T, 1, [&](int t, int) {
     cpu_embed(embed_mat_, int(j.tokens[t]), has(DENSIL_MODEL_EMBED_NORM) ? &c_.norm_eps : nullptr, h0_.host + t, T);
     for (size_t i = 0; i < thetas_.size(); ++i) fill_rope(rope_[i].host, t, j.positions[t], thetas_[i], rope_dims_, rope_factors_.empty() ? nullptr : rope_factors_.data());
@@ -759,58 +799,41 @@ void Engine::step(const Job& j) {
     gpu_.vec(v, x_, tmp_);
     if (target < targets_.size() && targets_[target] == i) gpu_.copy_words(h_, feat_ + target * D_ * T, size_t(D_) * T), ++target;
     const bool sent = l.attn_place == DENSIL_PLACE_STREAMED;
-    const GpuAttn a = blocks ? GpuAttn{{}, l.weights[AttnOutput]} : gpu_attn(sent ? acquire() : l.attn, l.linear);
+    uint8_t* const attn = sent ? acquire() : l.attn_at;
     const Gpu::Attn at{l.window ? &local_ : &global_, l.kv, l.window, heads, c_.norm_eps, l.q_norm, l.k_norm, l.rope < 0 ? nullptr : rope_[l.rope].dev, has(DENSIL_MODEL_HALF_ROPE), rope_dims_};
     float* const gate = gated ? qkvg_ + size_t(QD_ + 2 * KD_) * T : nullptr;
-    if (blocks) {
-      gpu_.matmul(l.weights[AttnQ], x_, T, qkvg_);
-      gpu_.matmul(l.weights[AttnK], x_, T, qkvg_ + size_t(QD_) * T);
-      gpu_.matmul(l.weights[AttnV], x_, T, qkvg_ + size_t(QD_ + KD_) * T);
-      if (gate) gpu_.matmul(l.weights[AttnGate], x_, T, gate);
-    } else {
-      gpu_.matmul(a.in, x_, T, qkvg_);
-    }
+    matmul(l.attn.in, attn, T, qkvg_);
     if (l.linear) {
-      gpu_.matmul(Mat::at(l.ctl, 2 * states_.heads, D_, Enc::Q6K), x_, T, ctl_);
+      matmul(l.ctl, l.ctl_at, T, ctl_);
       gpu_.linear(states_, l.kv, {l.conv, l.decay, l.bias, l.norm, c_.norm_eps}, refs, seqs, qkvg_, ctl_, T, att_);
     } else {
       gpu_.qkv(at, qkvg_, T, q_);
       gpu_.attend(at, refs, q_, gate, T, att_);
     }
     gpu_.vec({.h = att_, .n = l.linear ? LV_ : QD_, .T = T}, x_, tmp_);
-    gpu_.matmul(a.out, x_, T, f_);
+    matmul(l.attn.out, attn + l.attn.in.bytes, T, f_);
     if (sent) gpu_.stream_release();
     v.add = f_, v.post = l.attn_post, v.norm = l.ffn_norm;
     gpu_.vec(v, x_, tmp_);
-    const size_t bytes = Mat::bytes(2 * FF_, D_, enc_) + Mat::bytes(D_, FF_, enc_);
     switch (l.place) {
       case DENSIL_PLACE_RESIDENT:
-        if (blocks) {
-          gpu_.matmul(l.weights[FfnGate], x_, T, gu_);
-          gpu_.matmul(l.weights[FfnUp], x_, T, gu_ + size_t(FF_) * T);
-          gpu_.swiglu(gu_, p_, FF_, T);
-          gpu_.vec({.h = p_, .n = FF_, .T = T}, x_, tmp_);
-          gpu_.matmul(l.weights[FfnDown], x_, T, f_);
-          for (Kind k : {FfnGate, FfnUp, FfnDown}) s.resident_bytes += l.weights[k].bytes();
-          break;
-        }
-        gpu_ffn_step(gpu_ffn(l.vram), FF_, T);
-        s.resident_bytes += bytes;
+        gpu_ffn_step(l.ffn, l.vram, FF_, T);
+        s.resident_bytes += l.ffn.weights();
         break;
       case DENSIL_PLACE_STREAMED:
-        gpu_ffn_step(gpu_ffn(acquire()), FF_, T);
+        gpu_ffn_step(l.ffn, acquire(), FF_, T);
         gpu_.stream_release();
-        s.streamed_bytes += bytes;
+        s.streamed_bytes += l.ffn.weights();
         break;
       default:
         gpu_.copy_words(x_.q, q1_.dev, size_t(D_) * T / 4);
-        if (enc_ == Enc::Q4K) gpu_.copy_words(x_.sub, sub1_.dev, size_t(D_ / GROUP) * T * 8);
-        else gpu_.copy_words(x_.sum, sum1_.dev, size_t(D_ / GROUP) * T);
+        if (l.ffn.in.uses(uses_sub)) gpu_.copy_words(x_.sub, sub1_.dev, size_t(D_ / GROUP) * T * 8);
+        if (l.ffn.in.uses(uses_sum)) gpu_.copy_words(x_.sum, sum1_.dev, size_t(D_ / GROUP) * T);
         gpu_.copy_words(x_.scale, scale1_.dev, size_t(D_ / GROUP) * T);
         gpu_.end_span();
         gpu_.signal();
         ram_ffn_step(l, i, T, start);
-        s.ram_bytes += bytes;
+        s.ram_bytes += l.gate.bytes() + l.up.bytes() + l.down.bytes();
         gpu_.begin_span();
         // トークンごとに飛び飛びに読むと、PCIe で同じ行を T 回送ることになる。先にまとめて写す
         gpu_.copy_words(y_.dev, f_, size_t(D_) * T);
@@ -840,11 +863,17 @@ void Engine::step(const Job& j) {
   last_tokens_ = uint32_t(T);
 }
 
-void Engine::gpu_ffn_step(const GpuFfn& f, int ff, int T) {
-  gpu_.matmul(f.gate_up, x_, T, gu_);
+void Engine::matmul(const Stack& m, uint8_t* p, int T, float* out, int from, int rows) {
+  for (const Stack::Part& s : m.parts) {
+    const int a = std::max(s.row, from), b = std::min(s.row + s.rows, from + rows);
+    if (a < b) gpu_.matmul(m.mat(p, s, a - s.row, b - a), x_, T, out + size_t(a - from) * T);
+  }
+}
+void Engine::gpu_ffn_step(const Block& f, uint8_t* p, int ff, int T) {
+  matmul(f.in, p, T, gu_);
   gpu_.swiglu(gu_, p_, ff, T);
   gpu_.vec({.h = p_, .n = ff, .T = T}, x_, tmp_);
-  gpu_.matmul(f.down, x_, T, f_);
+  matmul(f.out, p + f.in.bytes, T, f_);
 }
 
 // CPU が上の行、内蔵 GPU が下の行を計算する。活性化関数と INT8 化はすべて CPU が行う。
@@ -858,7 +887,7 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   auto* const g = reinterpret_cast<float*>(g_.data());
   auto* const u = reinterpret_cast<float*>(u_.data());
   auto* const p = reinterpret_cast<float*>(act_.data());
-  const Mat gate = ram_ffn_part(l, FfnGate), up = ram_ffn_part(l, FfnUp), down = ram_ffn_part(l, FfnDown);
+  const Mat &gate = l.gate, &up = l.up, &down = l.down;
   const auto offset = [&](const Mat& m) { return size_t(m.codes - l.ram.data()); };
   float* share = share_[std::bit_width(unsigned(T) - 1)];
   // CPU が受け持つ行数。内蔵 GPU の行は 64 の倍数にする
@@ -884,8 +913,9 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   const Act x1{q1_.host, sum1_.host, scale1_.host, sub1_.host};
   int mine = split(FF_, 0);
   if (mine < FF_)
-    igpu_->submit({ids_.q1, ids_.sum1, ids_.scale1, D_ / GROUP, T, enc_}, {{l.ram_id, offset(gate), FF_, mine, ids_.g}, {l.ram_id, offset(up), FF_, mine, ids_.u}});
-  step_igpu_bytes_ += 2 * Mat::bytes(FF_ - mine, D_, enc_);
+    igpu_->submit({ids_.q1, l.ffn.in.uses(uses_sum) ? ids_.sum1 : -1, l.ffn.in.uses(uses_sub) ? ids_.sub1 : -1, ids_.scale1, D_ / GROUP, T},
+                  {{l.ram_id, offset(gate), FF_, mine, ids_.g, gate.enc}, {l.ram_id, offset(up), FF_, mine, ids_.u, up.enc}});
+  step_igpu_bytes_ += Mat::bytes(FF_ - mine, D_, gate.enc) + Mat::bytes(FF_ - mine, D_, up.enc);
   pool_.each(mine, 32, [&](int a, int b) {
     cpu_matmul(gate, a, b, T, x1, g, vnni_);
     cpu_matmul(up, a, b, T, x1, u, vnni_);
@@ -901,8 +931,8 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   // 3. down
   const uint64_t third = now();
   mine = split(D_, 1);
-  if (mine < D_) igpu_->submit({ids_.q2, ids_.sum2, ids_.scale2, FF_ / GROUP, T, enc_}, {{l.ram_id, offset(down), D_, mine, ids_.y}});
-  step_igpu_bytes_ += Mat::bytes(D_ - mine, FF_, enc_);
+  if (mine < D_) igpu_->submit({ids_.q2, uses_sum(down.enc) ? ids_.sum2 : -1, uses_sub(down.enc) ? ids_.sub2 : -1, ids_.scale2, FF_ / GROUP, T}, {{l.ram_id, offset(down), D_, mine, ids_.y, down.enc}});
+  step_igpu_bytes_ += Mat::bytes(D_ - mine, FF_, down.enc);
   pool_.each(mine, 16, [&](int a, int b) { cpu_matmul(down, a, b, T, x2, y_.host, vnni_); });
   time.end = join(1, D_, mine, third);
   step_ram_ns_ += time.end - time.begin;
@@ -915,7 +945,7 @@ void Engine::finish(const Job& j, const Gpu::Vec& last) {
   v.norm = out_norm_, v.map = map_.dev, v.outputs = O;
   gpu_.vec(v, x_, tmp_);
   if (O) {
-    gpu_.matmul(head_, x_, O, raw_);
+    matmul(head_, head_at_, O, raw_);
     const Gpu::Head h{V_, O, c_.logit_scale, c_.logit_softcap, mask_.dev, draws_};
     gpu_.logits(raw_, h, logits_);
     if (j.masks) {
@@ -991,11 +1021,11 @@ void Engine::commit_draft(const Refs& r, const uint32_t* src, int n) {
   const int width = int(dc_.n_targets) * D_, q = int(dc_.n_head) * HEAD_DIM, kv = int(dc_.n_kv_head) * HEAD_DIM;
   for (int i = 0; i < n; ++i) fill_rope(commit_rope_.host, i, uint32_t(commit_refs_.batch().token[i].pos), dc_.rope_theta, HEAD_DIM);
   gpu_.vec({.h = feat_, .n = width, .T = int(last_.tokens.size()), .map = src, .outputs = n}, x_, tmp_);
-  gpu_.matmul(Mat::at(feat_mem_, D_, width, denc_), x_, n, f_);
+  matmul(feat_in_, feat_at_, n, f_);
   gpu_.vec({.h = f_, .norm = feat_norm_, .eps = dc_.norm_eps, .n = D_, .T = n}, x_, tmp_);
   for (int l = 0; l < int(dc_.n_layer); ++l) {
     const DraftLayer& y = draft_[size_t(l)];
-    gpu_.matmul(draft_attn(y.attn).in.slice(q, 2 * kv), x_, n, qkvg_);
+    matmul(y.attn.in, y.attn_at, n, qkvg_, q, 2 * kv);
     gpu_.qkv({&draft_kv_, l, int(dc_.window), 0, dc_.norm_eps, y.q_norm, y.k_norm, commit_rope_.dev, true}, qkvg_, n, q_);
   }
   gpu_.kv_store(draft_kv_, r, commit_order_.dev, n);
@@ -1044,23 +1074,22 @@ void Engine::draft_some(const densil_draft* d, int n, uint32_t* ids, float* scor
   };
   for (int l = 0; l < int(dc_.n_layer); ++l) {
     const DraftLayer& y = draft_[size_t(l)];
-    const GpuAttn a = draft_attn(y.attn);
     const Gpu::Attn at{&draft_kv_, l, int(dc_.window), heads, eps, y.q_norm, y.k_norm, draft_rope_.dev, true};
     gpu_.normalize(h_, y.attn_norm, eps, D_, T, tmp_);
     gpu_.matmul_bf16(y.attn_conv, 2 * taps, D_, tmp_, T, dyn_);
     conv(tmp_, y.attn_base, 0, f_, false);
     gpu_.vec({.h = f_, .n = D_, .T = T}, x_, tmp_);
-    gpu_.matmul(a.in, x_, T, qkvg_);
+    matmul(y.attn.in, y.attn_at, T, qkvg_);
     gpu_.qkv(at, qkvg_, T, q_);
     gpu_.attend(at, r, q_, nullptr, T, att_);
     gpu_.vec({.h = att_, .n = heads * HEAD_DIM, .T = T}, x_, tmp_);
-    gpu_.matmul(a.out, x_, T, f_);
+    matmul(y.attn.out, y.attn_at + y.attn.in.bytes, T, f_);
     conv(f_, y.attn_base, 1, h_, true);
     gpu_.normalize(h_, y.ffn_norm, eps, D_, T, tmp_);
     gpu_.matmul_bf16(y.ffn_conv, 2 * taps, D_, tmp_, T, dyn_);
     conv(tmp_, y.ffn_base, 0, f_, false);
     gpu_.vec({.h = f_, .n = D_, .T = T}, x_, tmp_);
-    gpu_ffn_step(gpu_ffn(y.ffn, D_, ff, denc_), ff, T);
+    gpu_ffn_step(y.ffn, y.ffn_at, ff, T);
     conv(f_, y.ffn_base, 1, h_, true);
   }
   gpu_.normalize(h_, draft_norm_, eps, D_, T, tmp_);
@@ -1072,7 +1101,7 @@ void Engine::draft_some(const densil_draft* d, int n, uint32_t* ids, float* scor
   for (int i = 0; i < n; ++i) {
     for (int o = 0; o < O; ++o) map_.host[o] = uint32_t(i * B + 1 + o);
     gpu_.vec({.h = tmp_, .n = D_, .T = T, .map = map_.dev, .outputs = O}, x_, nullptr);
-    gpu_.matmul(head_, x_, O, raw_);
+    matmul(head_, head_at_, O, raw_);
     gpu_.logits(raw_, {V_, O, 1, 0, nullptr, {}}, logits_);
     gpu_.top_k(logits_, V_, O, K, sampler_, cand_ids_.dev, cand_values_.dev);
     gpu_.end_span();

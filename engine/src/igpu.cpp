@@ -24,6 +24,7 @@ const char* SOURCE = R"(
 #pragma OPENCL EXTENSION cl_khr_integer_dot_product : enable
 #pragma OPENCL FP_CONTRACT OFF
 #define DOT(a, b) (dot_4x8packed_us_int(a.s0, b.s0) + dot_4x8packed_us_int(a.s1, b.s1) + dot_4x8packed_us_int(a.s2, b.s2) + dot_4x8packed_us_int(a.s3, b.s3))
+#define DOTS(a, b) (dot_4x8packed_ss_int(a.s0, b.s0) + dot_4x8packed_ss_int(a.s1, b.s1) + dot_4x8packed_ss_int(a.s2, b.s2) + dot_4x8packed_ss_int(a.s3, b.s3))
 __attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul(__global const uchar* w, ulong offset, int rows, int G,
     __global const uint4* x, __global const float* xsum, __global const float* xs, int T, int t0, int valid, __global float* out) {
   size_t r = get_global_id(0), n = (size_t)rows * G;
@@ -86,6 +87,31 @@ __attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul_q4k(__global
   }
   for (int j = 0; j < valid; j++) out[r * T + t0 + j] = acc[j];
 }
+// 値 1 つに 1 バイトの共通形式。1 群は {d, 係数 16 バイト, 値 256 バイト} で、4 バイト境界から始まる
+__attribute__((intel_reqd_sub_group_size(16))) __kernel void matmul_w8(__global const uchar* w, ulong offset, int rows, int G,
+    __global const uint4* x, __global const int* unused, __global const float* xs, int T, int t0, int valid, __global float* out) {
+  size_t r = get_global_id(0);
+  __global const uint* p = (__global const uint*)(w + offset) + r * G * 69;
+  float acc[N];
+  for (int j = 0; j < N; j++) acc[j] = 0;
+  for (int g = 0; g < G; g++, p += 69) {
+    int c[16];
+    vstore16(convert_int16(as_char16(vload4(0, p + 1))), 0, c);
+    int s[N];
+    for (int j = 0; j < N; j++) s[j] = 0;
+    __attribute__((opencl_unroll_hint(16))) for (int u = 0; u < 16; u++) {
+      int e = (u >> 2) * 4 + (u & 1) * 2 + ((u >> 1) & 1);
+      uint4 v = vload4(e, p + 5);
+      __attribute__((opencl_unroll_hint(N))) for (int j = 0; j < N; j++) {
+        uint4 y = x[(g * 16 + u) * N + j];
+        s[j] += c[e] * DOTS(v, y);
+      }
+    }
+    float d = as_float(p[0]);
+    for (int j = 0; j < valid; j++) acc[j] = fma((float)s[j] * xs[g * T + t0 + j], d, acc[j]);
+  }
+  for (int j = 0; j < valid; j++) out[r * T + t0 + j] = acc[j];
+}
 // [群][トークン][256] を [群][16 要素 x 16][トークン] へ並べ替える。同時に使う値が連続し、キャッシュを無駄なく使える
 __kernel void arrange(__global const uint4* x, __global uint4* o, int T, int t0, int valid) {
   size_t i = get_global_id(0), g = i / N / 16;
@@ -111,7 +137,7 @@ struct Igpu::Impl {
   cl_context ctx = nullptr;
   cl_command_queue q = nullptr;
   cl_program program[5]{};
-  cl_kernel matmul[5]{}, matmul_q4k[5]{}, arrange[5]{};
+  cl_kernel matmul[5]{}, matmul_q4k[5]{}, matmul_w8[5]{}, arrange[5]{};
   struct Buf {
     cl_mem mem;
     size_t size;
@@ -142,6 +168,7 @@ struct Igpu::Impl {
     for (int i = 0; i < 5; ++i) {
       if (matmul[i]) clReleaseKernel(matmul[i]);
       if (matmul_q4k[i]) clReleaseKernel(matmul_q4k[i]);
+      if (matmul_w8[i]) clReleaseKernel(matmul_w8[i]);
       if (arrange[i]) clReleaseKernel(arrange[i]);
       if (program[i]) clReleaseProgram(program[i]);
     }
@@ -210,6 +237,8 @@ std::unique_ptr<Igpu> Igpu::open(size_t max_cols, std::string& why) {
       CL(e);
       p->matmul_q4k[i] = clCreateKernel(p->program[i], "matmul_q4k", &e);
       CL(e);
+      p->matmul_w8[i] = clCreateKernel(p->program[i], "matmul_w8", &e);
+      CL(e);
       p->arrange[i] = clCreateKernel(p->program[i], "arrange", &e);
       CL(e);
     }
@@ -231,7 +260,11 @@ int Igpu::share(void* p, size_t n) {
 }
 
 void Igpu::submit(const Input& in, const std::vector<Rows>& work) {
-  for (int id : {in.q, in.sum, in.scale}) d->to_igpu(id);
+  const auto inputs = [&](auto f) {
+    for (int id : {in.sum, in.sub, in.scale, in.q})
+      if (id >= 0) f(id);
+  };
+  inputs([&](int id) { d->to_igpu(id); });
   for (const Rows& w : work) d->to_igpu(w.weights), d->to_igpu(w.out);
   for (int t = 0; t < in.T; t += 16) {
     const cl_int valid = std::min(16, in.T - t);
@@ -240,11 +273,12 @@ void Igpu::submit(const Input& in, const std::vector<Rows>& work) {
     arg(k, 0, d->bufs[in.q].mem), arg(k, 1, d->x), arg(k, 2, in.T), arg(k, 3, t), arg(k, 4, valid);
     const size_t items = size_t(in.groups) * 16 << i;
     CL(clEnqueueNDRangeKernel(d->q, k, 1, nullptr, &items, nullptr, 0, nullptr, nullptr));
-    k = (in.enc == Enc::Q4K ? d->matmul_q4k : d->matmul)[i];
     for (const Rows& w : work) {
       if (w.first >= w.rows) continue;
+      k = (w.enc == Enc::Int4 ? d->matmul : w.enc == Enc::Q4K ? d->matmul_q4k : d->matmul_w8)[i];
+      const int sums = uses_sum(w.enc) ? in.sum : uses_sub(w.enc) ? in.sub : in.scale;
       arg(k, 0, d->bufs[w.weights].mem), arg(k, 1, cl_ulong(w.offset)), arg(k, 2, w.rows), arg(k, 3, in.groups), arg(k, 4, d->x);
-      arg(k, 5, d->bufs[in.sum].mem), arg(k, 6, d->bufs[in.scale].mem), arg(k, 7, in.T), arg(k, 8, t), arg(k, 9, valid), arg(k, 10, d->bufs[w.out].mem);
+      arg(k, 5, d->bufs[sums].mem), arg(k, 6, d->bufs[in.scale].mem), arg(k, 7, in.T), arg(k, 8, t), arg(k, 9, valid), arg(k, 10, d->bufs[w.out].mem);
       const size_t first = size_t(w.first), count = size_t(w.rows - w.first), local = 64;
       CL(clEnqueueNDRangeKernel(d->q, k, 1, &first, &count, &local, 0, nullptr, nullptr));
     }
@@ -252,7 +286,7 @@ void Igpu::submit(const Input& in, const std::vector<Rows>& work) {
   if (d->last) clReleaseEvent(d->last);
   d->last = nullptr;
   for (const Rows& w : work) d->to_cpu(w.out);
-  d->to_cpu(in.sum), d->to_cpu(in.scale), d->to_cpu(in.q, &d->last);
+  inputs([&](int id) { d->to_cpu(id, id == in.q ? &d->last : nullptr); });
   CL(clFlush(d->q));
 }
 

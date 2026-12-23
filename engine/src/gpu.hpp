@@ -103,7 +103,7 @@ class Gpu {
   }
   void upload(void* dst, const void* src, size_t n);    // 完了まで待つ
   void download(void* dst, const void* src, size_t n);  // 完了まで待つ
-  // CPU 用の並びの行列を、GPU 用の並びへ変えながら送る。at は書き始める行。
+  // ファイルの並びの行列を、GPU 用の並びへ変えながら送る。at は書き始める行で、32 の倍数。
   void upload_matrix(const Mat& src, const Mat& dst, int at, Pool& pool);
   // 常駐する層を 1 つずつ確保し、実行中に返せるようにする。
   uint8_t* alloc(size_t bytes);

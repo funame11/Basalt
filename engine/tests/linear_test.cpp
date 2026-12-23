@@ -1,4 +1,4 @@
-// 線形 Attention(Gated DeltaNet)と通常の Attention が混ざるモデル(Qwen3.8)。重みは Q4_K。
+// 線形 Attention(Gated DeltaNet)と通常の Attention が混ざるモデル(Qwen3.8)。形式は行列ごとに違い、行の途中でも変わる。
 #include "densil_abi.h"
 #include "blocks.hpp"
 #include "engine.hpp"
@@ -17,6 +17,7 @@ constexpr int LH = 16, LK = 8, KERNEL = 4, LV = LH * HEAD_DIM, LC = (2 * LK + LH
 constexpr float EPS = 1e-6f, THETA = 1e7f;
 using Id = std::pair<uint32_t, uint32_t>;
 
+constexpr uint32_t PIECE = 1000;  // 行列の後半は、種類の番号にこれを足して区別する
 bool full(uint32_t l) { return l == 2; }
 float sigmoid(float x) { return 1 / (1 + std::exp(-x)); }
 
@@ -34,12 +35,13 @@ struct Model {
     mat(DENSIL_NO_LAYER, TokenEmbd, V, D), mat(DENSIL_NO_LAYER, Output, V, D, Enc::Q6K), vec(DENSIL_NO_LAYER, OutputNorm, D);
     for (uint32_t l = 0; l < LAYERS; ++l) {
       vec(l, AttnNorm, D), vec(l, FfnNorm, D);
-      mat(l, FfnGate, FF, D), mat(l, FfnUp, FF, D), mat(l, FfnDown, D, FF);
+      mat(l, FfnGate, FF, D, l % 2 ? Enc::Q6K : Enc::Q4K), mat(l, FfnUp, FF, D), mat(l, FfnDown, D, FF, l < 2 ? Enc::Q4K : Enc::Q6K);
       if (full(l)) {
         mat(l, AttnQ, QD, D), mat(l, AttnGate, QD, D), mat(l, AttnK, HD, D), mat(l, AttnV, HD, D), mat(l, AttnOutput, D, QD);
         vec(l, AttnQNorm, HD), vec(l, AttnKNorm, HD);
       } else {
-        mat(l, LinearIn, LC + LV, D), mat(l, LinearCtl, 2 * LH, D, Enc::Q6K), mat(l, LinearOut, D, LV);
+        mat(l, LinearIn, LC, D), mat(l, LinearIn + PIECE, LV, D, l ? Enc::Q6K : Enc::Q4K), mat(l, LinearOut, D, LV);
+        mat(l, LinearCtl, LH, D, Enc::Q6K), mat(l, LinearCtl + PIECE, LH, D);
         vec(l, LinearConv, LC * KERNEL, .3f, .4f), vec(l, LinearNorm, HEAD_DIM), vec(l, LinearBias, LH, -2, 1), vec(l, LinearDecay, LH, -1, .3f);
       }
     }
@@ -53,7 +55,14 @@ struct Model {
       for (size_t i = 0; i < a.size(); ++i) a[i] += jitter ? b[i] * (1 + jitter * noise(rng)) : b[i];
     };
     for (uint32_t l = 0; l < LAYERS; ++l) {
-      const auto M = [&](uint32_t k, const ref::Vec& x) { return mats.at({l, k}).mul(x); };
+      const auto M = [&](uint32_t k, const ref::Vec& x) {
+        auto y = mats.at({l, k}).mul(x);
+        if (const auto rest = mats.find({l, k + PIECE}); rest != mats.end()) {
+          const auto z = rest->second.mul(x);
+          y.insert(y.end(), z.begin(), z.end());
+        }
+        return y;
+      };
       const auto W = [&](uint32_t k) -> const ref::Vec& { return vecs.at({l, k}); };
       std::vector<ref::Vec> ks, vs, raw;
       std::vector<double> state(full(l) ? 0 : size_t(LV) * HEAD_DIM);  // [ヘッド][V の要素][K の要素]
@@ -154,28 +163,24 @@ struct Handle {
       ls.push_back({p, 1u << p, places[l] >= 'a', 0, full(l) ? THETA : 0.f, !full(l)});
     }
     densil_config c{};
-    c.struct_size = sizeof c;
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HD, c.vocab = V;
     c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = STATES, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = igpu;
     c.norm_eps = EPS, c.post_norm_eps = EPS, c.logit_scale = 1, c.features = DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM | DENSIL_MODEL_HALF_ROPE;
     c.vram_budget = 1 << 28, c.pinned_budget = 1 << 26, c.layers = ls.data();
-    c.matrix_encoding = DENSIL_ENC_Q4_K, c.head_encoding = DENSIL_ENC_Q6_K, c.rope_dims = ROPE;
+    c.rope_dims = ROPE;
     c.linear_heads = LH, c.linear_key_heads = LK, c.linear_kernel = KERNEL, c.states = STATES, c.saved_states = SAVED;
-    ok(densil_engine_create(&c, &e));
-    if (!e) return;
-    const auto put = [&](Id id, uint32_t enc, size_t r, size_t cols, const void* src, size_t n) {
-      const densil_tensor t{id.second, id.first, enc, uint32_t(r), uint32_t(cols), 0, n};
-      void* dst;
-      ok(densil_tensor_begin(e, &t, &dst));
-      std::memcpy(dst, src, n);
-      ok(densil_tensor_commit(e));
-    };
-    for (const auto& [id, b] : model().mats) put(id, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size());
+    ref::Weights w;
+    for (const auto& [id, b] : model().mats) {
+      const uint32_t kind = id.second % PIECE, first = id.second < PIECE ? 0u : uint32_t(model().mats.at({id.first, kind}).rows);
+      w.add(id.first, kind, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size(), 0, first);
+    }
     for (const auto& [id, v] : model().vecs) {
       const size_t rows = id.second == LinearConv ? LC : 1;
-      put(id, DENSIL_ENC_F32, rows, v.size() / rows, v.data(), v.size() * 4);
+      w.add(id.first, id.second, DENSIL_ENC_F32, rows, v.size() / rows, v.data(), v.size() * 4);
     }
-    ok(densil_engine_ready(e));
+    ok(w.create(c, &e));
+    if (!e) return;
+    ok(w.load(e));
     for (uint32_t s = 0; s < STATES; ++s) copy(DENSIL_NONE, s);
   }
   ~Handle() { densil_engine_destroy(e); }

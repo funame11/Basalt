@@ -127,7 +127,7 @@ fn finish(
                     e => e,
                 };
                 let all = Rows { t, rows: 0..t.rows };
-                tensors.push(copy(&g, &t.name, &[all], to, true, &mut w)?);
+                tensors.push(copy(&g, &t.name, 0, &[all], to, &mut w)?);
                 progress(tensors.last().map_or(0, |t: &Entry| t.blob.len), &t.name);
             }
             let d = Draft { config, tensors };
@@ -142,6 +142,7 @@ fn finish(
         tensors,
         tokenizer,
         draft,
+        source: None,
     })
 }
 
@@ -151,13 +152,13 @@ struct Rows<'a> {
     rows: Range<usize>,
 }
 
-/// 指定した形式で書く。形式が同じなら元のまま、`pack` なら、可逆に詰め直せる Q4_K を INT4 にする。
+/// 指定した形式で書く。形式が同じなら元のまま、可逆に詰め直せる Q4_K は INT4 にする。
 fn copy<B: AsRef<[u8]>>(
     g: &Gguf<B>,
     name: &str,
+    first_row: usize,
     parts: &[Rows],
     to: Encoding,
-    pack: bool,
     w: &mut Writer,
 ) -> Result<Entry> {
     let cols = parts[0].t.cols;
@@ -176,7 +177,7 @@ fn copy<B: AsRef<[u8]>>(
     };
     let mut encoding = to;
     let blob = if parts.iter().all(|p| p.t.encoding == to) {
-        let whole = parts.len() == 1 && pack && to == Encoding::Q4K;
+        let whole = parts.len() == 1 && to == Encoding::Q4K;
         let packed = whole.then(|| int4::from_q4k(bytes(&parts[0], &parts[0].rows)));
         if let Some(b) = packed.flatten() {
             encoding = Encoding::Int4Group;
@@ -207,9 +208,11 @@ fn copy<B: AsRef<[u8]>>(
     Ok(Entry {
         name: name.to_owned(),
         encoding,
+        first_row: dim(first_row)?,
         rows: dim(rows)?,
         cols: dim(cols)?,
         blob,
+        from: Vec::new(),
     })
 }
 
@@ -311,17 +314,15 @@ fn sources<'a, B: AsRef<[u8]>>(
     Ok(v)
 }
 
-/// 書く形式。4 bit と 6 bit の行列は、元の精度を保つ。ただし、線形 Attention のあるモデルでは、どの担当でも
-/// 計算できるように、層の行列の形式をそろえる。
+/// 書く形式。計算できる形式の行列は、元のまま。
 fn target(c: &ModelConfig, kind: TensorKind, from: Encoding, q: Quant) -> Encoding {
     use TensorKind::*;
-    let blocks = matches!(from, Encoding::Q4K | Encoding::Q6K);
     match kind {
-        LinearCtl => Encoding::Q6K,
         _ if c.shape(kind).0 == 1 || kind == LinearConv => Encoding::F32,
-        TokenEmbd | Output if blocks => from,
+        _ if from.computable() => from,
+        // 係数だけを決める小さな行列は、精度を優先する
+        LinearCtl => Encoding::Q6K,
         Output => q.output,
-        _ if blocks && c.linear.is_none() => from,
         _ => q.matrix,
     }
 }
@@ -354,10 +355,14 @@ fn from_gguf<B: AsRef<[u8]>>(
     }
     let mut out = Vec::new();
     for (role, parts) in plan {
-        let to = target(c, role.kind, parts[0].t.encoding, q);
-        let e = copy(g, &role.name(), &parts, to, c.linear.is_none(), w)?;
-        progress(e.blob.len, &e.name);
-        out.push(e);
+        let to = |p: &Rows| target(c, role.kind, p.t.encoding, q);
+        let mut first = 0;
+        for piece in parts.chunk_by(|a, b| to(a) == to(b)) {
+            let e = copy(g, &role.name(), first, piece, to(&piece[0]), w)?;
+            first += e.rows as usize;
+            progress(e.blob.len, &e.name);
+            out.push(e);
+        }
     }
     Ok(out)
 }
@@ -383,9 +388,11 @@ fn from_hf(m: &HfModel, q: Quant, w: &mut Writer, progress: Progress) -> Result<
         out.push(Entry {
             name: role.name(),
             encoding,
+            first_row: 0,
             rows,
             cols,
             blob,
+            from: Vec::new(),
         });
     }
     Ok(out)
@@ -509,7 +516,7 @@ pub(crate) mod tests {
         let g = Gguf::open(&dir.path().join("m.gguf")).unwrap();
         let t = d.index.tensor(TensorKind::FfnUp, Some(0)).unwrap();
         let src = g.bytes(g.tensor(&t.name).unwrap());
-        assert_eq!(d.read(&t.name, &t.blob).unwrap(), src);
+        assert_eq!(d.read(t).unwrap(), src);
     }
 
     #[test]
@@ -546,10 +553,7 @@ pub(crate) mod tests {
             kind: TensorKind::AttnQ,
             layer: Some(1),
         };
-        let (want, got) = (
-            m.rows(role, 9..10).unwrap(),
-            d.read(&e.name, &e.blob).unwrap(),
-        );
+        let (want, got) = (m.rows(role, 9..10).unwrap(), d.read(e).unwrap());
         let mut y = [0f32; 256];
         int4::q4k_block(&got[9 * 2 * 144..][..144], &mut y);
         assert!(want.iter().zip(&y).all(|(a, b)| (a - b).abs() < 0.3));
@@ -644,6 +648,20 @@ pub(crate) mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let (src, out) = (dir.path().join("q.gguf"), dir.path().join("q.dnst"));
+        // 途中から形式の変わる行列は、分けたまま、元の形式で写す
+        for (name, to, ty) in [
+            ("blk.2.attn_gate.weight", Encoding::Q6K, 14),
+            ("blk.2.ssm_alpha.weight", Encoding::Q4K, 12),
+        ] {
+            let t = t.iter_mut().find(|t| t.0 == name).unwrap();
+            let x =
+                t.3.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b));
+            let b = quant::quantize(&x.collect::<Vec<_>>(), to).unwrap();
+            (t.2, t.3) = (ty, b);
+        }
         let refs: Vec<_> = t
             .iter()
             .map(|(n, d, t, b)| (n.as_str(), &d[..], *t, &b[..]))
@@ -652,14 +670,16 @@ pub(crate) mod tests {
         convert(&src, None, &out, Quant::default(), &mut |_, _| {}).unwrap();
         let d = Dnst::open(&out).unwrap();
         assert_eq!(d.index.model.n_layer(), 4);
-        assert_eq!(d.index.encodings(), Some((Encoding::Q4K, Encoding::Q6K)));
         // 各行の元の行番号
         let first = |kind, l| -> Vec<f32> {
-            let e = d.index.tensor(kind, Some(l)).unwrap();
-            let mut x = vec![0f32; (e.rows * e.cols) as usize];
-            let b = d.read(&e.name, &e.blob).unwrap();
-            quant::decode(&b, e.encoding, e.cols as usize, &mut x).unwrap();
-            x.into_iter().step_by(e.cols as usize).collect()
+            let mut all = Vec::new();
+            for e in d.index.pieces(kind, Some(l)) {
+                let mut x = vec![0f32; (e.rows * e.cols) as usize];
+                let b = d.read(e).unwrap();
+                quant::decode(&b, e.encoding, e.cols as usize, &mut x).unwrap();
+                all.extend(x.into_iter().step_by(e.cols as usize));
+            }
+            all
         };
         let near = |got: Vec<f32>, want: &mut dyn Iterator<Item = usize>| {
             let want: Vec<f32> = want.map(|r| r as f32).collect();
@@ -673,7 +693,17 @@ pub(crate) mod tests {
         near(first(AttnGate, 3), &mut (256..512).chain(768..1024));
         near(first(LinearIn, 0), &mut (0..8192));
         near(first(LinearIn, 1), &mut (0..6144).chain(0..2048));
+        near(first(LinearIn, 2), &mut (0..6144).chain(0..2048));
+        near(first(LinearCtl, 1), &mut (0..16).chain(0..16));
         near(first(LinearCtl, 2), &mut (0..16).chain(0..16));
+        let pieces = |k, l| -> Vec<_> {
+            let v = d.index.pieces(k, Some(l));
+            v.map(|e| (e.first_row, e.rows, e.encoding)).collect()
+        };
+        let (q4, q6) = (Encoding::Q4K, Encoding::Q6K);
+        assert_eq!(pieces(LinearIn, 2), [(0, 6144, q4), (6144, 2048, q6)]);
+        assert_eq!(pieces(LinearCtl, 2), [(0, 16, q6), (16, 16, q4)]);
+        assert_eq!(pieces(LinearIn, 1).len(), 1);
         near(first(LinearConv, 2), &mut (0..6144));
         assert_eq!(
             d.index.tensor(LinearCtl, Some(0)).unwrap().encoding,
@@ -704,7 +734,7 @@ pub(crate) mod tests {
             assert_eq!(g.tensors.len(), entries.len());
             for e in entries {
                 let src = g.bytes(g.tensor(&e.name).unwrap());
-                let got = d.read(&e.name, &e.blob).unwrap();
+                let got = d.read(e).unwrap();
                 if e.encoding != Encoding::Int4Group {
                     assert_eq!(src, got, "{}", e.name);
                     continue;

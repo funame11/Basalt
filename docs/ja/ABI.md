@@ -1,6 +1,6 @@
 <sub><a href="../ABI.md">English</a> · <b>日本語</b></sub>
 
-# C ABI v5
+# C ABI v6
 
 Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/densil_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -32,13 +32,21 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 | `QK_NORM` | Q と K の正規化 | ○ | | ○ | ○ |
 | `POST_NORM` | 残差に足す前の正規化 | ○ | | | |
 | `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | | | ○ | ○ |
-| `BLOCK_WEIGHTS` | 行列ごとに形式が違ってよい | | 重みによる | 重みによる | |
+| `NO_PRE_NORM` | Attention と FFN の前で正規化しない(予約。いまは断る) | | | | |
 
 - 構造にないテンソルを渡すと `DENSIL_INVALID` を返す。
-- `BLOCK_WEIGHTS` では、すべての層を VRAM に置く。ドラフターと線形 Attention は使えず、`set_places` で動かすこともできない。行列の大きさが層によって違うので、VRAM は `tensor_begin` と `tensor_commit` のたびに確保する。予算を超えると `DENSIL_NO_MEMORY` を返す。
-- `BLOCK_WEIGHTS` を付けない場合、層の行列はすべて同じ形式(`matrix_encoding`、`INT4_GROUP` か `Q4_K`)にそろえる。出力ヘッド(`head_encoding`)とドラフター(`draft.matrix_encoding`)は、別の形式でよい。
 - `rope_dims` は、ヘッドの先頭から何要素を RoPE で回すか。0 ならすべて。
 - `rope_factors` は、RoPE の周波数を割る値(Llama 3.1 以降)。
+- `embed_scale`、`residual_scale`、`attn_scale`、`rope_scale`、`temp_beta`、`temp_origin` は、あとで足す系列のための予約。標準の値(1、1、0、1、0、0)以外には `DENSIL_UNSUPPORTED` を返す。
+
+## テンソルの一覧
+
+`densil_config.tensors` に、これから渡すすべてのテンソルの種類、形式、行数、列数を並べる。`create` は、一覧をモデルの構造と照らし合わせ、必要なメモリをすべて確保する。テンソルの不足、寸法の誤り、VRAM の不足は、重みを読む前に分かる。`tensor_begin` は、一覧にあるテンソルだけを受け付ける。
+
+- 行列ごとに `encoding` を持つ。どの担当でも、どう混ざっていてもよい。
+- 途中で形式の変わる行列は、`first_row` の違ういくつかのテンソルに分け、すべての行を隙間なく並べる。FFN、入力埋め込み、出力ヘッド、ドラフターの行列は分けられない。
+- RAM では、`INT4_GROUP` と `Q4_K` はそのまま、`Q6_K` は値を変えずに開いて置く([NUMERICS.md](NUMERICS.md#ram-で使う開いた形式))。VRAM と PCIe 用の固定メモリには、いつも元の形式で置く。
+- VRAM から外した層は、固定メモリに元の形式があるか、RAM の並びが元の形式と同じなら戻せる。どちらでもなければ、エンジンが、外している間だけ元の重みを RAM に控える。
 
 ## スレッド
 

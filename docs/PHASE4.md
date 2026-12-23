@@ -316,7 +316,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 
 ### 4a. Splitting layers with mixed formats (B)
 
-- [ ] **P4-01** Keep formats per matrix (large)
+- [x] **P4-01** Keep formats per matrix (large)
   - Depends on: nothing
   - ABI v6 and version 2 of `.dnst` are settled here, once. They include the fields for the architectures of 4e and for pointing to a GGUF
   - Done when: a synthetic model mixing Q4_K and Q6_K gives bit-identical logits wherever layers are computed, linear attention and drafters work with mixed formats, and version 1 files give the same output

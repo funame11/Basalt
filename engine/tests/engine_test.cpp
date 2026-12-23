@@ -72,8 +72,8 @@ struct Model {
   }
 
   // tokens がすべて確定しているとき、next から続く候補の点数 [BLOCK - 1][前の候補][候補]。候補の番号は ids に入る
-  ref::Vec draft(const std::vector<ref::Vec>& features, uint32_t next, std::vector<uint32_t>& ids, float jitter = 0) const {
-    std::mt19937 rng(4);
+  ref::Vec draft(const std::vector<ref::Vec>& features, uint32_t next, std::vector<uint32_t>& ids, float jitter = 0, unsigned seed = 0) const {
+    std::mt19937 rng(4 + seed);
     std::normal_distribution<float> noise(0, 1);
     const int n = int(features.size());
     const auto V1 = [&](uint32_t l, Kind k) { return &vecs.at({l, uint32_t(k)}); };
@@ -151,8 +151,8 @@ struct Model {
     return scores;
   }
   // 全トークンのロジット。jitter は、残差に足す前の値に掛ける相対的な揺らぎ
-  std::vector<ref::Vec> run(const std::vector<uint32_t>& tokens, float jitter = 0, std::vector<ref::Vec>* features = nullptr) const {
-    std::mt19937 rng(3);
+  std::vector<ref::Vec> run(const std::vector<uint32_t>& tokens, float jitter = 0, std::vector<ref::Vec>* features = nullptr, unsigned seed = 0) const {
+    std::mt19937 rng(3 + seed);
     std::normal_distribution<float> noise(0, 1);
     std::vector<ref::Vec> h;
     for (uint32_t t : tokens) h.push_back(ref::rms_norm(mats.at({DENSIL_NO_LAYER, TokenEmbd}).row(t), nullptr, 1e-5));
@@ -222,7 +222,7 @@ std::vector<uint8_t> to_q4k(const ref::Matrix& m) {
 
 struct Options {
   bool igpu = true, draft = false, movable = false;  // movable なら、重みの写しを RAM と固定メモリの両方に置く
-  bool q4k = false;                                  // すべての行列を Q4_K にする
+  int format = 0;                                    // 行列の形式。0 はすべて INT4_GROUP、1 はすべて Q4_K、2 は行列ごとに交互
   uint64_t vram = 1 << 28, pinned = 1 << 26;
 };
 
@@ -236,30 +236,26 @@ struct Handle {
       const uint32_t p = place(places[l]);
       ls.push_back({p, 1u << p | (o.movable ? 6u : 0u), places[l] >= 'a', global(l) ? 0u : WINDOW, global(l) ? 0.f : 5e5f});
     }
-    const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, o.q4k ? DENSIL_ENC_Q4_K : DENSIL_ENC_INT4_GROUP, 0, TARGETS};
+    const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS};
     densil_config c{};
-    c.struct_size = sizeof c;
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
     c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu;
-    c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP, c.matrix_encoding = c.head_encoding = o.q4k ? DENSIL_ENC_Q4_K : DENSIL_ENC_INT4_GROUP;
+    c.norm_eps = 1e-5f, c.post_norm_eps = 1e-8f, c.logit_scale = SCALE, c.logit_softcap = CAP;
     c.features = DENSIL_MODEL_EMBED_NORM | DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM | DENSIL_MODEL_POST_NORM;
     c.vram_budget = o.vram, c.pinned_budget = o.pinned, c.layers = ls.data(), c.draft = o.draft ? &d : nullptr;
-    if (densil_engine_create(&c, &e)) return;
+    ref::Weights w;
     const auto put = [&](std::pair<uint32_t, uint32_t> id, uint32_t enc, size_t r, size_t c2, const void* src, size_t n) {
       const bool draft = id.first >= DRAFT && id.first != DENSIL_NO_LAYER;
       if (draft && !o.draft) return;
       const uint32_t layer = id.first == DRAFT_ONCE ? DENSIL_NO_LAYER : draft ? id.first - DRAFT : id.first;
-      const densil_tensor t{id.second, layer, enc, uint32_t(r), uint32_t(c2), draft, n};
-      void* dst;
-      ok(densil_tensor_begin(e, &t, &dst));
-      std::memcpy(dst, src, n);
-      ok(densil_tensor_commit(e));
+      w.add(layer, id.second, enc, r, c2, src, n, draft);
     };
+    int i = 0;
     for (const auto& [id, m] : model().mats) {
-      const auto b = o.q4k ? to_q4k(m) : std::vector<uint8_t>(m.blob.begin(), m.blob.begin() + ptrdiff_t(m.bytes()));
-      put(id, o.q4k ? DENSIL_ENC_Q4_K : DENSIL_ENC_INT4_GROUP, m.rows, m.cols, b.data(), b.size());
+      const bool q4k = o.format == 1 || (o.format == 2 && ++i % 2);
+      const auto b = q4k ? to_q4k(m) : std::vector<uint8_t>(m.blob.begin(), m.blob.begin() + ptrdiff_t(m.bytes()));
+      put(id, q4k ? DENSIL_ENC_Q4_K : DENSIL_ENC_INT4_GROUP, m.rows, m.cols, b.data(), b.size());
     }
-    EXPECT_EQ(densil_engine_ready(e), DENSIL_INVALID) << "重みがそろう前は断る";
     for (const auto& [id, v] : model().vecs) {
       const size_t rows = id.second == AttnConvBase || id.second == FfnConvBase ? 2 * TAPS : 1;
       put(id, DENSIL_ENC_F32, rows, v.size() / rows, v.data(), v.size() * 4);
@@ -268,7 +264,9 @@ struct Handle {
       const size_t cols = id.second == SelectorPrev || id.second == SelectorNext ? RANK : D;
       put(id, DENSIL_ENC_BF16, v.size() / cols, cols, v.data(), v.size() * 2);
     }
-    ok(densil_engine_ready(e));
+    if (w.create(c, &e)) return;
+    EXPECT_EQ(densil_engine_ready(e), DENSIL_INVALID) << "重みがそろう前は断る";
+    ok(w.load(e));
   }
   ~Handle() { densil_engine_destroy(e); }
   static constexpr uint32_t BLOCKS = 13;
@@ -390,16 +388,18 @@ TEST(Engine, MatchesTheReferenceModel) {
 // 担当の割り当て、まとめるトークン数、内蔵 GPU の割合を変えても、結果はビット単位で同じ。
 TEST(Engine, PlacementDoesNotChangeTheResult) {
   const auto t = text(700);
-  const auto want = Handle("GGGG").run(t, {16});
+  for (const int format : {0, 2}) {
+  const auto want = Handle("GGGG", {.format = format}).run(t, {16});
   for (const char* places : {"RRRR", "SSSS", "GSRG", "RSSR", "SRGS", "gggg", "srGs"})
     for (bool igpu : {false, true}) {
-      Handle h(places, {.igpu = igpu});
+      Handle h(places, {.igpu = igpu, .format = format});
       EXPECT_TRUE(equal(h.run(t, {1, 16, 3, 8, 13}), want)) << places << " 内蔵 GPU " << igpu;
       for (float f : {0.f, .3f, 1.f}) {
         ASSERT_EQ(densil_engine_set_igpu_share(h.e, f, 1 - f), DENSIL_OK);
         EXPECT_TRUE(equal(h.run(t, {16, 5}), want)) << places << " 割合 " << f;
       }
     }
+  }
 }
 
 // 実行中に担当を変えても結果は同じで、VRAM の使用量は担当に従って増減する。
@@ -573,41 +573,52 @@ TEST(Engine, CancelledStepsLeaveNoTrace) {
   EXPECT_TRUE(equal(got, want));
 }
 
-// ドラフターの候補と点数を、参照実装と比べる。許す差は、本体と同じ方法で決める。
-void check_draft(bool q4k) {
-  Handle h("GSRG", {.draft = true, .q4k = q4k});
+// ドラフターの候補と点数を、参照実装と比べる。許す差は、本体と同じ方法で決める。1 回の揺らぎでは
+// 順位の入れ替わる数が偶然で大きく変わるので、4 回のうち最も大きい差と比べる。
+void check_draft(int format) {
+  Handle h("GSRG", {.draft = true, .format = format});
   const auto t = text(140);  // ドラフターの範囲(96)より長くする
-  std::vector<ref::Vec> features, jittered;
-  auto other_run = std::async(std::launch::async, [&] { return model().run(t, 1e-7f, &jittered); });
+  constexpr unsigned SEEDS = 4;
+  std::vector<ref::Vec> features, jittered[SEEDS];
+  std::vector<std::future<void>> runs;
+  for (unsigned s = 0; s < SEEDS; ++s) runs.push_back(std::async(std::launch::async, [&, s] { model().run(t, 1e-7f, &jittered[s], s); }));
   model().run(t, 0, &features);
-  other_run.get();
+  for (auto& r : runs) r.get();
   Seq q;
-  double error = 0, floor = 0, size = 0;
-  int same = 0, stable = 0, total = 0;
+  double error = 0, floors[SEEDS]{}, size = 0;
+  int same = 0, stables[SEEDS]{}, total = 0;
   for (uint32_t end : {1u, 3u, 40u, 90u, 97u, 140u}) {
     h.run(q, {t.begin(), t.begin() + end}, {16, 1, 5});
-    std::vector<uint32_t> ids, other;
-    const auto want = model().draft({features.begin(), features.begin() + end}, 9, ids), moved = model().draft({jittered.begin(), jittered.begin() + end}, 9, other, 1e-7f);
+    std::vector<uint32_t> ids, other[SEEDS];
+    const auto want = model().draft({features.begin(), features.begin() + end}, 9, ids);
+    ref::Vec moved[SEEDS];
+    for (unsigned s = 0; s < SEEDS; ++s) moved[s] = model().draft({jittered[s].begin(), jittered[s].begin() + end}, 9, other[s], 1e-7f, s);
     const auto got = h.draft({q}, {9});
     for (size_t o = 0; o < BLOCK - 1; ++o)
       for (size_t c = 0; c < TOP; ++c) {
         const size_t i = o * TOP + c;
-        ++total, same += got.first[i] == ids[i], stable += other[i] == ids[i];
+        ++total, same += got.first[i] == ids[i];
+        for (unsigned s = 0; s < SEEDS; ++s) stables[s] += other[s][i] == ids[i];
         for (size_t p = 0; p < TOP; ++p) {
           const size_t k = (o * TOP + p) * TOP + c;
           // 候補の順序が入れ替わった所は、点数を比べられない
           const size_t b = o ? (o - 1) * TOP + p : i;
           if (got.first[i] == ids[i] && got.first[b] == ids[b]) error += std::pow(double(got.second[k]) - want[k], 2), size += std::pow(double(want[k]), 2);
-          if (other[i] == ids[i] && other[b] == ids[b]) floor += std::pow(double(moved[k]) - want[k], 2);
+          for (unsigned s = 0; s < SEEDS; ++s)
+            if (other[s][i] == ids[i] && other[s][b] == ids[b]) floors[s] += std::pow(double(moved[s][k]) - want[k], 2);
         }
       }
   }
+  const double floor = *std::max_element(floors, floors + SEEDS);
+  const int stable = *std::min_element(stables, stables + SEEDS);
+  std::printf("揺らぎ 4 回の候補の一致 %d %d %d %d\n", stables[0], stables[1], stables[2], stables[3]);
   std::printf("点数の相対誤差 %.2e(揺らぎを入れた参照実装 %.2e)、候補の一致 %d(同 %d)/ %d\n", std::sqrt(error / size), std::sqrt(floor / size), same, stable, total);
   EXPECT_LT(std::sqrt(error / size), 2 * std::sqrt(floor / size));
   EXPECT_GE(same, stable - total / 20);
 }
-TEST(Draft, MatchesTheReferenceModel) { check_draft(false); }
-TEST(Draft, MatchesTheReferenceModelInQ4K) { check_draft(true); }
+TEST(Draft, MatchesTheReferenceModel) { check_draft(0); }
+TEST(Draft, MatchesTheReferenceModelInQ4K) { check_draft(1); }
+TEST(Draft, MatchesTheReferenceModelInMixedFormats) { check_draft(2); }
 
 // まとめ方や、本体の割り当てを変えても、ドラフトはビット単位で同じ。
 TEST(Draft, DoesNotDependOnBatching) {

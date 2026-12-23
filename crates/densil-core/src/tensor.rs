@@ -39,6 +39,20 @@ impl Encoding {
         }
     }
 
+    /// 計算エンジンが、そのままの精度で行列積を計算できるか。
+    pub fn computable(self) -> bool {
+        matches!(self, Self::Int4Group | Self::Q4K | Self::Q6K)
+    }
+
+    /// CPU と内蔵 GPU が計算するときのバイト数。復元の重い形式は、値を変えずに開いて置く
+    /// (`engine/src/common.hpp` の `ram_form`)。
+    pub fn ram_bytes(self, rows: usize, cols: usize) -> Option<usize> {
+        match self {
+            Self::Q6K => (rows.checked_mul(cols)? / GROUP).checked_mul(276),
+            _ => self.bytes(rows, cols),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::F32 => "F32",
@@ -346,6 +360,8 @@ mod tests {
         assert_eq!(Encoding::Q4K.bytes(1, 256), Some(144));
         assert_eq!(Encoding::Q6K.bytes(1, 256), Some(210));
         assert_eq!(Encoding::Q4K.bytes(1, 255), None);
+        assert_eq!(Encoding::Q4K.ram_bytes(1, 256), Some(144));
+        assert_eq!(Encoding::Q6K.ram_bytes(2, 512), Some(4 * 276));
         assert_eq!(Encoding::Q80.bytes(2, 64), Some(136));
         assert_eq!(Encoding::Q80.bytes(1, 33), None);
         assert_eq!(Encoding::F32.bytes(usize::MAX, 2), None);

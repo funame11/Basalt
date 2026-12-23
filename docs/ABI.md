@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/ABI.md">日本語</a></sub>
 
-# C ABI v5
+# C ABI v6
 
 The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). The types and functions are declared in `engine/include/densil_abi.h`; this document sets the rules for using them.
 
@@ -32,13 +32,21 @@ Only Rust reads `.dnst`. The engine never touches files.
 | `QK_NORM` | Normalize Q and K | ✓ | | ✓ | ✓ |
 | `POST_NORM` | Normalize before adding to the residual | ✓ | | | |
 | `HALF_ROPE` | RoPE pairs elements of the first and second half | | | ✓ | ✓ |
-| `BLOCK_WEIGHTS` | Each matrix may have its own format | | Depends on the weights | Depends on the weights | |
+| `NO_PRE_NORM` | No normalization before attention and the FFN (reserved; refused for now) | | | | |
 
 - Passing a tensor that the structure does not have returns `DENSIL_INVALID`.
-- With `BLOCK_WEIGHTS`, every layer goes to VRAM. The drafter and linear attention are not available, and `set_places` cannot move layers. Because matrix sizes differ between layers, VRAM is allocated on each `tensor_begin` and `tensor_commit`. Going over the budget returns `DENSIL_NO_MEMORY`.
-- Without `BLOCK_WEIGHTS`, all layer matrices share one format (`matrix_encoding`: `INT4_GROUP` or `Q4_K`). The output head (`head_encoding`) and the drafter (`draft.matrix_encoding`) may use others.
 - `rope_dims` is how many elements, from the start of each head, RoPE rotates. 0 means all.
 - `rope_factors` are the divisors for the RoPE frequencies (Llama 3.1 and later).
+- `embed_scale`, `residual_scale`, `attn_scale`, `rope_scale`, `temp_beta` and `temp_origin` are reserved for families added later. Any value other than the defaults (1, 1, 0, 1, 0, 0) returns `DENSIL_UNSUPPORTED`.
+
+## Tensor list
+
+`densil_config.tensors` describes every tensor that will be loaded: which one it is, its format, and its rows and columns. `create` checks the list against the model structure and allocates all memory from it, so a missing tensor, a wrong size or a shortage of VRAM is reported before any weight is read. `tensor_begin` accepts only tensors in the list.
+
+- Every matrix has its own `encoding`. Any mix works in any place.
+- A matrix whose format changes partway is listed as several tensors with different `first_row` values that cover all rows without gaps. The FFN, embedding, output head and drafter matrices must be whole.
+- `INT4_GROUP` and `Q4_K` are kept in RAM as they are. `Q6_K` is expanded without changing any value ([NUMERICS.md](NUMERICS.md#expanded-forms-in-ram)). VRAM and the pinned memory for PCIe always hold the original format.
+- A layer that leaves VRAM can come back if the engine holds its original format in pinned memory, or if its RAM form is the original format. Otherwise the engine keeps the original bytes in RAM while the layer is away.
 
 ## Threads
 

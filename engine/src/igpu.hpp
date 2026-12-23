@@ -17,15 +17,15 @@ class Igpu {
   int share(void* p, size_t bytes);
 
   struct Input {
-    int q, sum, scale;  // share の番号。sum は、INT4 では群ごとの和、Q4_K では 32 要素ごとの和(整数)
+    int q, sum, sub, scale;  // share の番号。sum と sub は、行列の形式が使わなければ -1 でよい(uses_sum、uses_sub)
     int groups, T;
-    Enc enc = Enc::Int4;  // 行列の形式。INT4 か Q4_K
   };
   struct Rows {
     int weights;       // share の番号
     size_t offset;     // その中での行列の先頭
     int rows, first;   // 行 [first, rows) を計算する。どちらも 64 の倍数
     int out;
+    Enc enc = Enc::Int4;  // RAM 用の形式
   };
   // 行列ごとの計算を投入し、すぐ戻る。
   void submit(const Input& x, const std::vector<Rows>& work);
