@@ -505,6 +505,10 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-07 done.** The real Qwen3.8 27B GSQ-RCO IQ3_XXS matches llama.cpp with the same GGUF, within the tolerances in `QUALITY.md` (two sets, long texts and chats, 1,915 positions). DFlash-2, 8 simultaneous requests, prefix sharing, cancellation, JSON Schema, tools and a three-turn conversation were checked too. One request runs at **23.4 tok/s**, 3.8 times llama.cpp and 1.4 times the current Qwen3.8 (16.5). Densil beat llama.cpp in all four conditions (`BASELINE.md`).
+
+  - **Fixed a regression from P4-06.** The new plans use almost the whole VRAM budget. After CUDA's own share only 30 MiB stayed free, so the engine decided right after starting that VRAM was short and ran fewer requests at once. The headroom went from 128 to 192 MiB, and the total for 4 requests without speculation went from 8.7 to 21.5 tok/s.
+  - In the first comparison, KL from position 2,112 on exceeded the tolerance. The input was written in another model's chat format, and llama.cpp's CPU and CUDA versions disagreed on it in the same way. The input was rebuilt to suit the model. `QUALITY.md` keeps the details.
 - 2026-12-23 **P4-06 done.** Plans now use the size of each layer. Brute force is impossible for 64 layers, so the criterion was checked in two parts. Against brute force on 11 layers taken from the real GSQ-RCO model (3^11 placements, 4 conditions), the gap is 0.00%. Against a search with 25 times the effort on all 64 layers (6 conditions), it is at most 2.55%. No plan exceeds the VRAM budget.
 
   The first version looked only at sizes. It was close to the best by the formula but slower on the real PC (5.66 → 4.35 tok/s without the drafter). The layers that compress well are mostly in the first half, so the transfers bunched up in the second half and caused waits that the formula did not count. Four things were fixed:

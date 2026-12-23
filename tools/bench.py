@@ -141,16 +141,21 @@ MODELS = {
     "qwen3.8": (ROOT / "models" / "gguf" / "qwen3.8-same-precision.gguf",  # Densil と同じ精度にそろえたもの(BASELINE.md)
                 ROOT / "models" / "gguf" / "dflash-qwen3.8-same-precision.gguf",
                 ROOT / "models" / "qwen3.8-27b.dnst", ROOT / "bench" / "llama_config_qwen.json"),
+    "qwen3.8-gsq": (ROOT / "models" / "gguf" / "Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",  # 本体は両エンジンで同じ重み
+                    ROOT / "models" / "gguf" / "dflash-qwen3.8-same-precision.gguf",
+                    ROOT / "models" / "qwen3.8-27b-gsq.dnst", ROOT / "bench" / "llama_config_qwen_gsq.json"),
 }
 
 
-def llama_cmd(parallel, spec, cpu_ffn, n_max, threads, extra=(), model="muse"):
+def llama_cmd(parallel, spec, cpu_ffn, n_max, threads, extra=(), model="muse", mtp=False):
     main_file, draft, _, _ = MODELS[model]
     cmd = [LLAMA / "bin" / "llama-server.exe", "-m", main_file,
            "-ngl", "99", "--n-cpu-ffn", str(cpu_ffn), "-t", str(threads), "-np", str(parallel),
            "-c", str(CTX_PER_REQUEST * parallel), "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--fit", "off",
            "--jinja", "--host", "127.0.0.1", "--port", str(PORT)]
-    if spec:
+    if spec and mtp:  # 本体のファイルに入っている MTP
+        cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(n_max)]
+    elif spec:
         cmd += ["-md", draft, "-ngld", "99",
                 "--spec-type", "draft-dflash2", "--spec-draft-n-max", str(n_max)]
     return [str(c) for c in cmd] + list(extra)
@@ -198,7 +203,8 @@ def main():
             key = f"{c['concurrency']}-{'on' if c['spec'] else 'off'}"
             if a.only and key not in a.only.split(","):
                 continue
-            cmd = llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"], model=a.model)
+            cmd = llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"], model=a.model,
+                            mtp=c.get("mtp", False))
             show(measure(f"llama-{a.model}-{key}", cmd, c["concurrency"], c["tokens"], 0.0,
                          prompts[:max(4, c["concurrency"])], {"config": c}))
 

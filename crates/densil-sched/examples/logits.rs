@@ -62,9 +62,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("RAM に置く Attention {sent} 層");
     let mut kv = Kv::new(r.engine.limits());
     let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
+    // 書き出す位置の間隔。llama_logits.cpp、compare.py と同じ値にする
+    let every = std::env::var("STRIDE")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()?;
     let start = std::time::Instant::now();
     for (s, t) in seqs.iter().enumerate() {
-        let stride = if t.len() > 1024 { 16 } else { 8 };
+        let stride = every.unwrap_or(if t.len() > 1024 { 16 } else { 8 });
         let mut track = kv.open(t, [].into_iter(), &mut r.engine)?;
         for chunk in t.chunks(batch) {
             let at = track.len();

@@ -72,6 +72,23 @@ For reference, a GGUF reduced to the same precision with llama.cpp's `llama-quan
 - The tokenizer matched llama.cpp exactly on a text of 31,528 tokens that mixed symbols, combining characters, emoji and line breaks. The chat template matched Hugging Face's (jinja2) output in four examples.
 - Each sequence was at most 512 tokens long; differences at later positions were not measured.
 
+## Qwen3.8 27B GSQ-RCO IQ3_XXS
+
+Measured on 2026-12-24 against llama.cpp b13525 with the same GGUF, using the tolerances above. Densil keeps the weights in their original formats. The CUDA version is the reference.
+
+| Measure | Long texts: Densil | llama.cpp CPU | Tolerance | Chats: Densil | llama.cpp CPU | Tolerance |
+|---|---|---|---|---|---|---|
+| KL divergence, mean | 0.0025 | 0.0027 | 0.0040 or less | 0.0016 | 0.0013 | 0.0020 or less |
+| KL divergence, median | 0.0008 | 0.0008 | 0.0012 or less | 0.0002 | 0.0002 | 0.0003 or less |
+| Difference in log probability of the actual next token, mean | 0.039 | 0.040 | 0.060 or less | 0.026 | 0.026 | 0.039 or less |
+| Same most likely token | 98.3% | 98.2% | 96.2% or more | 99.2% | 99.2% | 97.2% or more |
+| Negative log likelihood (CUDA: 1.362 and 0.907) | 1.363 | 1.365 | within 0.02 | 0.907 | 0.904 | within 0.02 |
+| KL divergence from position 2,112 on, mean | 0.0025 | 0.0024 | 0.0037 or less | — | — | — |
+
+- Every measure is within tolerance. The long texts are a Japanese design document, an English plan and Rust code, 4,096 tokens each (1,536 positions). The chats are 8 questions with the model's own answers (3,054 tokens, 379 positions).
+- **On unnatural input, the three implementations disagree widely.** The first attempt reused 10 sequences written in Muse Glimmer's chat format. KL between Densil and the CUDA version exceeded 0.5 at 26 of 801 positions, and between the CPU and CUDA versions at 21. The means, 0.27 and 0.24, are within tolerance, but from position 2,112 on the mean was 0.20 against a tolerance of 0.12. Which implementation stands out depends on the position, and neither an f16 KV cache nor a different batch size reduced the number of such positions. In the two sets above, no position exceeds 0.5.
+- Results stay the same however requests are run (`check`) and with constrained output (`grammar`). The API checks (`api_check.py`) and a three-turn conversation also passed.
+
 ## Moving work between devices
 
 The logits of 2 sequences (814 tokens) matched bit for bit in these four setups:
@@ -130,4 +147,4 @@ cargo run --release -p densil-sched --example logits -- <model.dnst> bench\raw\q
 uv run --no-project --python 3.12 --with numpy tools\quality\compare.py bench\raw\quality.txt cuda.bin "Densil=densil.bin" "llama CPU=cpu.bin"
 ```
 
-Replace `C:\MyFolder\AI\llama-cpp\bin` with your llama.cpp folder. The CPU version takes about 10 minutes, the others 1 to 3. The input is 9 sequences under 1,000 tokens and one of 4,360 tokens, taken from `bench/raw/sequences.txt` (made with `tools/drafter/make_sequences.py`).
+Replace `C:\MyFolder\AI\llama-cpp\bin` with your llama.cpp folder. The CPU version takes about 10 minutes, the others 1 to 3. To compare another model, use `retoken` to make input that fits its vocabulary and chat format. The environment variable `STRIDE` sets the spacing of the compared positions for all three tools. The input is 9 sequences under 1,000 tokens and one of 4,360 tokens, taken from `bench/raw/sequences.txt` (made with `tools/drafter/make_sequences.py`).

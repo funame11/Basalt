@@ -1,5 +1,5 @@
 // 既知のトークン列を llama.cpp に通し、一部の位置のロジットを書き出す(P1-21)。
-// 使い方: llama_logits <llama.cpp の bin> <本体.gguf> <入力.txt> <出力.bin> <cuda|cpu>
+// 使い方: llama_logits <llama.cpp の bin> <本体.gguf> <入力.txt> <出力.bin> <cuda|cpu> [まとめて計算する数]
 //   cuda: 行列積をすべて GPU で計算する。活性値は INT8(Q8_1、32 個ごとに 1 つの係数)になる
 //   cpu:  すべて CPU で計算する。活性値は INT8(Q8_K、256 個ごとに 1 つの係数)になる
 // 入力: 系列数、続けて系列ごとに「入力部分の長さ 全体の長さ トークン列」
@@ -17,7 +17,7 @@
 #define NEED(x) do { if (!(x)) { std::printf("failed: %s (line %d)\n", #x, __LINE__); return 1; } } while (0)
 
 int main(int argc, char** argv) {
-  NEED(argc == 6);
+  NEED(argc == 6 || argc == 7);
   const bool cuda = !std::strcmp(argv[5], "cuda");
   NEED(cuda || !std::strcmp(argv[5], "cpu"));
   ggml_backend_load_all_from_path(argv[1]);
@@ -35,7 +35,8 @@ int main(int argc, char** argv) {
   }
   NEED(in && ns > 0);
 
-  const int batch = cuda ? 512 : 64;
+  const int batch = argc == 7 ? std::atoi(argv[6]) : cuda ? 512 : 64;
+  NEED(batch > 0);
   auto mp = llama_model_default_params();
   mp.n_gpu_layers = cuda ? 99 : 0;
   auto* host = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
@@ -54,10 +55,11 @@ int main(int argc, char** argv) {
   const int V = llama_vocab_n_tokens(llama_model_get_vocab(model));
   std::ofstream out(argv[4], std::ios::binary);
   NEED(out);
+  const char* every = std::getenv("STRIDE");  // 書き出す位置の間隔。3 つの道具で同じ値にする
   const auto start = std::chrono::steady_clock::now();
   for (int s = 0; s < ns; ++s) {
     const auto& t = seqs[s];
-    const int n = int(t.size()), stride = n > 1024 ? 16 : 8;
+    const int n = int(t.size()), stride = every ? std::atoi(every) : n > 1024 ? 16 : 8;
     llama_memory_clear(llama_get_memory(ctx), true);
     for (int o = 0; o < n; o += batch) {
       const int m = std::min(batch, n - o);

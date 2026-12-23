@@ -77,7 +77,8 @@ def raw_request(prompt, max_tokens, _):
 def llama(c, cut):
     if cut:
         bench.one_request = raw_request
-    cmd = bench.llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"], model=MODEL)
+    cmd = bench.llama_cmd(c["concurrency"], c["spec"], c["cpu_ffn"], c.get("n_max", 0), c["threads"], model=MODEL,
+                          mtp=c.get("mtp", False))
     if cut:
         cmd[cmd.index("-m") + 1] = f"{cut}.gguf"
     prompts = json.loads((bench.ROOT / "bench" / "prompts.json").read_text(encoding="utf-8"))

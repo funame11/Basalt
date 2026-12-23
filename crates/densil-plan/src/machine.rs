@@ -25,7 +25,9 @@ pub struct Gpu {
 /// 使わずに残す量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reserve {
-    /// CUDA 自身が使う分と、ほかのアプリの変動に備える分。超えると RAM へ退避して急に遅くなる。
+    /// CUDA 自身が使う分(約 100 MiB)と、ほかのアプリの変動に備える分。超えると RAM へ退避して急に遅くなる。
+    ///
+    /// 計画は予算をほぼ使い切る。起動した直後に、空きが足りないと判断しない量(64 MiB)が残るようにする。
     pub vram: u64,
     pub ram: u64,
 }
@@ -33,7 +35,7 @@ pub struct Reserve {
 impl Default for Reserve {
     fn default() -> Self {
         Self {
-            vram: 128 * MIB,
+            vram: 192 * MIB,
             ram: 2048 * MIB,
         }
     }
@@ -243,9 +245,9 @@ mod tests {
         };
         let r = Reserve::default();
         let b = m.budget(r, None, None);
-        assert_eq!((b.vram, b.ram), (6872 * MIB, 0));
+        assert_eq!((b.vram, b.ram), (6808 * MIB, 0));
         assert_eq!(m.budget(r, Some(MIB), None).vram, MIB);
-        assert_eq!(m.budget(r, Some(u64::MAX), None).vram, 6872 * MIB);
+        assert_eq!(m.budget(r, Some(u64::MAX), None).vram, 6808 * MIB);
         let none = Machine { gpu: None, ..m };
         assert_eq!(none.budget(r, None, None).vram, 0);
     }

@@ -335,7 +335,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-06** Planning with layers of different sizes (medium)
   - Depends on: P4-01
   - Done when: with the layer sizes of a real GSQ-RCO model, the plan is within 3% of the best found by brute force and never exceeds the VRAM budget
-- [ ] **P4-07** Check with a real model: Qwen3.8 27B GSQ-RCO IQ3_XXS-mtp, 10.4 GB (medium)
+- [x] **P4-07** Check with a real model: Qwen3.8 27B GSQ-RCO IQ3_XXS-mtp, 10.4 GB (medium)
   - Depends on: P4-03, P4-04, P4-05, P4-06
   - Done when: it agrees with llama.cpp on the same GGUF within the tolerance in `QUALITY.md`, DFlash-2, parallel requests, continued chats and JSON work, and its speed is compared with llama.cpp and today's Qwen3.8
 - [ ] **P4-08** [Gate G3] Decide the default quantization of the models in the list
