@@ -1,6 +1,7 @@
 // ggml の形式の復元。
 #include "blocks.hpp"
 #include "cpu.hpp"
+#include "gpu.hpp"
 #include "host.hpp"
 #include "igpu.hpp"
 
@@ -137,6 +138,94 @@ TEST(Formats, RamSideMatchesTheReference) {
       for (int r = 0; r < rows; ++r)
         for (int t = 0; t < T; ++t) ASSERT_EQ(out[size_t(r) * T + t], want[t][r]) << "内蔵 GPU 形式 " << uint32_t(enc) << " T=" << T;
     }
+  }
+}
+
+// NVIDIA GPU の行列積も、すべての形式で参照実装とビット単位で一致する。
+TEST(Formats, GpuMatchesTheReference) {
+  std::mt19937 rng(10);
+  std::normal_distribution<float> n(0, 1);
+  constexpr int rows = 77, cols = 1536, groups = cols / GROUP;
+  Gpu g;
+  Pool pool({0, 0});
+  std::vector<Enc> all{Enc::F16, Enc::Bf16};
+  for (const Case& c : CASES) all.push_back(c.enc);
+  for (const Enc enc : all) {
+    const auto m = Blocks::random(enc, rows, cols, rng);
+    uint8_t* const mem = g.alloc(Mat::bytes(96, cols, enc));
+    const Mat d = Mat::at(mem, 96, cols, enc);
+    // 離れた行へ分けて書いても同じになる
+    g.upload_matrix(Mat::at(m.raw().codes + Mat::bytes(64, cols, enc), rows - 64, cols, enc), d, 64, pool);
+    g.upload_matrix(Mat::at(m.raw().codes, 64, cols, enc), d, 0, pool);
+    Mat view = d;
+    view.rows = rows;
+    for (int T = 1; T <= 64; T += T < 18 ? 1 : 23) {
+      const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8), tmp = g.share<float>(1);
+      const auto q = g.share<int8_t>(size_t(cols) * T);
+      const auto sub = g.share<int>(size_t(groups) * T * 8);
+      std::vector<ref::Vec> want;
+      for (int t = 0; t < T; ++t) {
+        ref::Vec x(cols);
+        for (int i = 0; i < cols; ++i) h.host[size_t(i) * T + t] = x[i] = t % 5 == 3 && i < GROUP ? 0 : n(rng) * std::pow(10.f, float(t % 7 - 3));
+        want.push_back(m.mul(x));
+      }
+      const Act a{q.dev, sum.dev, scale.dev, sub.dev};
+      g.vec({.h = h.dev, .n = cols, .T = T}, a, tmp.dev);
+      g.matmul(view, a, T, out.dev);
+      g.sync();
+      int wrong = 0;
+      for (int r = 0; r < rows; ++r)
+        for (int t = 0; t < T; ++t) wrong += out.host[size_t(r) * T + t] != want[t][r];
+      EXPECT_EQ(wrong, 0) << "形式 " << uint32_t(enc) << " T=" << T << " " << out.host[0] << " " << want[0][0];
+      if (wrong) break;
+    }
+    g.free(mem);
+  }
+}
+
+// NVIDIA GPU の速さを形式ごとに測る。通常のテストでは動かさない。
+TEST(Formats, DISABLED_GpuThroughput) {
+  // どの形式でも、GPU の L2(32 MB)に収まらない大きさにする
+  constexpr int rows = 69632, cols = 5120, groups = cols / GROUP;
+  std::mt19937 rng(1);
+  Pool pool(physical_cores());
+  Gpu g;
+  std::printf("  形式       バイト/群   T=1    T=4    T=8    T=16 (10 億重み/秒)   T=8 の 1 重みの時間 / Q4_K\n");
+  const char* only = std::getenv("DENSIL_FORMATS");
+  double base = 0;
+  for (const auto& [name, enc] : {std::pair{"Q4_K", Enc::Q4K}, {"Int4", Enc::Int4}, {"Q3_K", Enc::Q3K}, {"Q2_K", Enc::Q2K}, {"Q5_K", Enc::Q5K}, {"Q6_K", Enc::Q6K}, {"Q8_0", Enc::Q80}, {"IQ1_S", Enc::Iq1S}, {"IQ1_M", Enc::Iq1M}, {"IQ2_XXS", Enc::Iq2Xxs}, {"IQ2_XS", Enc::Iq2Xs}, {"IQ2_S", Enc::Iq2S}, {"IQ3_XXS", Enc::Iq3Xxs}, {"IQ3_S", Enc::Iq3S}, {"IQ4_XS", Enc::Iq4Xs}, {"IQ4_NL", Enc::Iq4Nl}, {"Q2_0", Enc::Q20}, {"F16", Enc::F16}, {"BF16", Enc::Bf16}}) {
+    if (only && !std::strstr(only, name)) continue;
+    const auto part = enc == Enc::Int4 ? Blocks::random(Enc::Q4K, 512, cols, rng) : Blocks::random(enc, 512, cols, rng);
+    uint8_t* const mem = g.alloc(Mat::bytes(rows, cols, enc));
+    const Mat d = Mat::at(mem, rows, cols, enc);
+    for (int r = 0; r < rows; r += 512) g.upload_matrix(Mat::at(part.raw().codes, 512, cols, enc), d, r, pool);
+    double rate[4];
+    int at = 0;
+    for (const int T : {1, 4, 8, 16}) {
+      uint8_t* const buf = g.alloc(size_t(cols) * T + size_t(groups) * T * 40 + size_t(rows) * T * 4 + 1024);
+      std::vector<uint8_t> x(size_t(cols) * T + size_t(groups) * T * 40, 7);
+      g.upload(buf, x.data(), x.size());
+      auto* const f = reinterpret_cast<float*>(buf + size_t(cols) * T);
+      const Act a{reinterpret_cast<int8_t*>(buf), f, f + groups * T, reinterpret_cast<int*>(f + 2 * groups * T)};
+      auto* const out = reinterpret_cast<float*>(buf + size_t(cols) * T + size_t(groups) * T * 40);
+      std::vector<double> v;
+      const auto run = [&] {
+        const auto t = Clock::now();
+        for (int k = 0; k < 5; ++k) g.matmul(d, a, T, out);
+        g.sync();
+        v.push_back(5. * rows * cols / double(ns(t, Clock::now())));
+      };
+      // 最初だけ、クロックが上がるまで慣らす
+      for (const auto t = Clock::now(); !base && T == 1 && Clock::now() - t < std::chrono::seconds(2);) run();
+      v.clear();
+      for (int i = 0; i < 12; ++i) run();
+      std::sort(v.begin(), v.end());
+      rate[at++] = v[v.size() / 2];
+      g.free(buf);
+    }
+    if (enc == Enc::Q4K) base = rate[2];
+    std::printf("  %-8s   %6zu     %6.1f %6.1f %6.1f %6.1f          %5.2f\n", name, Mat::parts(enc).all(), rate[0], rate[1], rate[2], rate[3], base / rate[2]);
+    g.free(mem);
   }
 }
 

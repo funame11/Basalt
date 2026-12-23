@@ -1,8 +1,7 @@
 //! モデルが必要とする容量。作業領域の式は engine/src の確保量と対応させる。
 
 use densil_core::{
-    DraftConfig, DraftKind, Encoding, Error, LinearConfig, ModelConfig, Result, TensorKind,
-    tensor::GROUP, tr,
+    DraftConfig, DraftKind, Error, LinearConfig, ModelConfig, Result, TensorKind, tensor::GROUP, tr,
 };
 use densil_format::dnst::{Draft, Entry, Index};
 
@@ -131,12 +130,12 @@ impl Sizes {
             })
         };
         let layer = |ffn| each(ffn).max().unwrap_or(0);
-        // Q4_K の計算に使う、32 要素ごとの和
+        // 一部の形式の計算に使う、32 要素ごとの和
         let mut all = i
             .tensors
             .iter()
             .chain(draft.iter().flat_map(|d| &d.tensors));
-        let q4k = all.any(|t| t.encoding == Encoding::Q4K);
+        let uses_sums = all.any(|t| t.encoding.uses_sums());
         let sums = u64::from(widest(c)) / 32 * u64::from(MAX_BATCH) * 4;
         let table = |t: &&Entry| DraftKind::parse(&t.name).is_some_and(|k| k.0.in_ram());
         let bytes = |ram: bool| -> u64 {
@@ -165,7 +164,7 @@ impl Sizes {
             embedding: get(TensorKind::TokenEmbd, None) + bytes(true),
             draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape)),
             kv: kv_bytes(c, shape),
-            work: work_bytes(c, shape) + if q4k { sums } else { 0 },
+            work: work_bytes(c, shape) + if uses_sums { sums } else { 0 },
             state: state_bytes(c),
         }
     }

@@ -456,9 +456,10 @@ void to_gpu_layout(const Mat& src, int r0, int r1, const Mat& dst, int at) {
           continue;
         }
         const size_t s = size_t(b * 32 + r) * G + g;
-        const uint8_t *from = src.codes + s * z.all(), *codes = from, *a = from + z.codes, *m = a + z.aux;
+        uint8_t block[512];
+        const uint8_t *codes = block, *a = block + z.codes, *m = a + z.aux;
         if (src.enc == Enc::Int4) codes = src.codes + s * z.codes, a = src.aux + s * z.aux, m = src.mul + s * z.mul;
-        if (src.enc == Enc::Q4K) codes = from + 16, a = from;
+        else gpu_block(src.enc, src.codes + s * z.all(), block);
         for (int u = 0; u < units; ++u) std::memcpy(unit(u), codes + u * 16, 16);
         std::memcpy(aux, a, z.aux), std::memcpy(mul, m, z.mul);
       }

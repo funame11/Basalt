@@ -329,7 +329,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [ ] **P4-04** Integrated GPU kernels (medium)
   - Depends on: P4-03
   - Done when: results are bit-identical to the CPU, and W4 runs at 90% or more of today's Q4_K
-- [ ] **P4-05** Decoding on the GPU (large)
+- [x] **P4-05** Decoding on the GPU (large)
   - Depends on: P4-01, P4-02
   - Done when: results are bit-identical to the reference, and at T = 8 the time per weight is at most 1.3 times Q4_K in every format. Formats that miss this are recorded
 - [ ] **P4-06** Planning with layers of different sizes (medium)

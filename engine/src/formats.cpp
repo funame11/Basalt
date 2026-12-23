@@ -3,6 +3,7 @@
 #include "formats.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 
@@ -160,6 +161,40 @@ void decode(Enc enc, const uint8_t* b, Group& o) {
     case Enc::Bf16: break;
   }
   fail(DENSIL_UNSUPPORTED, "format " + std::to_string(uint32_t(enc)));
+}
+
+void gpu_block(Enc e, const uint8_t* b, uint8_t* out) {
+  const size_t all = Mat::parts(e).all();
+  const auto put = [&](size_t from, size_t n) { std::memcpy(out, b + from, n), out += n; };
+  // {d 2 バイト, 値 n バイト} が count 個続く形式
+  const auto apart = [&](size_t n, size_t count) {
+    for (size_t k = 0; k < count; ++k) put(k * (n + 2) + 2, n);
+    for (size_t k = 0; k < count; ++k) put(k * (n + 2), 2);
+  };
+  static const auto renumber = [] {
+    std::array<uint8_t, 256> to;
+    const auto one = [](int i) { return int(std::find(IQ4_OPENED, IQ4_OPENED + 16, IQ4_LEVELS[i]) - IQ4_OPENED); };
+    for (int i = 0; i < 256; ++i) to[i] = uint8_t(one(i & 15) | one(i >> 4) << 4);
+    return to;
+  }();
+  uint8_t* const start = out;
+  switch (e) {
+    case Enc::Q2K: return put(16, 64), put(0, 16), put(80, 4);
+    case Enc::Q4K:
+    case Enc::Q5K: return put(16, all - 16), put(0, 16);
+    case Enc::Q80: return apart(32, 8);
+    case Enc::Q20: return apart(16, 4);
+    case Enc::Iq1S:
+    case Enc::Iq2Xxs:
+    case Enc::Iq2Xs:
+    case Enc::Iq2S:
+    case Enc::Iq3Xxs: return apart(all - 2, 1);
+    case Enc::Iq3S: return put(2, 64), put(74, 32), put(66, 8), put(106, 4), put(0, 2);
+    case Enc::Iq4Nl: apart(16, 8); break;
+    case Enc::Iq4Xs: put(8, 128), put(0, 8); break;
+    default: return put(0, all);
+  }
+  for (int i = 0; i < 128; ++i) start[i] = renumber[start[i]];
 }
 
 void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* codes, uint8_t* aux) {

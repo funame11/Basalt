@@ -146,12 +146,12 @@ struct Mat {
   size_t bytes() const { return bytes(rows, cols, enc); }
 };
 // 計算できる形式か。
-constexpr bool known(uint32_t e) { return e == DENSIL_ENC_INT4_GROUP || e == DENSIL_ENC_Q4_K || e == DENSIL_ENC_Q6_K; }
+constexpr bool known(uint32_t e) { return Mat::parts(Enc(e)).codes && !opened(Enc(e)); }
 // CPU と内蔵 GPU が計算するときの並び。
 constexpr Enc ram_form(Enc e) { return form(e) == Form::Same ? e : Enc(uint32_t(e) | OPENED); }
-// 下限の項のために使う、活性値の和。Int4 は Act::sum、Q4K は Act::sub。
+// 下限の項や、値のずれを直すために使う、活性値の和。Int4 は Act::sum、ほかは Act::sub。
 constexpr bool uses_sum(Enc e) { return e == Enc::Int4; }
-constexpr bool uses_sub(Enc e) { return e == Enc::Q4K; }
+constexpr bool uses_sub(Enc e) { return e == Enc::Q4K || e == Enc::Q5K || e == Enc::Q20 || e == Enc::Iq1S; }
 
 // INT8 化した活性値。q は [群][トークン][256]、sum と scale は [群][トークン]。
 // 256 要素の群ごとに係数を持ち、sum には係数を掛けてある。

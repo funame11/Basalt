@@ -23,7 +23,7 @@ if(MSVC)
 endif()
 
 # テストからも内部の関数を呼べるよう、まずオブジェクトとしてまとめる。
-add_library(engine_objects OBJECT src/cpu.cpp src/engine.cpp src/formats.cpp src/gpu.cu src/host.cpp src/igpu.cpp)
+add_library(engine_objects OBJECT src/cpu.cpp src/engine.cpp src/formats.cpp src/gpu.cu src/host.cpp src/igpu.cpp src/matmul.cu src/matmul_iq.cu)
 target_include_directories(engine_objects PUBLIC include src)
 target_compile_definitions(engine_objects PRIVATE CL_TARGET_OPENCL_VERSION=300 PUBLIC DENSIL_BUILDING_ENGINE)
 # 積和への自動の縮約を止め、計算の順序と丸めを固定する(docs/NUMERICS.md)。

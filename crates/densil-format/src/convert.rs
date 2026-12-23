@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 
-/// 新しく量子化するときの形式。4 bit と 6 bit の GGUF は、元の精度のまま扱う。
+/// 新しく量子化するときの形式。量子化された GGUF は、元の精度のまま扱う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quant {
     pub matrix: Encoding,
@@ -314,13 +314,14 @@ fn sources<'a, B: AsRef<[u8]>>(
     Ok(v)
 }
 
-/// 書く形式。計算できる形式の行列は、元のまま。
+/// 書く形式。量子化された行列は、元のまま。量子化されていない行列だけを、`q` の形式にする。
 fn target(c: &ModelConfig, kind: TensorKind, from: Encoding, q: Quant) -> Encoding {
     use TensorKind::*;
     match kind {
         _ if c.shape(kind).0 == 1 || kind == LinearConv => Encoding::F32,
-        _ if from.computable() => from,
+        _ if from.is_quantized() => from,
         // 係数だけを決める小さな行列は、精度を優先する
+        LinearCtl if from != Encoding::F32 => from,
         LinearCtl => Encoding::Q6K,
         Output => q.output,
         _ => q.matrix,
