@@ -233,9 +233,12 @@ const SPARE_STREAMS: usize = 12;
 const SAVED_STATES: u64 = 8;
 
 /// 計画を立てる。ドラフターが入らなければ外して計算し直す。
+///
+/// ドラフターのために Attention の一部を毎回送ることになっても、外さない。どちらが速いかは、
+/// 1 ステップに進む数が分かる側で比べる。
 pub fn plan(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
     let first = solve(s, b, r, cal);
-    if !r.draft || matches!(&first, Ok(p) if p.region != Region::LowVram) {
+    if !r.draft || first.is_ok() {
         return first;
     }
     let mut p = solve(s, b, Request { draft: false, ..r }, cal)?;
@@ -394,8 +397,17 @@ fn solve(s: &Sizes, b: Budget, r: Request, cal: &Calibration) -> Result<Plan> {
                 .reduce(faster),
         }
     };
+    // 送る Attention が固定メモリの上限に収まるだけ、常駐させなければならない
     let none = candidate(0).ok_or_else(|| {
-        Error::invalid(pick("the pinned memory limit, or the cost model's coefficients (attention cannot go in RAM)", "固定メモリの上限か、コストモデルの係数(Attention を RAM に置けません)"))
+        let sent = (r.pinned_limit / s.attn_layer.max(1)).min(u64::from(n));
+        Error::Shortage(vec![Shortage {
+            what: pick(
+                "VRAM (the KV cache, working memory, output head and most of the attention weights)",
+                "VRAM(KV キャッシュ、作業領域、出力ヘッド、Attention の大部分)",
+            ),
+            required: base + (RING_SLOTS + u64::from(n) - sent) * s.attn_layer,
+            available: b.vram,
+        }])
     })?;
     let mut best = match r.streamed {
         Some(k) => candidate(k.min(n)).ok_or_else(|| {
@@ -698,9 +710,12 @@ mod tests {
         };
         let p = run(budget(7 * GB, 20 * GB), r).unwrap();
         assert!(p.draft && p.notes.is_empty());
+        // Attention の一部を送れば載るときは、外さない
         let p = run(budget(4 * GB, 20 * GB), r).unwrap();
+        assert!(p.draft && p.notes.is_empty() && p.attn_in_ram() > 0);
+        assert_eq!(p.region, Region::LowVram);
+        let p = run(budget(2 * GB, 20 * GB), r).unwrap();
         assert!(!p.draft && p.notes[0].contains("drafter"));
-        assert_eq!(p.region, Region::Offload);
     }
 
     #[test]
@@ -918,8 +933,7 @@ mod tests {
                     let again = plan(&s, b, r, &cal);
                     prop_assert!(!matches!(&again, Err(Error::Shortage(l)) if l[0].what == x.what), "{:?}", again);
                 }
-                // Attention だけで固定メモリの上限を超える場合もある
-                Err(Error::Invalid(_)) => prop_assert!(streamed.is_some() || u64::from(n) * s.attn_layer > r.pinned_limit),
+                Err(Error::Invalid(_)) => prop_assert!(streamed.is_some()),
                 Err(e) => prop_assert!(false, "{}", e),
             }
         }

@@ -137,6 +137,19 @@ On 2026-12-24, the effect of the official MTP, published as a separate file (`mt
 
 Rows without MTP advance more than one token per step because n-gram candidates from repeated text are still used.
 
+### Gemma 4 31B Q4_K_M
+
+Measured on 2026-12-25 with 4 prompts and 64 output tokens, one run each. GPU at 53 °C partway through.
+
+| Requests | MTP | Speed per request | Total including input | Tokens advanced per step | Step |
+|---|---|---|---|---|---|
+| 1 | No | 3.4 | 3.2 | 1.02 | 324 ms |
+| 1 | Yes | **12.1** | 9.3 | 4.65 | 477 ms |
+| 2 | No | 3.3 | 5.8 | 1.02 | 351 ms |
+
+- Not even the attention weights fit in 8 GB of VRAM, so some are sent at every step. Densil used to leave out the drafter whenever this happened. Advancing more tokens per step with MTP outweighs the extra transfer, so the choice now depends on predicted speed.
+- With 2 requests, MTP does not fit in VRAM. With 4, about 2.4 GB of VRAM is missing and the model does not start.
+
 ## Muse Glimmer 1.5 30B
 
 Measured on 2026-12-22 against llama.cpp b13525. The files are listed in [ASSETS.md](../bench/ASSETS.md) and the settings in `bench/llama_config.json`.

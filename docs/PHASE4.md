@@ -443,13 +443,13 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
   - Depends on: P4-25
   - Done when: the owner has seen the changes needed and the drafters available, and decided
   - Decision: support only the 12B and 31B sizes of Gemma 4. Gemma 3, E2B, E4B and the 26B MoE are out of scope
-- [ ] **P4-30** Support Gemma 4 12B and 31B (large)
+- [x] **P4-30** Support Gemma 4 12B and 31B (large)
   - Depends on: P4-28
   - Done when: they match the reference implementation, the real 12B and 31B models pass P4-12, and the official MTP can draft without changing the output
 
 ### 4f. Finishing
 
-- [ ] **P4-29** Update the documentation (medium)
+- [x] **P4-29** Update the documentation (medium)
   - Depends on: P4-11, P4-24, P4-26, P4-30
   - Done when: `MODELS.md` in English and Japanese lists verified and unverified models and explains how to choose a quantization, and `DESIGN.md`, `ABI.md` and `FORMAT.md` match the code
 

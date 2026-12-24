@@ -313,6 +313,7 @@ The 12B and 31B sizes are supported. The other sizes (E2B, E4B and the 26B MoE) 
 - **Attention sizes depend on the kind of layer.** One layer in six is global, with heads twice the size of those in local layers and fewer KV heads. Each kind already has its own area of KV blocks, so allocation works as before.
 - **The activation function is GELU.** To get the same result on the CPU and the GPU, it is computed from the same approximation of the exponential as SwiGLU (`NUMERICS.md`).
 - **The official MTP reads the main model's KV.** It has none of its own, so it needs only about 0.5 GB of VRAM for 12B. Drafting also needs the features of the main model's last token. One set is kept per KV block and written together with the KV. A new request always computes at least one token before drafting, even when it reuses a prefix, so the features are always the right ones.
+- **A drafter can be used even when attention weights are sent at every step.** The attention weights of 31B do not all fit in 8 GB of VRAM. Loading a drafter means sending more, but advancing more tokens per step can outweigh that. The predicted speed decides.
 
 ## 7. Settled decisions
 

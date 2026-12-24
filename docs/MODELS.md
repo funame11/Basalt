@@ -76,7 +76,7 @@ The weights are neither copied nor quantized again. The one exception is a GGUF 
 | Granite 4.1 | Supported. Tested with Granite 4.1 8B |
 | OLMo 3 | Supported. Tested with OLMo 3 7B |
 | GLM-4 32B | Supported. Tested with GLM-4 32B 0414 |
-| Gemma 4 12B, 31B | Supported. Tested with 12B. The official MTP makes it faster. Image and audio input are not supported |
+| Gemma 4 12B, 31B | Supported. Both sizes have been tested. The official MTP makes them faster. With 8 GB of VRAM, 31B runs at most 2 requests at once, and MTP only with 1. Image and audio input are not supported |
 | Seed-OSS, EXAONE 4 | Expected to run, but **not tested with real models.** Only the tokenizers have been checked against llama.cpp |
 | Other Llama-family models | Run, but **not tested with real models.** No drafter is available |
 | Gemma 3, Gemma 4 E2B, E4B and 26B | Not supported |

@@ -220,6 +220,21 @@ On 2026-12-24, `check.py --chat --stride 1` was run on the Q4_K_M file from `uns
 - The INT8 KV cache was ruled out as a cause along the way. Keeping the global layers' KV in f16 only moved the mean KL from 0.0150 to 0.0145, so it stays INT8.
 - All 8 outputs were identical with and without the official MTP, with different numbers of requests at once, while moving layers, and when sharing a prefix (`check`). Constrained output (`grammar`) and the API checks (`api_check.py`) also passed.
 
+## Gemma 4 31B Q4_K_M
+
+On 2026-12-25, the Q4_K_M file from `unsloth/gemma-4-31B-it-GGUF` was checked in the same way as 12B (`--chat --stride 1`). It covers 7 sequences and 4,870 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 40,862 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0078 | 0.0062 | 0.0093 or less | Pass |
+| KL divergence, median | 0.0001 | 0.0001 | 0.0002 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.093 | 0.087 | 0.130 or less | Pass |
+| Most likely token matches | 97.7% | 98.0% | 96.0% or more | Pass |
+| Difference in negative log-likelihood | 0.0040 | 0.0022 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0030 | 0.0060 | 0.0090 or less | Pass |
+
+All 8 outputs were identical with and without the official MTP, with n-gram candidates, when sharing a prefix and after cancelling (`check`). The attention weights of 22 layers were in RAM and sent to the GPU at every step. VRAM is short for this model, so this was checked with one request at a time only.
+
 ## Q4_0, MXFP4 and NVFP4
 
 Measured on 2026-12-24. These formats store one weight coefficient per 32 or 64 elements. **Only Q4_0 stayed within the tolerance; MXFP4 and NVFP4 did not.**
