@@ -73,7 +73,7 @@ The weights are neither copied nor quantized again. The one exception is a GGUF 
 | Other Llama-family models | Run, but **not tested with real models.** No drafter is available |
 | MoE, image or audio input | Not supported |
 
-The supported quantizations are IQ1_S to IQ4_XS, Q2_K to Q6_K, Q2_0 and Q8_0. Files that use a different format for each matrix, such as `imatrix` and GSQ-RCO files, work as they are.
+The supported quantizations are IQ1_S to IQ4_XS, IQ4_NL, Q2_K to Q6_K, Q2_0, Q8_0, NVFP4, MXFP4, Q4_0, Q4_1, Q5_0 and Q5_1. Q4_1 and Q5_1 are slower for layers kept in RAM. Files that use a different format for each matrix, such as `imatrix` and GSQ-RCO files, work as they are.
 
 `--draft` takes one of these:
 
