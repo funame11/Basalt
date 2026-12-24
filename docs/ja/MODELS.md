@@ -79,7 +79,7 @@ densil launch hf:<所有者>/<名前>                       # Hugging Face か�
 | ほかの Llama 系 | 動きますが、**実物では未検証です。** 専用のドラフターはありません |
 | MoE、画像や音声の入力 | 対応していません |
 
-使える量子化は、IQ1_S〜IQ4_XS、IQ4_NL、Q2_K〜Q6_K、Q2_0、Q8_0、NVFP4、MXFP4、Q4_0、Q4_1、Q5_0、Q5_1 です。Q4_1 と Q5_1 は、RAM に置いた層の計算が遅めです。`imatrix` や GSQ-RCO のように、行列ごとに形式が違うものも、そのまま使えます。
+使える量子化は、IQ1_S〜IQ4_XS、IQ4_NL、Q2_K〜Q6_K、Q2_0、Q8_0、NVFP4、MXFP4、Q4_0、Q4_1、Q5_0、Q5_1 です。Q4_1 と Q5_1 は、RAM に置いた層の計算が遅めです。MXFP4 と NVFP4 は動きますが、llama.cpp との差が[許容差を少し超えています](QUALITY.md#q4_0mxfp4nvfp4)。選べるなら、同じくらいの大きさの Q4_K_M か IQ4_XS をおすすめします。倍率(`.scale`)のない NVFP4 のファイルは、llama.cpp と同じく断ります。`imatrix` や GSQ-RCO のように、行列ごとに形式が違うものも、そのまま使えます。
 
 `--draft` には、次のどちらかを指定します。
 
