@@ -505,6 +505,11 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-25 and P4-26 done.** The architectures of Qwen2.5, Ministral 3, Granite 4.1, GLM-4, OLMo 3, Seed-OSS and EXAONE 4 are supported. The engine ABI is now 8 and `.dnst` is at version 3 (versions 1 and 2 are still read).
+
+  - In the tests against the reference implementation, every architecture stays about as close as the reference does to itself with rounding noise added. Output is bit-identical wherever layers are placed and however tokens are batched. Seed-OSS computes the same way as Qwen2.5, so the same test covers it.
+  - Five real models were downloaded, and all of them pass the P4-12 check ([QUALITY.md](QUALITY.md)). For Seed-OSS 36B and EXAONE 4 32B only the tokenizers were checked, so they are shown as "not verified".
+  - Qwen2.5 failed at first. Biases on K and V make a few elements large, and the INT8 KV cache then lost precision on the others. Models with biases on Q, K and V now keep the KV cache in f16, which lowered the mean KL divergence from 0.0086 to 0.0041. Their KV cache takes about twice the VRAM.
 - 2026-12-24 **P4-20 and P4-21 done.** On the first start Densil measures the PC with a synthetic model, and predicts step times without calibrating per model. `--no-measure` skips it and `doctor --measure` repeats it.
   - Measuring takes 28.0–28.3 seconds (3 runs with 45 seconds of rest between them). Compared through the predictions for 4 models at T = 1, 8, 16 and 64, the 3 runs differ by at most 4.5%. Without rest, heat shifts them by 5–12%.
   - Prediction error (from the same 3 runs; actual times are medians of 9 steps on AC power). All are within the required 15%, but GSQ-RCO at T = 16 has little to spare: transfers and computation are almost exactly balanced there, and the prediction comes out short.
