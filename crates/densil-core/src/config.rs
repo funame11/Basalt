@@ -10,12 +10,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LayerConfig {
     /// 直近何トークンまで見るか。`None` は全体を見るグローバル層。
+    /// [`Self::WHOLE`] は、全体を見るが、KV をローカル層と同じ f16 で持つ層。
     pub window: Option<u32>,
     /// RoPE の基数。`None` は位置の回転をしない層。
     pub rope_theta: Option<f32>,
     /// KV の代わりに、大きさの決まった状態を持つ線形 Attention の層。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linear: bool,
+}
+
+impl LayerConfig {
+    /// どの長さの文章よりも広い範囲。
+    pub const WHOLE: u32 = 1 << 30;
 }
 
 /// 線形 Attention(Gated DeltaNet)の寸法。ヘッドの次元は 128 で、Q と K のヘッドは、V のヘッドが
@@ -379,8 +385,10 @@ impl ModelConfig {
         } else {
             let turns =
                 arch != "granite" || m.bool_opt(&k("rope.scaling.finetuned"))? != Some(false);
+            // Q、K、V のバイアスがあると、K や V の一部の要素だけが大きくなる。1 つの係数を分け合う
+            // INT8 の KV では、残りの要素の精度が落ちるので、f16 で持つ(docs/QUALITY.md)
             let global = LayerConfig {
-                window: None,
+                window: structure.qkv_bias.then_some(LayerConfig::WHOLE),
                 rope_theta: turns.then_some(theta),
                 linear: false,
             };
@@ -1024,6 +1032,8 @@ pub(crate) mod tests {
         let q = other("qwen2", &[]).unwrap();
         assert!(q.has(AttnVBias, Some(0)) && !c.has(AttnVBias, Some(0)));
         assert_eq!(q.shape(AttnVBias), (1, 1024));
+        assert_eq!(q.layers[0].window, Some(LayerConfig::WHOLE));
+        assert_eq!(q.layers[0].rope_theta, Some(1e6));
     }
 
     /// Qwen3.8-27B の GGUF と同じ設定。
