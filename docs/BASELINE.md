@@ -38,6 +38,33 @@ Measured on 2026-12-24 under the same conditions (context of 2,048, 96 output to
 - With one request, DFlash-2 is 11% faster. With four, MTP uses less VRAM and gives a 9% higher total.
 - All 12 runs gave the same output, whatever the drafter and the number of requests.
 
+### Speed with automatic settings
+
+On 2026-12-24 the settings Densil chose were compared with settings chosen by hand (context of 2,048, 96 output tokens). Values are the total including input processing, in tok/s. The same settings can vary by 10–15% because of heat and other effects.
+
+| Model | Condition | Automatic (what it chose) | Best by hand | Ratio |
+|---|---|---|---|---|
+| Qwen3.8 27B IQ3_S | 1 request | 17.35 (DFlash-2, 3 runs) | 17.34 (16 threads, 3 runs) | 100% |
+| Qwen3.8 27B IQ3_S | 4 requests | 27.09 (MTP, 1 run) | 27.53 (MTP set by hand, 1 run) | 98% |
+| Qwen3.8 27B IQ3_S | 8 requests | 27.99 (MTP, 3 runs) | 28.39 (MTP set by hand, 1 run) | 99% |
+| Muse Glimmer 30B | 4 requests | 15.36 (DFlash-2, 3 runs) | 15.31 (none, 3 runs) | 100% |
+| Muse Glimmer 30B | 8 requests | 21.37 (none, 1 run) | 18.70 (none set by hand, 1 run) | 114% |
+
+With this PC limited to resemble weaker ones:
+
+| Model | Condition | Automatic (what it chose) | Best by hand | Ratio |
+|---|---|---|---|---|
+| Qwen3.8 27B IQ3_S | 1 request, 6 GB of VRAM | 15.76 (DFlash-2, 1 run) | 15.65 (DFlash-2 set by hand, 1 run) | 101% |
+| Qwen3.8 27B IQ3_S | 4 requests, 5 GB of VRAM, no integrated GPU | 13.08 (none, 2 runs) | 13.11 (DFlash-2 set by hand, 2 runs) | 100% |
+| Muse Glimmer 30B | 1 request, 6.5 GB of VRAM, 4 threads | 9.96 (DFlash-2, 1 run) | 9.93 (DFlash-2 set by hand, 1 run) | 100% |
+| Qwen3.8 27B IQ3_S | 8 requests, 4 threads, no integrated GPU | 16.86 (none, 4 runs) | 17.42 (none set by hand, 3 runs) | 97% |
+| Qwen3 14B | 1 request, 4 GB of VRAM | 9.49 (none, 1 run) | 9.40 (none set by hand, 1 run) | 101% |
+
+- Every condition reached at least 95%. With 4 threads, Densil first chose MTP and reached 91%. Two predictions were corrected: the CPU's speed when a thread count is set, and how far one candidate token advances. The table shows the values after that.
+- Rows above 100% are variation between identical settings.
+- In 134 runs, the output for the same question was identical under every setting.
+- When speeds learned in the previous run are carried over, the error in predicting the first 20 steps became smaller in all 10 pairs across 4 models (8.1% → 5.1% on average).
+
 ## Qwen3.8 27B GSQ-RCO IQ3_XXS
 
 Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use the same GGUF for the main model, with every weight unchanged. The GPU peaked at 55–65 °C.
@@ -131,7 +158,7 @@ On 2026-12-24, only the conditions with speculation and 1 or 4 requests were mea
 ### Where Densil loses
 
 - **TTFT with several requests.** With 4 and 8 requests it is 0.8–6.8 seconds slower than llama.cpp. Densil reads at most 64 input tokens per step and also keeps the gap between tokens of running requests under 600 ms. These are probably the main causes, but they have not been measured separately.
-- **Speculation makes 8 requests slower.** The drafter takes the VRAM of about 8 FFN layers, while each request gets few candidates and advances only 1.38 tokens per step. For 8 requests at once, `--no-draft` is better.
+- **Speculation makes 8 requests slower.** The drafter takes the VRAM of about 8 FFN layers, while each request gets few candidates and advances only 1.38 tokens per step. Densil now chooses by predicted speed and drops the drafter in this case ([measurements](#speed-with-automatic-settings)).
 
 ### When everything fits in VRAM
 

@@ -505,6 +505,7 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-22, P4-23 and P4-24 done.** The drafter, the integrated GPU and the placement of weights are chosen from predicted speeds. On two real models and in five conditions that limit this PC, the result was at least 95% of the best manual settings ([measurements](BASELINE.md#speed-with-automatic-settings)). On virtual PCs it was within 4.8% of an exhaustive search. Speeds learned while running are carried over to the next start, except on battery or when memory is short. `doctor --report` writes the measurements without personal information.
 - 2026-12-24 **P4-27 does not meet its criterion yet.** Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 and NVFP4 now run. In the quality test, even with the tolerance taken from the same model in Q4_K_M (agreed with the user), only Q4_0 passes; MXFP4 exceeds it in 1 of 6 measures and NVFP4 in 3. The cause is not how the weights are read, but activation rounding and the INT8 KV cache ([details](QUALITY.md#q4_0-mxfp4-and-nvfp4)). GGUF files whose tensor positions break the format, and NVFP4 files without weight scales, are now refused.
 - 2026-12-24 **P4-25 and P4-26 done.** The architectures of Qwen2.5, Ministral 3, Granite 4.1, GLM-4, OLMo 3, Seed-OSS and EXAONE 4 are supported. The engine ABI is now 8 and `.dnst` is at version 3 (versions 1 and 2 are still read).
 

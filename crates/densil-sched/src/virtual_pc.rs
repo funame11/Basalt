@@ -113,6 +113,7 @@ fn draft(i: &Index, config: DraftConfig) -> Draft {
                     len,
                     blake3: String::new(),
                 },
+                factor: None,
                 from: Vec::new(),
             });
         }

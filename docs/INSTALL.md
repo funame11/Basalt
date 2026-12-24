@@ -69,6 +69,7 @@ The first time it starts, Densil spends about 30 seconds measuring your PC so it
 - To start without measuring, add `--no-measure`. Densil then starts from standard values and adjusts while it runs.
 - To measure again, run `densil doctor --measure` while nothing else heavy is going on.
 - Densil uses these speeds to decide where to place the weights, which drafter to use and whether to use the integrated GPU. Options such as `--drafter`, `--no-draft` and `--no-igpu` override it. None of these settings changes the model's replies.
+- If you set the number of threads with `--threads`, Densil measures once more with that number.
 - What Densil learns about the speed while running is saved for each model and used at the next start.
 - `densil doctor --report report.json` writes the PC's hardware and measured speeds to a file. It contains no names, file locations or serial numbers, so you can attach it to a bug report.
 
