@@ -267,6 +267,23 @@ impl Repo {
     }
 }
 
+impl Repo {
+    /// 候補を作る小型モデルとして使うファイル。小さいので、量子化は選ばせずに Q4_K_M にする。
+    pub fn small(&self) -> Result<Source<'_>> {
+        let all = self.models()?;
+        let usual = |s: &&Source| s.file.to_ascii_uppercase().contains("Q4_K_M");
+        match (all.iter().find(usual), &all[..]) {
+            (Some(s), _) | (None, [s]) => Ok(*s),
+            _ => Err(Error::invalid(tr!(
+                "{} has several files. Add a file name to choose one, for example hf:{0}/{}",
+                "{} にはファイルが複数あります。hf:{0}/{} のように、ファイル名も付けてください",
+                self.id,
+                all[0].file
+            ))),
+        }
+    }
+}
+
 /// curl の出力。`parts` は、続けて読む範囲ごとの引数。
 fn curl(url: &str, parts: &[Vec<String>], limit: u64) -> Result<Vec<u8>> {
     let mut c = Command::new("curl");

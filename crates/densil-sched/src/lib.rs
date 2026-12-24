@@ -5,6 +5,7 @@ pub mod kv;
 pub mod pressure;
 pub mod runtime;
 pub mod sched;
+pub mod small;
 pub mod spec;
 pub mod timing;
 pub mod tuner;

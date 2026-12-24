@@ -505,6 +505,13 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-18 done.** A small model with the same vocabulary can now draft (`launch --draft`, and `--draft-model` for `run` and others). Qwen3 14B with 0.6B runs at 26.2 tok/s with one request, 1.8 times the 14.7 without speculation, and above the 23 tok/s set at G4 (`BASELINE.md`).
+
+  - It runs in a second instance of the compute engine, so the C ABI is unchanged. Candidates are picked from the small model's logits.
+  - Output matched the run without speculation while varying the number of requests and the temperature, moving layers, sharing prefixes and cancelling. Tests with the mock engine also cover small models that carry state or have a shorter context.
+  - A model whose vocabulary has a different size, or where the same number means a different token, is refused before starting.
+  - The KV cache of the small model takes about 0.5 GB even for 0.6B (8,192 tokens), as much as its weights. There is room to reduce this.
+- 2026-12-24 **P4-17 (G4) and P4-04 done.** The owner decided to build small models only, leave out EAGLE-3, and accept Q2_K on the integrated GPU (85% at T = 1) as a limit.
 - 2026-12-24 **P4-17 is measured and waits for a decision.** With Qwen3 14B and 4 candidates, a small model (Qwen3 0.6B) advances 2.78 tokens per step, and EAGLE-3 advances 2.18. After allowing for the VRAM they use, the estimates for Densil are 23 and 19–20 tok/s, against 14.1 tok/s without speculation (`PHASE4.md` 5.3).
 
   - The speed estimate shown before starting is far off for small models: it says about 18 tok/s for Qwen3 0.6B, whose steps take 5 ms. P4-21 will fix this.

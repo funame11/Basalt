@@ -2,6 +2,7 @@
 
 use crate::pressure::{Level, Memory, Pressure};
 use crate::sched::{Config, Event, Request, Scheduler, Summary};
+use crate::small::Small;
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use densil_core::{Drafter, Error, ModelConfig, Result, pick, tr};
@@ -10,12 +11,12 @@ use densil_engine::{
     Token,
 };
 use densil_format::dnst::{Dnst, Draft, Index};
-use densil_plan::layout::MAX_BATCH;
+use densil_plan::layout::{KV_BLOCK, MAX_BATCH};
 use densil_plan::{Calibration, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, plan};
 use densil_text::chat::ChatTemplate;
 use densil_text::tokenizer::Tokenizer;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ pub struct Options {
     pub draft: bool,
     /// 使うドラフターの種類。`None` なら自動。
     pub drafter: Option<Drafter>,
+    /// 候補を作る小型モデルの `.dnst`。指定すると、モデルに付いているドラフターの代わりに使う。
+    pub small: Option<PathBuf>,
     /// 担当とメモリの使い方を、実行中に見直す。
     pub adapt: bool,
 }
@@ -53,6 +56,7 @@ impl Default for Options {
             threads: 0,
             draft: true,
             drafter: None,
+            small: None,
             adapt: true,
         }
     }
@@ -71,12 +75,15 @@ pub struct Forecast {
     pub plan: Plan,
     /// 使うドラフター。
     pub drafter: Option<Drafter>,
+    /// 使う小型モデルの、同時に扱う量と VRAM の大きさ。
+    small: Option<(Shape, u64)>,
     options: Options,
 }
 
 /// 起動の前に分かること。ここまでは GPU で何も確保しない。
 pub struct Prepared {
     pub file: Dnst,
+    small: Option<Dnst>,
     pub forecast: Forecast,
 }
 
@@ -88,7 +95,13 @@ impl std::ops::Deref for Prepared {
 }
 
 impl Forecast {
-    pub fn new(machine: Machine, index: &Index, o: &Options) -> Result<Self> {
+    /// `small` は、候補を作る小型モデル。`o.small` は見ない。
+    pub fn new(
+        machine: Machine,
+        index: &Index,
+        small: Option<&Index>,
+        o: &Options,
+    ) -> Result<Self> {
         if machine.gpu.is_none() {
             return Err(Error::unsupported(pick(
                 "no NVIDIA GPU was found",
@@ -103,7 +116,11 @@ impl Forecast {
         // 使えないドラフターは外して、投機なしで続ける
         let mut notes = Vec::new();
         let kind = |d: &&Draft| o.drafter.is_none_or(|k| k == d.config.kind);
-        let mut found = index.drafters().filter(|_| o.draft).filter(kind);
+        let small = small.filter(|_| o.draft);
+        let mut found = index
+            .drafters()
+            .filter(|_| o.draft && small.is_none())
+            .filter(kind);
         let draft = found.find(|d| match d.check(model) {
             Ok(()) => true,
             Err(e) => {
@@ -114,7 +131,7 @@ impl Forecast {
                 false
             }
         });
-        if o.draft && draft.is_none() && notes.is_empty() {
+        if o.draft && draft.is_none() && small.is_none() && notes.is_empty() {
             notes.push(
                 pick(
                     "This model has no drafter, so it runs without one",
@@ -125,25 +142,48 @@ impl Forecast {
         }
         let config = draft.map(|d| &d.config);
         let shape = Shape::new(model, config, context, o.parallel, o.kv_tokens)?;
-        let sizes = Sizes::new(index, draft, shape);
+        let mut sizes = Sizes::new(index, draft, shape);
+        let extra = match small {
+            Some(s) => {
+                check_small(&s.model, model)?;
+                let context = context.min(s.model.context);
+                let kv = shape.global_blocks * KV_BLOCK;
+                let shape = Shape::new(&s.model, None, context, o.parallel, kv)?;
+                let own = Sizes::new(s, None, shape);
+                sizes.draft = own.all_in_vram();
+                sizes.embedding += own.embedding;
+                Some((shape, sizes.draft))
+            }
+            None => None,
+        };
         let saved = Calibration::path(&name(model, &sizes))
             .and_then(|p| Calibration::load(&p, &key(&machine, o, model, &sizes)));
         let calibrated = saved.is_some();
         let calibration = saved.unwrap_or_default();
         let budget = machine.budget(Reserve::default(), o.vram_limit, o.ram_limit);
-        let each = if draft.is_some() { 8 } else { 1 };
+        let drafts = draft.is_some() || extra.is_some();
+        let each = if drafts { 8 } else { 1 };
         // 投機ありの単一は 8 前後、相乗りでは合計 16 前後になる(docs/DESIGN.md 6.4、6.5)
         let tokens = f64::from((each * o.parallel).min(16));
         let request = densil_plan::Request {
             tokens,
             // 入力と出力が同じ長さで、投機ありなら 1 ステップに 3 トークンほど進むと見込む
-            prefill: if draft.is_some() { 3.0 } else { 1.0 } / 64.0,
-            draft: draft.is_some(),
+            prefill: if drafts { 3.0 } else { 1.0 } / 64.0,
+            draft: drafts,
             streamed: o.streamed,
             ..Default::default()
         };
         let mut plan = plan(&sizes, budget, request, &calibration)?;
         plan.notes.splice(0..0, notes);
+        if extra.is_some() && !plan.draft {
+            let mut p = Self::new(machine, index, None, o)?;
+            let m = pick(
+                "The small model for drafting does not fit in VRAM, so it is not used",
+                "候補を作る小型モデルは、VRAM に載らないため使いません",
+            );
+            p.plan.notes.insert(0, m.into());
+            return Ok(p);
+        }
         // 外したドラフターの分は、KV と作業領域も小さくする
         if let Some(d) = draft.filter(|_| !plan.draft) {
             // DFlash-2 が載らなくても、ずっと小さい MTP なら載ることがある
@@ -155,7 +195,7 @@ impl Forecast {
                 ..o.clone()
             };
             let notes = plan.notes;
-            let mut p = Self::new(machine, index, &o)?;
+            let mut p = Self::new(machine, index, None, &o)?;
             p.plan.notes = match p.drafter {
                 None => notes,
                 Some(_) => vec![
@@ -176,6 +216,7 @@ impl Forecast {
             calibrated,
             tokens,
             drafter: draft.filter(|_| plan.draft).map(|d| d.config.kind),
+            small: extra,
             plan,
             options: o.clone(),
         })
@@ -187,6 +228,7 @@ impl Forecast {
         let (gain, more) = match self.drafter {
             Some(Drafter::Dflash2) => (4.0, 0.015),
             Some(Drafter::Mtp) => (3.5, 0.03),
+            None if self.small.is_some() => (2.8, 0.02),
             None => (1.0, 0.0),
         };
         gain / (self.plan.predicted.step_s + more)
@@ -200,8 +242,18 @@ impl Prepared {
 
     pub fn on(machine: Machine, path: &Path, o: &Options) -> Result<Self> {
         let file = Dnst::open(path)?;
-        let forecast = Forecast::new(machine, &file.index, o)?;
-        Ok(Self { file, forecast })
+        let path = o.small.as_ref().filter(|_| o.draft);
+        let small = path.map(|p| Dnst::open(p)).transpose()?;
+        if let Some(s) = &small {
+            same_vocab(&file, s)?;
+        }
+        let index = small.as_ref().map(|s| &s.index);
+        let forecast = Forecast::new(machine, &file.index, index, o)?;
+        Ok(Self {
+            file,
+            small: small.filter(|_| forecast.small.is_some()),
+            forecast,
+        })
     }
 
     /// 読み込む重みのバイト数。
@@ -209,7 +261,36 @@ impl Prepared {
         let i = &self.file.index;
         let draft = i.drafters().filter(|d| Some(d.config.kind) == self.drafter);
         let all = i.tensors.iter().chain(draft.flat_map(|d| &d.tensors));
-        all.map(|t| t.blob.len).sum()
+        let small = self.small.iter().flat_map(|s| &s.index.tensors);
+        all.chain(small).map(|t| t.blob.len).sum()
+    }
+
+    /// 小型モデルを、すべて VRAM に読み込む。
+    fn start_small(&self, progress: &mut dyn FnMut(u64)) -> Result<Option<Small>> {
+        let Some((file, (s, vram))) = self.small.as_ref().zip(self.forecast.small) else {
+            return Ok(None);
+        };
+        let n = file.index.model.layers.len();
+        let native = NativeConfig {
+            context: s.context,
+            max_batch: MAX_BATCH.min(s.context),
+            max_picks: s.picks,
+            max_seqs: s.sequences,
+            global_blocks: s.global_blocks,
+            local_blocks: s.local_blocks,
+            threads: 1,
+            igpu: false,
+            vram_budget: vram,
+            pinned_budget: 0,
+            places: vec![Place::Resident as u32; n],
+            copies: vec![1 << Place::Resident as u32; n],
+            attn_streamed: vec![false; n],
+            draft: None,
+            states: s.sequences,
+            saved_states: 0,
+        };
+        let engine = Native::load(file, &native, progress)?;
+        Ok(Some(Small::new(Box::new(engine))))
     }
 
     fn tuner(&self) -> Tuner {
@@ -251,6 +332,7 @@ impl Prepared {
             states: s.sequences,
             saved_states: p.saved_states,
         };
+        let small = self.start_small(progress)?;
         let engine = Native::load(&self.file, &native, progress)?;
         let config = Config {
             max_active: s.sequences as usize,
@@ -260,6 +342,7 @@ impl Prepared {
         let times = StepTimes::new(tuner.predict(MAX_BATCH), 0.02);
         let mut sched = Scheduler::new(&engine, config, times);
         sched.tuner = Some(tuner);
+        sched.small = small;
         let now = Instant::now();
         Ok(Runtime {
             pcie_peak: engine.info()?.pcie_peak,
@@ -279,6 +362,41 @@ impl Prepared {
             chat,
             prepared: self,
         })
+    }
+}
+
+fn not_a_pair(why: &str) -> Error {
+    Error::unsupported(tr!(
+        "the small model cannot draft for this model ({why}). Choose one from the same family",
+        "この小型モデルでは、候補を作れません({why})。同じ系列のモデルを選んでください"
+    ))
+}
+
+/// 小型モデルが、本体の候補を作れる形か。
+fn check_small(small: &ModelConfig, main: &ModelConfig) -> Result<()> {
+    match (small.vocab, main.vocab) {
+        (a, b) if a == b => Ok(()),
+        (a, b) => Err(not_a_pair(&tr!(
+            "its vocabulary has {a} tokens instead of {b}",
+            "語彙の大きさが {a} で、本体の {b} と違います"
+        ))),
+    }
+}
+
+/// 番号が同じトークンを表すことを確かめる。違うモデルの候補は、当たらないうえに誤って見える。
+fn same_vocab(main: &Dnst, small: &Dnst) -> Result<()> {
+    check_small(&small.index.model, &main.index.model)?;
+    let (a, b) = (main.tokenizer()?, small.tokenizer()?);
+    if a.tokens == b.tokens && a.hf_json == b.hf_json {
+        return Ok(());
+    }
+    let (a, b) = (Tokenizer::new(&a)?, Tokenizer::new(&b)?);
+    match a.agrees(&b, main.index.model.vocab as usize) {
+        true => Ok(()),
+        false => Err(not_a_pair(pick(
+            "its vocabulary is different",
+            "語彙が違います",
+        ))),
     }
 }
 
@@ -335,7 +453,9 @@ pub struct Timing {
 
 impl Runtime {
     pub fn engine_stats(&self) -> Result<Stats> {
-        self.engine.stats()
+        let mut s = self.engine.stats()?;
+        s.draft_ns += self.sched.small.as_ref().map_or(0, Small::spent_ns);
+        Ok(s)
     }
 
     /// 受け付けたリクエストを 1 ステップ進める。

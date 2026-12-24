@@ -68,14 +68,23 @@ The weights are neither copied nor quantized again. The one exception is a GGUF 
 |---|---|
 | Qwen3.5–3.8 dense models | Supported. Only Qwen3.8 27B has been tested |
 | Muse Glimmer 1.5 INT4 | Supported |
-| Qwen3 | Supported. Tested with Qwen3 14B. No drafter is available |
+| Qwen3 | Supported. Tested with Qwen3 14B. A small model makes it faster |
 | Mistral | Supported. Tested with Mistral Small 3.2 24B. No drafter is available |
 | Other Llama-family models | Run, but **not tested with real models.** No drafter is available |
 | MoE, image or audio input | Not supported |
 
 The supported quantizations are IQ1_S to IQ4_XS, Q2_K to Q6_K, Q2_0 and Q8_0. Files that use a different format for each matrix, such as `imatrix` and GSQ-RCO files, work as they are.
 
-`--draft` takes a DFlash-2 drafter made for that exact model. A drafter for another model will not work.
+`--draft` takes one of these:
+
+- **A DFlash-2 drafter made for that exact model.** A drafter for another model will not work.
+- **A small model from the same family.** This speeds up models that have no drafter of their own. A model with a different vocabulary is refused.
+
+```powershell
+densil launch hf:bartowski/Qwen_Qwen3-14B-GGUF/Qwen_Qwen3-14B-Q4_K_M.gguf --draft hf:bartowski/Qwen_Qwen3-0.6B-GGUF
+```
+
+This pair went from 14.7 to 26.2 tok/s ([measurements](BASELINE.md)). The small model uses about 0.9 GB of VRAM. With `run`, `serve` or `bench`, pass a `.dnst` that is already set up to `--draft-model`.
 
 If a model has both, Densil uses DFlash-2, or the smaller MTP when DFlash-2 does not fit in VRAM. To choose yourself, add `--drafter mtp` or `--drafter dflash2` to `run`, `serve` or `bench`. The output is the same with either one, or with none.
 

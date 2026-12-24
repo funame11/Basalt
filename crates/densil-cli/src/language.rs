@@ -173,8 +173,8 @@ const HELP: &[(&str, &str)] = &[
         "モデルの名前(muse か qwen3.8)、.gguf か .dnst のファイル、または Hugging Face の hf:所有者/名前。省略すると一覧から選ぶ",
     ),
     (
-        "DFlash-2 drafter to use with a .gguf or hf: model: a GGUF file or hf:owner/name/file.gguf",
-        ".gguf か hf: のモデルと使う DFlash-2 ドラフター。GGUF ファイルか、hf:所有者/名前/ファイル.gguf",
+        "Drafter for a .gguf or hf: model: a DFlash-2 drafter, or a small model from the same family. A GGUF file, or hf:owner/name",
+        ".gguf か hf: のモデルと使うドラフター。DFlash-2 か、同じ系列の小さなモデル。GGUF ファイルか、hf:所有者/名前",
     ),
     (
         "Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder",
@@ -246,6 +246,10 @@ const HELP: &[(&str, &str)] = &[
     (
         "Which drafter to use: the separate DFlash-2 one, or the MTP layer that comes with the model. Automatic if left out",
         "使うドラフター。別に配布される DFlash-2 か、本体に付属する MTP。省略すると自動",
+    ),
+    (
+        "Small .dnst model from the same family that drafts for this one, instead of the drafter that comes with it",
+        "候補を作る、同じ系列の小さなモデル(.dnst)。付属のドラフターの代わりに使う",
     ),
     (
         "Don't move layers or change memory use while running",

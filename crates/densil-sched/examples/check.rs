@@ -104,6 +104,7 @@ fn main() -> Result<()> {
                 o.kv_tokens = o.parallel * 1024;
             }
             None if a == "no-draft" => o.draft = false,
+            Some(("small", v)) => o.small = Some(v.into()),
             None if a == "mtp" => o.drafter = Some(densil_core::Drafter::Mtp),
             _ => return Err(bad()),
         }

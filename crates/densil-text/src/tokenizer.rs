@@ -143,6 +143,12 @@ impl Tokenizer {
         v
     }
 
+    /// どの番号も同じトークンを表すか。片方だけにある番号は、どちらも使わない余りとみなす。
+    pub fn agrees(&self, o: &Self, vocab: usize) -> bool {
+        let mut both = self.pieces(vocab).into_iter().zip(o.pieces(vocab));
+        both.all(|(a, b)| a == b || a.is_empty() || b.is_empty())
+    }
+
     pub fn decoder(&self) -> Decoder {
         Decoder {
             t: self.clone(),
@@ -309,6 +315,17 @@ pub(crate) mod tests {
         );
         assert_eq!(t.pieces(260)[3], b"<x>");
         assert_eq!(t.pieces(260)[259], b"\xFF<|eot|>");
+    }
+
+    #[test]
+    fn vocabularies_agree_only_when_every_number_means_the_same() {
+        let t = |s: &TokenizerSpec| Tokenizer::new(s).unwrap();
+        let (mut longer, mut swapped) = (tiny(), tiny());
+        longer.tokens.push("<extra>".into());
+        longer.types.push(CONTROL);
+        swapped.tokens.swap(10, 11);
+        assert!(t(&tiny()).agrees(&t(&longer), 300));
+        assert!(!t(&tiny()).agrees(&t(&swapped), 300));
     }
 
     #[test]

@@ -212,6 +212,11 @@ impl Sizes {
         self.tier2() + self.ffn_total()
     }
 
+    /// すべてを VRAM に置いて動かすときに使う量。
+    pub fn all_in_vram(&self) -> u64 {
+        self.kv + self.work + self.weights()
+    }
+
     /// Attention と出力ヘッド。
     pub fn tier2(&self) -> u64 {
         self.attn_total + self.head

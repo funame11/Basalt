@@ -81,6 +81,22 @@ This is the earlier conversion, with attention reduced to 4-bit. Measured on 202
 
 To run it again: `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model qwen3.8`.
 
+## Qwen3 14B Q4_K_M (speculation with a small model)
+
+Measured on 2026-12-24 with Qwen3 14B, which has no drafter of its own. A smaller model of the same family drafts for it, both in Q4_K_M. 96 output tokens, 4 requests, temperature 0, GPU at 54–59 °C. The 0.6B and "none" rows with one request were run twice, the others once.
+
+| Requests | Drafting model | Per request | Total with input | Tokens per step | Time to draft |
+|---|---|---|---|---|---|
+| 1 | None | 14.7 (14.71, 14.71) | 14.3 | 1.00 | – |
+| 1 | Qwen3 0.6B | **26.2** (25.88, 26.47) | 24.7 | 3.40 | 29 ms |
+| 1 | Qwen3 1.7B | 22.8 | 21.6 | 4.09 | 54 ms |
+| 4 | None | 13.5 | 48.0 | 1.00 | – |
+| 4 | Qwen3 0.6B | 14.0 | 50.1 | 2.80 | 49 ms |
+
+- The 1.7B model advances further, but uses more VRAM and time, so the 0.6B model is faster.
+- With four requests there is little difference.
+- Output matched the run without speculation in every case, and also at temperature 0.8 with four requests.
+
 ## Muse Glimmer 1.5 30B
 
 Measured on 2026-12-22 against llama.cpp b13525. The files are listed in [ASSETS.md](../bench/ASSETS.md) and the settings in `bench/llama_config.json`.
