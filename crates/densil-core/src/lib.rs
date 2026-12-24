@@ -6,7 +6,7 @@ pub mod lang;
 pub mod meta;
 pub mod tensor;
 
-pub use config::{DraftConfig, LayerConfig, LinearConfig, ModelConfig, Structure};
+pub use config::{DraftConfig, Factors, LayerConfig, LinearConfig, ModelConfig, Structure};
 pub use error::{Error, Result, Shortage};
 pub use lang::pick;
 pub use meta::{Meta, Value};

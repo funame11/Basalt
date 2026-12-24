@@ -1,6 +1,6 @@
 //! モデルファイルの変換と表示。
 
-use densil_core::{Drafter, Encoding, Result, pick, say, tr};
+use densil_core::{Drafter, Encoding, LayerConfig, Result, pick, say, tr};
 use densil_format::convert::{Progress, Quant, convert as run_convert, link as run_link};
 use densil_format::dnst::{Dnst, Entry};
 use densil_format::quant::parse_target;
@@ -138,8 +138,9 @@ pub fn inspect(a: Inspect) -> Result<()> {
         c.vocab,
         c.context
     );
-    let local = c.layers.iter().filter(|l| l.window.is_some()).count();
-    let window = c.layers.iter().find_map(|l| l.window).unwrap_or(0);
+    let window = |l: &LayerConfig| l.window.filter(|&w| w < LayerConfig::WHOLE);
+    let local = c.layers.iter().filter(|l| window(l).is_some()).count();
+    let window = c.layers.iter().find_map(window).unwrap_or(0);
     let linear = c.layers.iter().filter(|l| l.linear).count();
     let mut kinds = Vec::new();
     if local > 0 {

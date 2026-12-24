@@ -10,12 +10,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LayerConfig {
     /// 直近何トークンまで見るか。`None` は全体を見るグローバル層。
+    /// [`Self::WHOLE`] は、全体を見るが、KV をローカル層と同じ f16 で持つ層。
     pub window: Option<u32>,
     /// RoPE の基数。`None` は位置の回転をしない層。
     pub rope_theta: Option<f32>,
     /// KV の代わりに、大きさの決まった状態を持つ線形 Attention の層。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linear: bool,
+}
+
+impl LayerConfig {
+    /// どの長さの文章よりも広い範囲。
+    pub const WHOLE: u32 = 1 << 30;
 }
 
 /// 線形 Attention(Gated DeltaNet)の寸法。ヘッドの次元は 128 で、Q と K のヘッドは、V のヘッドが
@@ -43,6 +49,7 @@ impl LinearConfig {
 
 /// 系列(アーキテクチャ)による計算の違い。既定は Muse Glimmer のもの。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Structure {
     /// 入力埋め込みを正規化する。
     pub embed_norm: bool,
@@ -54,6 +61,14 @@ pub struct Structure {
     pub post_norm: bool,
     /// RoPE で、ヘッドの前半と後半の要素を組にする。`false` なら隣どうし。
     pub half_rope: bool,
+    /// Attention と FFN の前で正規化する。
+    pub pre_norm: bool,
+    /// `qk_norm` を、ヘッドごとではなく全ヘッドをまとめて行う。
+    pub wide_qk_norm: bool,
+    /// Q、K、V に値を足す。
+    pub qkv_bias: bool,
+    /// RoPE の補正(`rope_factors` と `Factors::rope`)を、グローバル層だけに使う。
+    pub global_scaling: bool,
 }
 
 impl Default for Structure {
@@ -64,6 +79,10 @@ impl Default for Structure {
             qk_norm: true,
             post_norm: true,
             half_rope: false,
+            pre_norm: true,
+            wide_qk_norm: false,
+            qkv_bias: false,
+            global_scaling: false,
         }
     }
 }
@@ -76,7 +95,89 @@ impl Structure {
         qk_norm: false,
         post_norm: false,
         half_rope: false,
+        pre_norm: true,
+        wide_qk_norm: false,
+        qkv_bias: false,
+        global_scaling: false,
     };
+
+    fn of(arch: &str) -> Option<Self> {
+        let half = Self {
+            half_rope: true,
+            ..Self::PLAIN
+        };
+        // GGUF の Llama は、隣どうしを組にする順に並べ替えてある。`half` でないほかの系列も同じ
+        Some(match arch {
+            MUSE_GLIMMER => Self::default(),
+            "llama" | "mistral3" | "granite" => Self::PLAIN,
+            "qwen2" | "seed_oss" => Self {
+                qkv_bias: true,
+                ..half
+            },
+            "qwen3" => Self {
+                qk_norm: true,
+                ..half
+            },
+            QWEN35 => Self {
+                attn_gate: true,
+                qk_norm: true,
+                ..half
+            },
+            GLM4 => Self {
+                post_norm: true,
+                ..Self::PLAIN
+            },
+            OLMO2 => Self {
+                qk_norm: true,
+                wide_qk_norm: true,
+                post_norm: true,
+                pre_norm: false,
+                global_scaling: true,
+                ..half
+            },
+            EXAONE4 => Self {
+                qk_norm: true,
+                post_norm: true,
+                pre_norm: false,
+                ..half
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// 系列によって途中の値に掛ける係数。既定は、何も変えない値。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Factors {
+    /// 入力埋め込み。
+    pub embedding: f32,
+    /// 残差に足す値。
+    pub residual: f32,
+    /// Q と K の内積。`None` なら 1 / √(ヘッドの次元)。
+    pub attention: Option<f32>,
+    /// RoPE の余弦と正弦。
+    pub rope: f32,
+    /// `(b, n)` なら、Q に `1 + b * ln(1 + ⌊位置 / n⌋)` を掛ける。
+    pub temperature: Option<(f32, u32)>,
+}
+
+impl Default for Factors {
+    fn default() -> Self {
+        Self {
+            embedding: 1.0,
+            residual: 1.0,
+            attention: None,
+            rope: 1.0,
+            temperature: None,
+        }
+    }
+}
+
+impl Factors {
+    fn none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,41 +208,82 @@ pub struct ModelConfig {
     pub rope_dims: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear: Option<LinearConfig>,
+    #[serde(default, skip_serializing_if = "Factors::none")]
+    pub factors: Factors,
 }
 
 pub const MUSE_GLIMMER: &str = "muse-glimmer";
 /// Qwen3.5 から Qwen3.8 まで。4 層に 3 層が線形 Attention。
 pub const QWEN35: &str = "qwen35";
+pub const GLM4: &str = "glm4";
+/// OLMo 2 と OLMo 3。
+pub const OLMO2: &str = "olmo2";
+pub const EXAONE4: &str = "exaone4";
 /// 形を読める構造の一覧。
-pub const ARCHITECTURES: [&str; 4] = [MUSE_GLIMMER, "llama", "qwen3", QWEN35];
+pub const ARCHITECTURES: [&str; 11] = [
+    MUSE_GLIMMER,
+    "llama",
+    "qwen2",
+    "qwen3",
+    QWEN35,
+    "mistral3",
+    "granite",
+    GLM4,
+    OLMO2,
+    "seed_oss",
+    EXAONE4,
+];
+
+/// YaRN による RoPE の補正。周波数を割る値と、余弦と正弦に掛ける値。
+///
+/// 長い文章のために周期を伸ばす。短い周期(先頭の要素)は変えず、長い周期ほど `factor` 倍に近づける。
+/// 計算は llama.cpp の `ggml_rope_yarn_corr_dims` と `get_yarn_attn_factor` に合わせる。
+fn yarn(m: &Meta, arch: &str, dims: u32, theta: f32, context: u32) -> Result<(Vec<f32>, f32)> {
+    let k = |s: &str| format!("{arch}.rope.scaling.{s}");
+    let get = |s: &str, d: f32| Ok::<_, Error>(m.f32_opt(&k(s))?.unwrap_or(d) as f64);
+    let factor = f64::from(m.f32(&k("factor"))?);
+    let origin = f64::from(m.u32_opt(&k("original_context_length"))?.unwrap_or(context));
+    let n = f64::from(dims);
+    let fits = factor >= 1.0 && origin >= 1.0 && theta > 1.0;
+    if !fits || get("yarn_ext_factor", 1.0)? != 1.0 {
+        return Err(Error::unsupported(tr!(
+            "RoPE scaling (factor {factor}, from {origin} tokens)",
+            "RoPE のスケーリング({factor} 倍、元は {origin} トークン)"
+        )));
+    }
+    let edge = |turns: f64| {
+        let x = origin / (turns * 2.0 * std::f64::consts::PI);
+        n * x.ln() / (2.0 * f64::from(theta).ln())
+    };
+    let low = edge(get("yarn_beta_fast", 32.0)?).floor().max(0.0);
+    let high = edge(get("yarn_beta_slow", 1.0)?).ceil().min(n - 1.0);
+    let list = (0..dims / 2).map(|i| {
+        let y = (f64::from(i) - low) / (high - low).max(1e-3);
+        let kept = 1.0 - y.clamp(0.0, 1.0);
+        (1.0 / (kept + (1.0 - kept) / factor)) as f32
+    });
+    let size = |by: f64| 0.1 * by * factor.ln() + 1.0;
+    let own = get("attn_factor", 1.0)?;
+    let scale = match get("yarn_log_multiplier", 0.0)? {
+        // 古い変換器は、OLMo 3 の最終的な値をここに書いた
+        _ if arch == OLMO2 && own != 1.0 => own,
+        0.0 => size(1.0) * own,
+        by => size(1.0) / size(by) * own,
+    };
+    Ok((list.collect(), scale as f32))
+}
 
 impl ModelConfig {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let arch = m.str("general.architecture")?;
         let muse = arch == MUSE_GLIMMER;
-        let structure = match arch {
-            MUSE_GLIMMER => Structure::default(),
-            // GGUF の Llama は、隣どうしを組にする順に並べ替えてある
-            "llama" => Structure::PLAIN,
-            "qwen3" => Structure {
-                qk_norm: true,
-                half_rope: true,
-                ..Structure::PLAIN
-            },
-            QWEN35 => Structure {
-                attn_gate: true,
-                qk_norm: true,
-                half_rope: true,
-                ..Structure::PLAIN
-            },
-            _ => {
-                return Err(Error::unsupported(tr!(
-                    "model structure {arch} (only {} can be used)",
-                    "モデルの構造 {arch}(対応しているのは {} だけです)",
-                    ARCHITECTURES.join(pick(", ", "、"))
-                )));
-            }
-        };
+        let structure = Structure::of(arch).ok_or_else(|| {
+            Error::unsupported(tr!(
+                "model structure {arch} (only {} can be used)",
+                "モデルの構造 {arch}(対応しているのは {} だけです)",
+                ARCHITECTURES.join(pick(", ", "、"))
+            ))
+        })?;
         let k = |s: &str| format!("{arch}.{s}");
         // 複数のトークンを予測するための層は、最後に付いている。使わないので数えない
         let extra = m.u32_opt(&k("nextn_predict_layers"))?.unwrap_or(0);
@@ -177,20 +319,45 @@ impl ModelConfig {
         let rope_dims = m.u32_opt(&k("rope.dimension_count"))?;
         let rope_dims = rope_dims.filter(|&d| d != head_dim);
         if let Some(d) = rope_dims
-            && arch != QWEN35
+            && ![QWEN35, GLM4].contains(&arch)
         {
             return Err(Error::unsupported(tr!(
                 "RoPE that rotates only part of a head ({d} of {head_dim} dimensions)",
                 "ヘッドの一部だけを回転する RoPE({d} / {head_dim} 次元)"
             )));
         }
-        if let Some(crate::Value::Str(s)) = m.get(&k("rope.scaling.type"))
-            && s != "none"
+        if arch == GLM4 && m.get(&k("rope.dimension_sections")).is_some() {
+            return Err(Error::unsupported(pick("RoPE for images", "画像用の RoPE")));
+        }
+        let context = m.u32(&k("context_length"))?;
+        let theta = m.f32_opt(&k("rope.freq_base"))?.unwrap_or(1e4);
+        let mut factors = Factors::default();
+        let mut rope_factors = Vec::new();
+        match m.get(&k("rope.scaling.type")) {
+            Some(crate::Value::Str(s)) if s == "yarn" && ["mistral3", OLMO2].contains(&arch) => {
+                let dims = rope_dims.unwrap_or(head_dim);
+                (rope_factors, factors.rope) = yarn(m, arch, dims, theta, context)?;
+            }
+            Some(crate::Value::Str(s)) if s != "none" => {
+                return Err(Error::unsupported(tr!(
+                    "RoPE scaling method {s}",
+                    "RoPE のスケーリング方式 {s}"
+                )));
+            }
+            _ => {}
+        }
+        if arch == "mistral3"
+            && let Some(b) = m.f32_opt(&k("attention.temperature_scale"))?
+            && b != 0.0
         {
-            return Err(Error::unsupported(tr!(
-                "RoPE scaling method {s}",
-                "RoPE のスケーリング方式 {s}"
-            )));
+            let n = m.u32_opt(&k("rope.scaling.original_context_length"))?;
+            factors.temperature = Some((b, n.unwrap_or(context)));
+        }
+        if arch == "granite" {
+            let some = |s: &str| Ok::<_, Error>(m.f32_opt(&k(s))?.filter(|&x| x != 0.0));
+            factors.embedding = some("embedding_scale")?.unwrap_or(1.0);
+            factors.residual = some("residual_scale")?.unwrap_or(1.0);
+            factors.attention = some("attention.scale")?;
         }
         // 方式を書かずに倍率だけがあるときは、一様に引き伸ばす方式を表す
         if m.get(&k("rope.scaling.type")).is_none()
@@ -216,13 +383,36 @@ impl ModelConfig {
                 })
                 .collect()
         } else {
-            let theta = m.f32_opt(&k("rope.freq_base"))?.unwrap_or(1e4);
+            let turns =
+                arch != "granite" || m.bool_opt(&k("rope.scaling.finetuned"))? != Some(false);
+            // Q、K、V のバイアスがあると、K や V の一部の要素だけが大きくなる。1 つの係数を分け合う
+            // INT8 の KV では、残りの要素の精度が落ちるので、f16 で持つ(docs/QUALITY.md)
             let global = LayerConfig {
-                window: None,
-                rope_theta: Some(theta),
+                window: structure.qkv_bias.then_some(LayerConfig::WHOLE),
+                rope_theta: turns.then_some(theta),
                 linear: false,
             };
             let mut v = vec![global; n_layer as usize];
+            let window = m.u32_opt(&k("attention.sliding_window"))?;
+            if let Some(w) = window.filter(|&w| w > 0 && [OLMO2, EXAONE4].contains(&arch)) {
+                let listed = k("attention.sliding_window_pattern");
+                let local = match m.get(&listed) {
+                    Some(crate::Value::Array(_)) => m.bools(&listed, (n_layer + extra) as usize)?,
+                    _ => {
+                        let every = m.u32_opt(&listed)?.unwrap_or(4).max(1);
+                        (1..=n_layer).map(|i| i % every != 0).collect()
+                    }
+                };
+                let own = m.f32_opt(&k("rope.freq_base_swa"))?.unwrap_or(theta);
+                for (l, local) in v.iter_mut().zip(local) {
+                    match local {
+                        true => (l.window, l.rope_theta) = (Some(w), Some(own)),
+                        // EXAONE 4 では、ローカル層だけが RoPE を使う
+                        false if arch == EXAONE4 => l.rope_theta = None,
+                        false => {}
+                    }
+                }
+            }
             if arch == QWEN35 {
                 let every = m.u32_opt(&k("full_attention_interval"))?.unwrap_or(4);
                 let listed = k("attention.recurrent_layers");
@@ -280,22 +470,25 @@ impl ModelConfig {
             n_kv_head: m.u32_opt(&k("attention.head_count_kv"))?.unwrap_or(n_head),
             head_dim,
             vocab,
-            context: m.u32(&k("context_length"))?,
+            context,
             norm_eps,
             // GGUF には入っていない、Muse Glimmer に固有の定数(同上)
             post_norm_eps: if muse { 1e-8 } else { norm_eps },
-            logit_scale: match muse {
-                true => m.f32(&k("logit_scale"))?,
-                false => 1.0,
+            logit_scale: match arch {
+                MUSE_GLIMMER => m.f32(&k("logit_scale"))?,
+                // Granite では、割る値が書かれている
+                "granite" => 1.0 / m.f32(&k("logit_scale"))?,
+                _ => 1.0,
             },
             logit_softcap: m
                 .f32_opt(&k("final_logit_softcapping"))?
                 .filter(|&c| c != 0.0),
             layers,
             structure,
-            rope_factors: Vec::new(),
+            rope_factors,
             rope_dims,
             linear,
+            factors,
         };
         c.validate()?;
         Ok(c)
@@ -305,15 +498,15 @@ impl ModelConfig {
     pub fn validate(&self) -> Result<()> {
         let no = |m: String| Err(Error::unsupported(m));
         for (name, v, unit) in [
-            (pick("embedding size", "埋め込み次元"), self.d_model, 512),
-            (pick("FFN size", "FFN の次元"), self.d_ff, 512),
+            (pick("embedding size", "埋め込み次元"), self.d_model, 256),
+            (pick("FFN size", "FFN の次元"), self.d_ff, 256),
             (
                 pick("attention size", "Attention の次元"),
                 self.q_dim(),
-                512,
+                256,
             ),
             (pick("KV size", "KV の次元"), self.kv_dim(), 32),
-            (pick("vocabulary size", "語彙数"), self.vocab, 32),
+            (pick("vocabulary size", "語彙数"), self.vocab, 1),
         ] {
             if v == 0 || v % unit != 0 {
                 return no(tr!(
@@ -379,7 +572,24 @@ impl ModelConfig {
                 "sliding window が 0 です",
             )));
         }
-        let positive = [self.norm_eps, self.post_norm_eps, self.logit_scale];
+        let f = &self.factors;
+        if f.temperature
+            .is_some_and(|(b, n)| !(b.is_finite() && b > 0.0 && n > 0))
+        {
+            return Err(Error::format(pick(
+                "the attention temperature is out of range",
+                "Attention の温度が範囲外です",
+            )));
+        }
+        let positive = [
+            self.norm_eps,
+            self.post_norm_eps,
+            self.logit_scale,
+            f.embedding,
+            f.residual,
+            f.attention.unwrap_or(1.0),
+            f.rope,
+        ];
         let bases = self.layers.iter().filter_map(|l| l.rope_theta);
         if positive
             .into_iter()
@@ -423,6 +633,8 @@ impl ModelConfig {
             AttnGate => s.attn_gate,
             AttnQNorm | AttnKNorm => s.qk_norm,
             AttnPostNorm | FfnPostNorm => s.post_norm,
+            AttnNorm | FfnNorm => s.pre_norm,
+            AttnQBias | AttnKBias | AttnVBias => s.qkv_bias,
             _ => true,
         }
     }
@@ -445,7 +657,11 @@ impl ModelConfig {
             LinearOut => (d, l.width()),
             TokenEmbd | Output => (self.vocab, d),
             OutputNorm | AttnNorm | AttnPostNorm | FfnNorm | FfnPostNorm => (1, d),
+            AttnQNorm if self.structure.wide_qk_norm => (1, self.q_dim()),
+            AttnKNorm if self.structure.wide_qk_norm => (1, self.kv_dim()),
             AttnQNorm | AttnKNorm => (1, self.head_dim),
+            AttnQBias => (1, self.q_dim()),
+            AttnKBias | AttnVBias => (1, self.kv_dim()),
             AttnQ | AttnGate => (self.q_dim(), d),
             AttnK | AttnV => (self.kv_dim(), d),
             AttnOutput => (d, self.q_dim()),
@@ -760,6 +976,64 @@ pub(crate) mod tests {
         assert!(matches!(scaled, Err(Error::Unsupported(_))));
         let small = other("qwen3", &[("attention.key_length", Value::U64(64))]);
         assert!(matches!(small, Err(Error::Unsupported(m)) if m.contains("64")));
+    }
+
+    #[test]
+    fn reads_the_factors_of_granite_and_mistral3() {
+        let f = Value::F64;
+        let mut more = vec![
+            ("logit_scale", f(16.0)),
+            ("embedding_scale", f(12.0)),
+            ("residual_scale", f(0.22)),
+            ("attention.scale", f(0.0078125)),
+        ];
+        let g = other("granite", &more).unwrap();
+        assert_eq!((g.logit_scale, g.factors.embedding), (0.0625, 12.0));
+        assert_eq!(g.factors.attention, Some(0.0078125));
+        more[2].1 = f(-1.0);
+        assert!(matches!(other("granite", &more), Err(Error::Format(_))));
+
+        // Ministral 3 と同じ補正。短い周期は変わらず、長い周期は 16 倍になる
+        let m = [
+            ("rope.scaling.type", Value::Str("yarn".into())),
+            ("rope.scaling.factor", f(16.0)),
+            ("rope.scaling.original_context_length", Value::U64(16384)),
+            ("rope.scaling.yarn_log_multiplier", f(1.0)),
+            ("attention.temperature_scale", f(0.1)),
+        ];
+        let c = other("mistral3", &m).unwrap();
+        assert_eq!(c.factors.temperature, Some((0.1, 16384)));
+        assert_eq!(c.factors.rope, 1.0);
+        assert_eq!((c.rope_factors[0], c.rope_factors[63]), (1.0, 16.0));
+        assert!(c.rope_factors.is_sorted() && c.rope_factors.len() == 64);
+        let c = other("mistral3", &m[..3]).unwrap();
+        assert!((c.factors.rope - 1.277_259).abs() < 1e-6);
+        assert!(other("qwen3", &m).is_err());
+    }
+
+    #[test]
+    fn reads_the_layers_of_olmo_and_exaone() {
+        let w = [("attention.sliding_window", Value::U64(4096))];
+        let more = [w.as_slice(), &[("block_count", Value::U64(5))]].concat();
+        let kinds = |arch: &str| -> Vec<_> {
+            let c = other(arch, &more).unwrap();
+            let l = c.layers.iter();
+            l.map(|l| (l.window.is_some(), l.rope_theta.is_some()))
+                .collect()
+        };
+        let (local, all, still) = ((true, true), (false, true), (false, false));
+        assert_eq!(kinds(OLMO2), [local, local, local, all, local]);
+        assert_eq!(kinds(EXAONE4), [local, local, local, still, local]);
+        let c = other(OLMO2, &w).unwrap();
+        use TensorKind::*;
+        assert!(!c.has(AttnNorm, Some(0)) && c.has(AttnPostNorm, Some(0)));
+        assert_eq!(c.shape(AttnQNorm), (1, 4096));
+        assert_eq!(c.shape(AttnKNorm), (1, 1024));
+        let q = other("qwen2", &[]).unwrap();
+        assert!(q.has(AttnVBias, Some(0)) && !c.has(AttnVBias, Some(0)));
+        assert_eq!(q.shape(AttnVBias), (1, 1024));
+        assert_eq!(q.layers[0].window, Some(LayerConfig::WHOLE));
+        assert_eq!(q.layers[0].rope_theta, Some(1e6));
     }
 
     /// Qwen3.8-27B の GGUF と同じ設定。

@@ -118,7 +118,7 @@ class Gpu {
   struct Vec {
     const float* add = nullptr;   // 正規化して h に足すもの
     const float* post = nullptr;  // その重み。なければ、正規化せずに足す
-    float post_eps = 0;
+    float post_eps = 0, scale = 1;  // scale は、足す前に掛ける値
     float* h = nullptr;
     const float* norm = nullptr;  // INT8 にする前の正規化の重み。なければ正規化しない
     float eps = 0;
@@ -140,8 +140,14 @@ class Gpu {
     bool halves = false;
     int rope_dims = HEAD_DIM;
     int first = 0;  // K と V を書く、scratch の最初の番号
+    const float* bias = nullptr;   // Q、K、V に足す値を続けたもの
+    const float* squares = nullptr;  // [Q と K][T]。全ヘッドの二乗平均。あれば、q_norm と k_norm は全ヘッドの幅を持つ
+    const float* temp = nullptr;   // [T]。Q に掛ける値
+    float scale = 0;               // 内積に掛ける値。0 なら 1 / √dim
   };
   void qkv(const Attn& a, const float* in, int T, float* q);
+  // Attn::squares を求める。in の先頭の q 行と、続く k 行について
+  void squares(const float* in, const float* bias, int q, int k, int T, float* out);
   // gate がなければ、結果をそのまま書く
   void attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out);
   void reserve_kv(KvPool& p);

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub const MAGIC: [u8; 8] = *b"DNSLDNST";
 /// 書く版。1 も読める。
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// 先頭のヘッダーの大きさで、データを置く境界でもある。
 pub const ALIGN: u64 = 4096;
 const FIXED: usize = 72;

@@ -26,12 +26,15 @@ pub struct TokenizerSpec {
 /// ggml のトークン種別のうち、制御トークン。
 const CONTROL: u32 = 3;
 /// 応答の終わりを示すトークン。
-const ENDS: [&str; 5] = [
+const ENDS: [&str; 7] = [
     "<|eot_id|>",
     "<|eom_id|>",
     "<|im_end|>",
     "<|end_of_text|>",
     "<|endoftext|>",
+    // GLM-4 は、次の話者の印を出して終える
+    "<|user|>",
+    "<|observation|>",
 ];
 /// Llama 3 の分割規則の名前。
 pub const LLAMA3: [&str; 3] = ["llama-bpe", "llama3", "llama-v3"];
