@@ -33,6 +33,13 @@ pub struct Point {
     pub drag: f64,
     /// RAM 側の計算と重ならない時間(秒)。FFN を GPU で計算する時間は含まない。
     pub serial_s: f64,
+    /// GPU が FFN 1 層を計算する時間(秒)。RAM 側に渡さずに済む分を引くので、小さな層では負になる。
+    pub gpu_ffn_s: f64,
+    /// 転送する層があるときに、RAM 側の 1 層ごとに GPU が遅れる時間(秒)。
+    ///
+    /// RAM 側を待つ間に GPU の動作周波数が下がり、続く計算が遅くなる。
+    #[serde(default)]
+    pub lag_s: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,20 +49,18 @@ pub struct Calibration {
     pub points: Vec<Point>,
 }
 
-/// GPU が FFN 1 層を計算する時間(秒)。T に比例する分と固定分に分ける。
-pub fn gpu_ffn_s(tokens: f64) -> f64 {
-    0.0009 + 0.00004 * tokens
-}
-
-impl Default for Calibration {
-    /// 補正の前に使う値。docs/DESIGN.md 3.5 の試作の実測から求めた。
-    fn default() -> Self {
+impl Calibration {
+    /// 試験に使う値。実際の見込みには使わない。
+    #[doc(hidden)]
+    pub fn example() -> Self {
         let p = |tokens, ram_side, pcie, drag, serial_s| Point {
             tokens,
             ram_side,
             pcie,
             drag,
             serial_s,
+            gpu_ffn_s: 0.0009 + 0.00004 * tokens,
+            lag_s: 0.0,
         };
         Self {
             key: String::new(),
@@ -92,7 +97,7 @@ impl Calibration {
         let streamed = streamed_bytes as f64 / GB;
         Workload {
             ram_gb: ram_bytes as f64 / GB + streamed * (1.0 + p.drag),
-            serial_s: p.serial_s + f64::from(gpu_ffn) * gpu_ffn_s(tokens),
+            serial_s: p.serial_s + f64::from(gpu_ffn) * p.gpu_ffn_s,
             efficiency: 1.0,
         }
         .with_streamed(rates, streamed)
@@ -135,6 +140,8 @@ impl Calibration {
             pcie: time(|p| p.pcie),
             drag: a.drag + w * (b.drag - a.drag),
             serial_s: a.serial_s + w * (b.serial_s - a.serial_s),
+            gpu_ffn_s: a.gpu_ffn_s + w * (b.gpu_ffn_s - a.gpu_ffn_s),
+            lag_s: a.lag_s + w * (b.lag_s - a.lag_s),
         }
     }
 
@@ -147,7 +154,7 @@ impl Calibration {
             if both.iter().any(|s| s.steps == 0) {
                 continue;
             }
-            let old = base.nearest(*tokens);
+            let old = base.at(*tokens);
             let each = |s: &Sample, x: f64| x / s.steps as f64;
             let gb = |s: &Sample, b: u64| each(s, b as f64 / 1e9);
             let [a, b] = both;
@@ -165,8 +172,8 @@ impl Calibration {
             };
             let total = time[0] + time[1];
             let copy_s = a.copy_s + b.copy_s;
-            let serial = both
-                .map(|s| each(&s, s.step_s - s.ram_s) - f64::from(s.gpu_ffn) * gpu_ffn_s(*tokens));
+            let serial =
+                both.map(|s| each(&s, s.step_s - s.ram_s) - f64::from(s.gpu_ffn) * old.gpu_ffn_s);
             points.push(Point {
                 tokens: *tokens,
                 ram_side: match total {
@@ -180,21 +187,15 @@ impl Calibration {
                 drag,
                 // 転送待ちは時間を延ばすだけなので、短いほうが実際に近い
                 serial_s: serial[0].min(serial[1]).max(1e-4),
+                gpu_ffn_s: old.gpu_ffn_s,
+                // 直列時間に含まれている
+                lag_s: 0.0,
             });
         }
         points.sort_by(|a, b| a.tokens.total_cmp(&b.tokens));
         let c = Self { key, points };
         c.check()?;
         Ok(c)
-    }
-
-    fn nearest(&self, tokens: f64) -> Point {
-        let far = |p: &Point| (p.tokens - tokens).abs();
-        *self
-            .points
-            .iter()
-            .min_by(|a, b| far(a).total_cmp(&far(b)))
-            .expect("there is at least one measurement")
     }
 
     /// 測った値を置くファイル。モデルごとに分ける。
@@ -241,6 +242,8 @@ mod tests {
             pcie,
             drag,
             serial_s,
+            gpu_ffn_s: Calibration::example().at(tokens).gpu_ffn_s,
+            lag_s: 0.0,
         };
         let truth = Calibration {
             key: String::new(),
@@ -268,7 +271,7 @@ mod tests {
             }
         };
         let samples = [(8.0, 1), (1.0, 0)].map(|(t, i)| (t, [sample(t, i, 1), sample(t, i, 7)]));
-        let got = Calibration::measured("k".into(), &samples, &Calibration::default()).unwrap();
+        let got = Calibration::measured("k".into(), &samples, &Calibration::example()).unwrap();
         for (ram, copy, gpu, t) in [(41, 0, 11, 1.0), (25, 15, 27, 8.0), (30, 8, 22, 4.0)] {
             let f = |c: &Calibration| c.predict(ram * LAYER, copy * LAYER, gpu, t).unwrap().step_s;
             assert!((f(&got) / f(&truth) - 1.0).abs() < 1e-6);
@@ -282,13 +285,13 @@ mod tests {
             step_s: 0.05,
             ..Sample::default()
         };
-        let c = Calibration::measured("k".into(), &[(8.0, [s; 2])], &Calibration::default());
-        let (p, old) = (c.unwrap().points[0], Calibration::default().points[1]);
+        let c = Calibration::measured("k".into(), &[(8.0, [s; 2])], &Calibration::example());
+        let (p, old) = (c.unwrap().points[0], Calibration::example().points[1]);
         assert_eq!(
             (p.ram_side, p.pcie, p.drag),
             (old.ram_side, old.pcie, old.drag)
         );
-        assert!(Calibration::measured("k".into(), &[], &Calibration::default()).is_err());
+        assert!(Calibration::measured("k".into(), &[], &Calibration::example()).is_err());
     }
 
     #[test]
@@ -297,7 +300,7 @@ mod tests {
         let p = dir.path().join("a").join("c.json");
         let c = Calibration {
             key: "gpu".into(),
-            ..Calibration::default()
+            ..Calibration::example()
         };
         c.save(&p).unwrap();
         assert_eq!(Calibration::load(&p, "gpu"), Some(c));

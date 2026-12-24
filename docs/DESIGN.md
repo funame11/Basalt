@@ -237,7 +237,9 @@ One layer is computed in this order:
 2. The CPU does all of the activation function and the conversion to INT8, with coefficients per 256 elements.
 3. The down rows are divided, and the results go to the RTX 4060.
 
-The split is corrected using the difference in finishing times on the previous layer. In the prototype, the integrated GPU took about half the work when hot.
+The split is corrected using the difference in finishing times on the previous layer. In the prototype, the integrated GPU took about half the work when hot. How the two compare depends heavily on the format, so the split is remembered per format as well as per range of T. If one split were reused in a model whose layers have different formats, one side would wait for the other at every change of format.
+
+If the RTX 4060 drops into a power-saving state while it waits for the RAM side, its clock falls from 2.5 GHz to 0.6–1 GHz and the next computation is slow. So while it waits, it keeps running a tiny kernel that does nothing. This uses more power, so it is off on battery. It is also off when any layer is streamed, because there it helped in some cases and hurt in others.
 
 CPU work is cut into small pieces that free threads pick up in order. **The engine moves on once every piece is done, without waiting for threads that join late.** When it waited for every thread, one slow start by the OS stretched a layer by 50–500 ms. Threads are not pinned to a single logical processor: on P-cores they may use both threads of the same physical core, and on E-cores any E-core.
 
@@ -290,7 +292,7 @@ Inference runs on the main thread, and HTTP on others; only channels connect the
 The engine does not rely on measurements at startup alone. Each step updates the measured RAM-side bandwidth, PCIe bandwidth and serial time, and the number of layers to stream is chosen for the next step's T. The row split is corrected from the finishing times of each layer. Published speeds are sustained speeds when hot.
 
 - The best number of streamed layers depends on T: 3–9 at T = 1, 11 at T = 8, and 16 (the pinned-memory limit) at T = 14 and above.
-- At T = 8 and below, RAM bandwidth is the limit, and since transfers also read RAM, the RAM side slows down accordingly. The cost model expresses this as a coefficient: how many GB of RAM-side work are lost per GB sent.
+- At T = 8 and below, RAM bandwidth is the limit, and since transfers also read RAM, the RAM side slows down accordingly. The cost model expresses this as a coefficient: how many GB of RAM-side work are lost per GB sent. When anything is streamed, the GPU is also slower right after waiting for the RAM side, so a fixed time is added per RAM-side layer.
 - There is room for only two streamed layers at a time, so when streamed layers come in a row the GPU waits, even if all the transfers would fit in the step. The cost model follows the layers in order and counts these waits.
 - When layers differ in size, favoring those that save the most work per byte of VRAM bunches the roles together and adds waits. The planner therefore starts from mixtures of that order and even spacing, then tries 40,000 placements by simulated annealing. The random sequence is fixed, so the same conditions always give the same plan.
 - Changing roles throws away two prefetched layers. So a change is made only once the time lost by not changing adds up to more than that cost (about 40 ms).

@@ -72,7 +72,7 @@ densil launch
 | 対話する | `densil launch qwen3.8 --chat` |
 | API サーバーを動かす | `densil launch qwen3.8 --serve` |
 | 速さと配置を見る | `densil top`(サーバーを動かしている間、別のウィンドウで) |
-| この PC に合わせて調整する | `densil doctor <モデル.dnst> --calibrate` |
+| PC の速さを測り直す(最初の起動では自動で測る) | `densil doctor --measure` |
 | 表示を日本語にする | `densil lang ja`(英語に戻すには `densil lang en`) |
 
 API は OpenAI 互換です。接続先を `http://127.0.0.1:8080/v1` にすれば、OpenAI に対応したツールから使えます。

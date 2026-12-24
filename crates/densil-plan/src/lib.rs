@@ -6,10 +6,13 @@ pub mod hardware;
 pub mod layout;
 pub mod machine;
 pub mod plan;
+pub mod speed;
 pub mod timeline;
 
 pub use calibrate::{Calibration, Sample};
+pub use hardware::{Fingerprint, Hardware};
 pub use layout::{Ffn, Load, Shape, Sizes};
 pub use machine::{Budget, Machine, Reserve};
 pub use plan::{Place, Plan, Region, Request, plan};
+pub use speed::Speeds;
 pub use timeline::Step;

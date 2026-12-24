@@ -5,7 +5,6 @@
 
 use densil_core::Result;
 use densil_engine::Stats;
-use densil_plan::calibrate::gpu_ffn_s;
 use densil_plan::{Calibration, Place, Plan, Sizes, Step};
 
 /// 担当を変えると、先読みした重みを捨てて送り直す。そのために失う秒数。
@@ -166,7 +165,11 @@ impl Tuner {
             0 => 1.0,
             ns => ratio(gb(s.copy_bytes, ns), p.pcie),
         };
-        let known = sec(s.ram_ns) + f64::from(load.gpu) * gpu_ffn_s(t);
+        let lag = match self.sizes.ffn.len() as f64 - f64::from(load.gpu) {
+            ram if sent > 0.0 => ram * p.lag_s,
+            _ => 0.0,
+        };
+        let known = sec(s.ram_ns) + f64::from(load.gpu) * p.gpu_ffn_s + lag;
         let rest = if bound {
             // 転送待ちが長すぎて、直列時間は隠れている。GPU が計算していた時間には、待ちを含まない
             match s.gpu_busy_ns {
@@ -233,7 +236,7 @@ mod tests {
         let time = truth.step(&truth.live, truth.streamed, t as f64);
         let p = truth.live.at(t as f64);
         let load = truth.sizes.load(&truth.places());
-        let gpu = p.serial_s + f64::from(load.gpu) * gpu_ffn_s(t as f64);
+        let gpu = p.serial_s + f64::from(load.gpu) * p.gpu_ffn_s;
         let ns = |s: f64| (s * 1e9) as u64;
         Stats {
             steps: 1,
@@ -249,7 +252,7 @@ mod tests {
 
     #[test]
     fn follows_the_machine_as_it_heats_up() {
-        let guess = Calibration::default();
+        let guess = Calibration::example();
         let (p, s) = setup(&guess);
         let mut tuner = Tuner::new(&guess, &p, &s, None);
         // 実際の機械は RAM 側が速く、直列時間も違う。400 ステップ後に、発熱で RAM 側が 3 割遅くなる
@@ -283,7 +286,7 @@ mod tests {
     /// 転送待ちの混ざった補正値から始めても、転送しすぎる配置から抜け出す。
     #[test]
     fn recovers_from_a_wrong_calibration() {
-        let truth = Calibration::default();
+        let truth = Calibration::example();
         let mut wrong = truth.clone();
         for q in &mut wrong.points {
             (q.serial_s, q.drag) = (0.4, 0.0);
@@ -307,7 +310,7 @@ mod tests {
 
     #[test]
     fn small_differences_do_not_cause_switching() {
-        let c = Calibration::default();
+        let c = Calibration::example();
         let (p, s) = setup(&c);
         let mut tuner = Tuner::new(&c, &p, &s, None);
         tuner.choose(64);
@@ -320,7 +323,7 @@ mod tests {
 
     #[test]
     fn evicted_layers_move_to_ram() {
-        let c = Calibration::default();
+        let c = Calibration::example();
         let (p, s) = setup(&c);
         let mut tuner = Tuner::new(&c, &p, &s, None);
         let before = tuner.predict(8)[7];

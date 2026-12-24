@@ -52,7 +52,7 @@ Check these in order:
 
 1. Is another app using the CPU or a lot of memory? Densil uses nearly all of your RAM's bandwidth, so other work slows it down a lot.
 2. Is the laptop plugged in?
-3. Have you measured your PC (`densil doctor <model.dnst> --calibrate`)?
+3. Was the PC measured properly? If something heavy was running during the first start, measure again with `densil doctor --measure`.
 4. Is it hot? Laptops run 10–20% slower under sustained load.
 
 To watch what is happening, run `densil top` in another window.

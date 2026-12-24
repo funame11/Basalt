@@ -656,6 +656,9 @@ TEST(Engine, StatsAccountForEveryLayer) {
   EXPECT_LT(s.gpu_busy_ns, s.step_ns);
   EXPECT_LE(i.vram_used, i.vram_budget);
   EXPECT_GT(i.pcie_peak, 1e9);
+  Handle still("GRGR");
+  Handle::ok(densil_engine_info(still.e, &i));
+  EXPECT_EQ(i.pcie_peak, 0);
   densil_layer_time times[8];
   uint32_t n;
   Handle::ok(densil_engine_timeline(h.e, times, 8, &n));

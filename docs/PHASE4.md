@@ -301,8 +301,9 @@ The adjustment while running (`Tuner`) already exists. Steps 1–4 and the savin
 
 ### 6.2 Measuring
 
-- **A small model with random weights is built in RAM and run by the real engine.** Time does not depend on the values of the weights, and nothing has to be downloaded.
-- Measured: speed of the common forms (W4, F4, W8) on the CPU and the integrated GPU, speed of each format on the GPU, PCIe, the slowdown when they run together, and the effect of T.
+- **A small model whose weights are all zero is built in RAM and run by the real engine.** Time does not depend on the values of the weights, and nothing has to be downloaded. The exception is IQ1 to IQ3, which look values up in a table: reading the same entry every time would look faster than it really is, so only those indexes are random.
+- Measured: the fixed cost of a layer, the speed of each format on the GPU and on the RAM side, the slowdown without the integrated GPU, PCIe, and how much streaming delays the RAM side and the GPU. Each is measured for T = 1 to 64.
+- Two FFN sizes are measured to separate the fixed cost from the part proportional to the number of weights.
 - Speed per format differs between PCs, so the estimates in the `hf:` list use these values too.
 - Measurements on battery power are not saved. If measuring fails, Densil starts with default values. Nothing measured is sent anywhere.
 
@@ -412,10 +413,10 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-19** List of hardware and its fingerprint (medium)
   - Depends on: nothing
   - Done when: `doctor` shows the items of 6.1, one of several GPUs can be chosen, and tests that change one item at a time get the right decision on measuring again
-- [ ] **P4-20** Measure the PC with a synthetic model (large)
+- [x] **P4-20** Measure the PC with a synthetic model (large)
   - Depends on: P4-03, P4-04, P4-05, P4-19
   - Done when: it finishes within 30 seconds without a model file, 3 runs agree within 5%, and it can be skipped
-- [ ] **P4-21** Predict from the speed of the PC and the shape and size of the model (large)
+- [x] **P4-21** Predict from the speed of the PC and the shape and size of the model (large)
   - Depends on: P4-06, P4-20
   - Done when: step times of today's Muse Glimmer and Qwen3.8 and of the GSQ-RCO Qwen3.8 are predicted within 15% (provisional) at T = 1, 8, 16 and 64 without calibrating per model, and no values of this PC remain in the code
 - [ ] **P4-22** Choose placement, drafter, integrated GPU, threads and parallelism (medium)

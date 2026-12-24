@@ -32,6 +32,9 @@ class HostMem {
 // 動き出したときに、空いているコアへ移れず 50〜100 ms 止まることがある(実測)。
 std::vector<uint64_t> physical_cores();
 
+// 電池で動いているか。分からなければ、電源につないでいると見なす。
+bool on_battery();
+
 // 計算用のスレッド。呼び出し元も 1 人分を受け持つ。
 class Pool {
  public:

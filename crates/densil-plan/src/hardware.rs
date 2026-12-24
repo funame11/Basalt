@@ -279,7 +279,7 @@ mod os {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Machine;
 
@@ -294,7 +294,7 @@ mod tests {
         }
     }
 
-    fn pc() -> Hardware {
+    pub(crate) fn pc() -> Hardware {
         Hardware {
             gpu: Some(gpu("GPU A", 8)),
             cpu: Cpu {

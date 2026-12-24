@@ -5,6 +5,7 @@ mod doctor;
 mod hub;
 mod language;
 mod launch;
+mod measure;
 mod model;
 mod open;
 mod serve;
