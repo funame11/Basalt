@@ -17,6 +17,11 @@ const BUSY: f64 = 0.85;
 pub struct Tuner {
     /// 実測で更新する係数。
     live: Calibration,
+    /// `live` の、これまでの平均。次の起動のために残す。
+    mean: Calibration,
+    observed: u32,
+    /// 担当を変えた直後か、まだ 1 度も計算していないか。
+    moved: bool,
     plan: Plan,
     sizes: Sizes,
     /// 転送する層の数ごとの担当。
@@ -36,6 +41,9 @@ impl Tuner {
     pub fn new(c: &Calibration, plan: &Plan, s: &Sizes, fixed: Option<u32>) -> Self {
         let mut t = Self {
             live: c.clone(),
+            mean: c.clone(),
+            observed: 0,
+            moved: true,
             plan: plan.clone(),
             sizes: s.clone(),
             options: Vec::new(),
@@ -47,6 +55,18 @@ impl Tuner {
         };
         t.evict(0);
         t
+    }
+
+    /// 実測で直した係数の、平均。
+    ///
+    /// 最後の値は、発熱や、たまたま遅かったステップの影響を受けている。
+    pub fn learned(&self) -> &Calibration {
+        &self.mean
+    }
+
+    /// 次の 1 ステップは、重みを送り直すので、いつもより長くかかるか。
+    pub fn moved(&self) -> bool {
+        self.moved
     }
 
     pub fn streamed(&self) -> u32 {
@@ -132,6 +152,7 @@ impl Tuner {
             return None;
         }
         self.streamed = best;
+        self.moved = true;
         self.regret = 0.0;
         self.changes += 1;
         Some(self.places())
@@ -142,7 +163,7 @@ impl Tuner {
         let t = tokens as f64;
         let sec = |ns: u64| ns as f64 / 1e9;
         let step = sec(s.step_ns);
-        if step <= 0.0 {
+        if step <= 0.0 || std::mem::take(&mut self.moved) {
             return Ok(());
         }
         let p = self.live.at(t);
@@ -188,6 +209,14 @@ impl Tuner {
             q.ram_side *= ram.powf(near);
             q.pcie *= pcie.powf(near);
             q.serial_s *= serial.powf(near);
+        }
+        // 長く動かしたら、古いステップの重みを下げる
+        self.observed = (self.observed + 1).min(500);
+        let share = 1.0 / f64::from(self.observed);
+        for (m, q) in self.mean.points.iter_mut().zip(&self.live.points) {
+            m.ram_side += (q.ram_side - m.ram_side) * share;
+            m.pcie += (q.pcie - m.pcie) * share;
+            m.serial_s += (q.serial_s - m.serial_s) * share;
         }
         Ok(())
     }

@@ -312,9 +312,9 @@ The adjustment while running (`Tuner`) already exists. Steps 1–4 and the savin
 | Decision | Basis |
 |---|---|
 | Placement of layers (resident, transferred, RAM) | Smallest layers become resident first, and the rest is split for the shortest predicted time |
-| Drafter (DFlash-2, MTP, small model, none) and number of candidates | Measured: with 8 requests, dropping DFlash-2 is **35% faster**. Today this is manual |
+| Drafter (DFlash-2, MTP, small model, none) and number of candidates | Chosen by predicted speed. With several requests, the drafter is kept if the difference is under 5%, because it is faster once fewer requests are running. Results are in [BASELINE](BASELINE.md#speed-with-automatic-settings) |
 | Whether to use the integrated GPU | On this PC a step goes from 210 to 189 ms (measured, 1 run each). Off where it is slow |
-| Threads | 6, 10 and 16 made no difference on this PC (measured, 1 run each), so only a few candidates are checked |
+| Threads | With one request, the default, 6 and 16 were within 4% on this PC (mean of 3 runs), so the default is kept. If you set a number, the PC is measured with that number |
 | Parallelism | The number that fits in VRAM with the highest total speed |
 
 - `run` maximizes the speed of one request, and `serve` the total at the given parallelism.
@@ -419,13 +419,13 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-21** Predict from the speed of the PC and the shape and size of the model (large)
   - Depends on: P4-06, P4-20
   - Done when: step times of today's Muse Glimmer and Qwen3.8 and of the GSQ-RCO Qwen3.8 are predicted within 15% (provisional) at T = 1, 8, 16 and 64 without calibrating per model, and no values of this PC remain in the code
-- [ ] **P4-22** Choose placement, drafter, integrated GPU, threads and parallelism (medium)
+- [x] **P4-22** Choose placement, drafter, integrated GPU, threads and parallelism (medium)
   - Depends on: P4-16, P4-21
   - Done when: with 1, 4 and 8 requests it reaches 95% or more of the best manual setting, and output is bit-identical under every setting it can choose
-- [ ] **P4-23** Save the corrections learned while running (small)
+- [x] **P4-23** Save the corrections learned while running (small)
   - Depends on: P4-21
   - Done when: on the second start, predictions for the first 20 steps are closer than on the first. Values from battery power or low memory are not saved
-- [ ] **P4-24** Check with virtual PCs and with this PC constrained (medium)
+- [x] **P4-24** Check with virtual PCs and with this PC constrained (medium)
   - Depends on: P4-22
   - Done when: at least 8 virtual PCs are within 5% of the best by brute force, 5 constrained settings of this PC reach 95% or more of the best manual setting, and `doctor --report` exists
 

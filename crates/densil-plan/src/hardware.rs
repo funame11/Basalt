@@ -19,6 +19,12 @@ pub enum Power {
     Unknown,
 }
 
+impl Power {
+    pub fn now() -> Self {
+        os::power()
+    }
+}
+
 /// PC の構成。メモリの空きのように、いつも変わる値は含めない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hardware {

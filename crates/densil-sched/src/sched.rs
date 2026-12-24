@@ -796,8 +796,9 @@ impl Scheduler {
         }
         let out = b.wait(ticket)?.outputs;
         let took = b.stats()?.since(&before);
+        let usual = !self.tuner.as_ref().is_some_and(Tuner::moved);
         self.times
-            .observe_step(tokens.len(), took.step_ns as f64 / 1e9);
+            .observe_step(tokens.len(), took.step_ns as f64 / 1e9, usual);
         if let Some(t) = &mut self.tuner {
             t.observe(tokens.len(), &took)?;
         }

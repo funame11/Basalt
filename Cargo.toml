@@ -40,3 +40,9 @@ windows = { version = "0.101", features = ["Win32_Graphics_Dxgi", "Win32_Storage
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+# 配置を何万通りも試すので、最適化しないと試験に時間がかかる
+[profile.dev.package.densil-plan]
+opt-level = 2
+[profile.dev.package.densil-sched]
+opt-level = 1

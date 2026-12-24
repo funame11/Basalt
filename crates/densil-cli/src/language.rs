@@ -173,6 +173,10 @@ const HELP: &[(&str, &str)] = &[
         "この PC の速さを測り直して保存する。モデルは要らない",
     ),
     (
+        "Write this PC's hardware and measured speeds to a JSON file you can share. It holds no names, paths or serial numbers",
+        "この PC の構成と測った速さを、共有できる JSON ファイルに書く。名前、ファイルの場所、固有の番号は含まない",
+    ),
+    (
         "Don't measure this PC's speed on the first start; use standard values",
         "初回に PC の速さを測らず、標準の値を使う",
     ),

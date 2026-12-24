@@ -1,7 +1,7 @@
 //! 環境と配置計画の表示。
 
-use crate::measure;
 use crate::open::{Settings, start};
+use crate::{measure, report};
 use densil_core::{Result, pick, say, tr};
 use densil_plan::hardware::{Hardware, Power};
 use densil_plan::{Machine, Place, Region, Reserve, machine};
@@ -20,6 +20,9 @@ pub struct Doctor {
     /// Measure this PC's speed again and save the result. No model is needed
     #[arg(long)]
     measure: bool,
+    /// Write this PC's hardware and measured speeds to a JSON file you can share. It holds no names, paths or serial numbers
+    #[arg(long, value_name = "FILE")]
+    report: Option<PathBuf>,
     /// Load the model, measure its speed on this PC and save the result
     #[arg(long, requires = "model")]
     calibrate: bool,
@@ -47,13 +50,24 @@ pub fn doctor(a: Doctor) -> Result<()> {
         mib(r.ram)
     );
     if a.measure {
-        measure::run(&machine, true)?;
+        measure::run(&machine, options.threads, true)?;
     }
-    let Some(model) = &a.model else {
+    let p = match &a.model {
+        Some(model) => Some(Prepared::on(machine.clone(), model, &options)?),
+        None => None,
+    };
+    p.iter().for_each(show);
+    if let Some(path) = &a.report {
+        report::write(&machine, options.threads, p.as_deref(), path)?;
+        say!(
+            "Report    written to {}. Nothing was sent anywhere",
+            "報告      {} に書きました。どこへも送っていません",
+            path.display()
+        );
+    }
+    let Some(p) = p else {
         return Ok(());
     };
-    let p = Prepared::on(machine, model, &options)?;
-    show(&p);
     if a.calibrate {
         let mut r = start(p, Config::default())?;
         let i = r.engine.info()?;
@@ -280,6 +294,10 @@ fn show(p: &Prepared) {
         plan.predicted.step_s * 1e3,
         p.tokens,
         match p.basis {
+            Basis::Learned => pick(
+                "corrected while running before",
+                "前に動かしたときに直した係数",
+            ),
             Basis::Calibrated => pick("measured with this model", "このモデルで測った係数"),
             Basis::Measured => pick("measured on this PC", "この PC で測った係数"),
             Basis::Standard => pick(

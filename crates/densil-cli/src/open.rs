@@ -102,7 +102,7 @@ impl Open {
         let o = self.settings.options(parallel);
         let m = Machine::detect(o.gpu.as_deref())?;
         if !self.settings.no_measure {
-            ONCE.call_once(|| measure::if_needed(&m));
+            ONCE.call_once(|| measure::if_needed(&m, o.threads));
         }
         Prepared::on(m, &self.model, &o)
     }

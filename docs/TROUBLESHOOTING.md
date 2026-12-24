@@ -52,7 +52,7 @@ Check these in order:
 
 1. Is another app using the CPU or a lot of memory? Densil uses nearly all of your RAM's bandwidth, so other work slows it down a lot.
 2. Is the laptop plugged in?
-3. Was the PC measured properly? If something heavy was running during the first start, measure again with `densil doctor --measure`.
+3. Was the PC measured properly? If something heavy was running during the first start, measure again with `densil doctor --measure`. Corrections saved for each model then start over from the new values.
 4. Is it hot? Laptops run 10–20% slower under sustained load.
 
 To watch what is happening, run `densil top` in another window.
@@ -61,7 +61,7 @@ To watch what is happening, run `densil top` in another window.
 Densil reads input at about 50 tokens per second, so a long document can take minutes. When a later request starts with the same text, Densil reuses the part it has already read.
 
 **Requests sent together run one after another.**
-Densil runs only as many at once as it can without losing speed, and the rest wait. For the built-in models on 8 GB of VRAM, that is 4. `densil serve <model.dnst> --parallel 8` raises the number, but each request gets slower. For around 8 at once, adding `--no-draft` gives a higher total speed.
+Densil runs only as many at once as it can without losing speed, and the rest wait. For the built-in models on 8 GB of VRAM, that is 4. `densil serve <model.dnst> --parallel 8` raises the number, but each request gets slower. Densil decides whether to use a drafter based on that number.
 
 **"Running without the drafter" or "the plan leaves out the drafter".**
 There is not enough VRAM for speculative decoding (this also applies to "The small model for drafting does not fit in VRAM"), and speed drops to less than half. Close apps that use the GPU, or lower `--parallel`.

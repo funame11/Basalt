@@ -305,8 +305,12 @@ impl Speeds {
         !self.points.is_empty() && ordered && good(self.step_s) && self.points.iter().all(point)
     }
 
-    pub fn path() -> Option<PathBuf> {
-        Some(folder()?.join("speed.json"))
+    /// `threads` は、利用者が指定した計算のスレッド数。CPU の速さが変わるので、分けて保存する。
+    pub fn path(threads: u32) -> Option<PathBuf> {
+        Some(folder()?.join(match threads {
+            0 => "speed.json".into(),
+            n => format!("speed-{n}-threads.json"),
+        }))
     }
 
     pub fn save(&self, path: &Path, fingerprint: Fingerprint) -> Result<()> {

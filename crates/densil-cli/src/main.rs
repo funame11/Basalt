@@ -8,6 +8,7 @@ mod launch;
 mod measure;
 mod model;
 mod open;
+mod report;
 mod serve;
 mod top;
 
