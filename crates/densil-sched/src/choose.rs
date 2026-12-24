@@ -17,8 +17,10 @@ impl Method {
     /// 1 件あたり `checked` トークン(確定済みの 1 個を含む)を検証したとき、1 件が平均して進む数。
     fn progress(self, checked: f64, sequences: u32) -> f64 {
         // DFlash-2 の木を、6 種類の文章で測った値(docs/DESIGN.md 3.3)
-        const TREE: [(f64, f64); 7] = [
+        const TREE: [(f64, f64); 8] = [
             (1.0, 1.0),
+            // 1 つ目の候補は当たりやすい。8 件を同時に進めた実測では、候補の 8 割近くが当たった
+            (2.0, 1.7),
             (4.0, 2.52),
             (8.0, 3.31),
             (12.0, 3.73),
@@ -33,7 +35,7 @@ impl Method {
             Self::Of(Drafter::Mtp) => 0.88,
             Self::Small => 0.75,
         };
-        let i = TREE.partition_point(|p| p.0 < checked).clamp(1, 6);
+        let i = TREE.partition_point(|p| p.0 < checked).clamp(1, 7);
         let ((a, x), (b, y)) = (TREE[i - 1], TREE[i]);
         let w = ((checked - a) / (b - a)).clamp(0.0, 1.0);
         // 何件かあるときは、当たりやすい候補から選ぶので、均等に分けるより多く進む(docs/BASELINE.md)
