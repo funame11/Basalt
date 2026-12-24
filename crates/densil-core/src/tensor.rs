@@ -483,7 +483,7 @@ mod tests {
             "blk.0.output.weight",
             "attn_q.weight",
             "blk.x.attn_q.weight",
-            "blk.0.attn_q.bias",
+            "blk.0.ffn_up.bias",
             "",
         ] {
             assert_eq!(TensorRole::parse(bad), None, "{bad}");

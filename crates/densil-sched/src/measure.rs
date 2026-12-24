@@ -5,7 +5,8 @@
 //! モデルのファイルは要らない。
 
 use densil_core::{
-    Encoding, Factors, LayerConfig, LinearConfig, ModelConfig, Result, Structure, TensorKind, TensorRole,
+    Encoding, Factors, LayerConfig, LinearConfig, ModelConfig, Result, Structure, TensorKind,
+    TensorRole,
 };
 use densil_engine::{Backend, NONE, Native, NativeConfig, Pick, Sampling, SeqView, Step, Token};
 use densil_format::dnst::{Blob, Entry, Index};

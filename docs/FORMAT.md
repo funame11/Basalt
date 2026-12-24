@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/FORMAT.md">日本語</a></sub>
 
-# `.dnst` v2
+# `.dnst` v3
 
 A file format that holds the main model, the drafter and the tokenizer in one file. Only `crates/densil-format/src/dnst.rs` reads and writes it; the compute engine just receives memory addresses.
 
@@ -27,7 +27,7 @@ All numbers are little-endian. Every section starts on a 4,096-byte boundary, an
 | 40 | 32 bytes | BLAKE3 of the index |
 | 72 | 32 bytes | BLAKE3 of bytes 0–71 |
 
-Versions 1 and 2 are read. An incompatible change increments the version. Version 2 added `first_row`, `from` and `source` to the index.
+Versions 1 to 3 are read. An incompatible change increments the version. Version 2 added `first_row`, `from` and `source` to the index. Version 3 added `model.factors` and new entries in `model.structure`.
 
 ### Index
 
