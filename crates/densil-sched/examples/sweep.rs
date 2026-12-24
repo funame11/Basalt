@@ -49,6 +49,7 @@ fn main() -> Result<()> {
             Some(("heat", v)) => heat = v.parse().map_err(|_| bad())?,
             None if a == "auto" => manual = false,
             None if a == "no-draft" => o.draft = false,
+            None if a == "mtp" => o.drafter = Some(densil_core::Drafter::Mtp),
             _ => return Err(bad()),
         }
     }

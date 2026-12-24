@@ -4,7 +4,7 @@ use crate::hub::{self, Address, Source, fetch, head_of_file, left};
 use crate::model;
 use densil_core::{Error, Result, pick, say, tr};
 use densil_format::convert::{Quant, outline};
-use densil_format::dnst::{Dnst, Index};
+use densil_format::dnst::{Dnst, Draft, Index};
 use densil_format::gguf::Gguf;
 use densil_format::tokenizer::TokenizerSpec;
 use densil_plan::Place;
@@ -210,7 +210,7 @@ fn check_text<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<()> {
     let spec = TokenizerSpec::from_meta(&g.meta)?;
     let t = Tokenizer::new(&spec)?;
     if let Some(c) = &spec.chat_template {
-        ChatTemplate::new(c, t.bos_text())?;
+        ChatTemplate::new(c, t.bos_text(), t.eos_text())?;
     }
     Ok(())
 }
@@ -334,16 +334,12 @@ fn link(
     let index = outline(&g, d.transpose()?.as_ref())?;
     show(&index)?;
     fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
-    let all = index
-        .tensors
-        .iter()
-        .chain(index.draft.iter().flat_map(|d| &d.tensors));
-    // ドラフターはいつも写す
-    let main = index.tensors.len();
-    let written = all
-        .enumerate()
-        .filter(|(i, t)| *i >= main || t.from.is_empty());
-    let need = written.map(|(_, t)| t.blob.len).sum::<u64>() + (64 << 20);
+    let of = |d: &'_ Option<Draft>| d.iter().flat_map(|d| d.tensors.clone()).collect::<Vec<_>>();
+    // 専用のドラフターはいつも写す。本体と MTP は、形式を変えるものだけ
+    let (draft_copy, mtp) = (of(&index.draft), of(&index.mtp));
+    let own = index.tensors.iter().chain(&mtp);
+    let written = own.filter(|t| t.from.is_empty()).chain(&draft_copy);
+    let need = written.map(|t| t.blob.len).sum::<u64>() + (64 << 20);
     let free = free_space(&dir)?;
     if free < need {
         return Err(no_space(need, free));

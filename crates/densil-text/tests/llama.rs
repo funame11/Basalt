@@ -11,7 +11,12 @@ fn matches_llama_cpp() {
     let path = std::env::var("DENSIL_DNST").expect("DENSIL_DNST が必要");
     let spec = Dnst::open(path.as_ref()).unwrap().tokenizer().unwrap();
     let t = Tokenizer::new(&spec).unwrap();
-    let chat = ChatTemplate::new(spec.chat_template.as_deref().unwrap(), t.bos_text()).unwrap();
+    let chat = ChatTemplate::new(
+        spec.chat_template.as_deref().unwrap(),
+        t.bos_text(),
+        t.eos_text(),
+    )
+    .unwrap();
     let want: Value = serde_json::from_str(include_str!("fixtures/llama.json")).unwrap();
     let ids = |v: &Value| -> Vec<u32> { serde_json::from_value(v["tokens"].clone()).unwrap() };
     let mut wrong = Vec::new();

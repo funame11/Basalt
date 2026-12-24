@@ -17,13 +17,64 @@ pub struct Node {
     pub given: f64,
 }
 
+/// 候補を出す部品。どれも、いまの節に続くトークンと、それが当たる見込みを答える。
+///
+/// 本体が選ぶトークンは、候補によらない。見込みが外れても、遅くなるだけで出力は変わらない。
+pub trait Guess {
+    /// 深さ `depth` の候補を `out` に加える。`from` は、親の節を出したときに返した印。根では 0。
+    fn after(&self, depth: usize, from: usize, out: &mut Vec<Next>);
+}
+
+/// 次のトークンの候補。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Next {
+    pub token: u32,
+    /// 親まで当たったとき、このトークンも当たる見込み。
+    pub given: f64,
+    /// この先をさらに尋ねるときに渡す印。`None` なら、先はない。
+    pub to: Option<usize>,
+}
+
+/// ドラフターが返した表を、補正した自信で読む。
+pub struct Scored<'a> {
+    pub lattice: &'a Lattice,
+    pub temperature: f64,
+}
+
+impl Guess for Scored<'_> {
+    fn after(&self, depth: usize, from: usize, out: &mut Vec<Next>) {
+        let (l, n) = (self.lattice, self.lattice.top_k);
+        let ids = l.ids.chunks(n).nth(depth).unwrap_or(&[]);
+        let row = match l.chain {
+            true => depth * n,
+            false => (depth * n + from) * n,
+        };
+        let row = l.scores.get(row..row + n).unwrap_or(&[]);
+        let top = row.iter().copied().fold(f32::MIN, f32::max);
+        let w = |s: &f32| (f64::from(s - top) / self.temperature).exp();
+        let z: f64 = row.iter().map(w).sum();
+        out.extend(
+            ids.iter()
+                .zip(row)
+                .enumerate()
+                .map(|(i, (&token, s))| Next {
+                    token,
+                    given: w(s) / z,
+                    // 1 つずつ出すドラフターは、1 番目の候補の続きだけを知っている
+                    to: (!l.chain || i == 0).then_some(i),
+                }),
+        );
+    }
+}
+
+/// 候補を出す部品の数の上限。
+const SOURCES: usize = 2;
+
 struct Candidate {
     node: Node,
     depth: usize,
-    /// 候補の表での番号。n-gram だけの候補にはない。
-    k: Option<usize>,
-    /// n-gram の列の上にあるか。
-    repeated: bool,
+    /// 部品ごとの、この先を尋ねるときの印。
+    to: [Option<usize>; SOURCES],
 }
 
 impl PartialEq for Candidate {
@@ -48,9 +99,7 @@ impl Ord for Candidate {
 
 /// 1 つの系列の木を、見込みの高い節から順に取り出す。
 pub struct Grower<'a> {
-    lattice: Option<&'a Lattice>,
-    temperature: f64,
-    repeat: Option<(&'a [u32], f64)>,
+    sources: [Option<&'a dyn Guess>; SOURCES],
     max_depth: usize,
     /// 候補にもかける制約。根まで進めた状態で受け取り、同じ状態で返す。
     rule: Rule,
@@ -62,24 +111,16 @@ pub struct Grower<'a> {
 const OUTSIDE: f64 = 0.05;
 
 impl<'a> Grower<'a> {
-    /// `repeat` は、過去の文から見つけた続きと、それが 1 つずつ当たる見込み。
-    pub fn new(
-        lattice: Option<&'a Lattice>,
-        temperature: f64,
-        repeat: Option<(&'a [u32], f64)>,
-        max_depth: usize,
-        rule: Rule,
-    ) -> Self {
+    /// 同じトークンを 2 つ以上の部品が出したら、高いほうの見込みを使う。
+    pub fn new(sources: [Option<&'a dyn Guess>; SOURCES], max_depth: usize, rule: Rule) -> Self {
         let mut g = Self {
-            lattice,
-            temperature,
-            repeat,
+            sources,
             max_depth,
             rule,
             heap: BinaryHeap::new(),
             nodes: Vec::new(),
         };
-        g.expand(None, 1.0, 0, lattice.map(|_| 0), true);
+        g.expand(None, 1.0, 0, sources.map(|s| s.map(|_| 0)));
         g
     }
 
@@ -102,7 +143,7 @@ impl<'a> Grower<'a> {
         if let Some(c) = self.heap.pop() {
             let at = self.nodes.len();
             self.nodes.push(c.node);
-            self.expand(Some(at), c.node.p, c.depth + 1, c.k, c.repeated);
+            self.expand(Some(at), c.node.p, c.depth + 1, c.to);
         }
     }
 
@@ -112,32 +153,26 @@ impl<'a> Grower<'a> {
         parent: Option<usize>,
         p: f64,
         depth: usize,
-        k: Option<usize>,
-        repeated: bool,
+        from: [Option<usize>; SOURCES],
     ) {
         if depth >= self.max_depth {
             return;
         }
-        let mut next: Vec<(u32, f64, Option<usize>, bool)> = Vec::new();
-        if let (Some(l), Some(k)) = (self.lattice, k) {
-            let n = l.top_k;
-            let ids = l.ids.chunks(n).nth(depth).unwrap_or(&[]);
-            let row = (depth * n + k) * n;
-            let row = l.scores.get(row..row + n).unwrap_or(&[]);
-            let top = row.iter().copied().fold(f32::MIN, f32::max);
-            let w = |s: &f32| (f64::from(s - top) / self.temperature).exp();
-            let z: f64 = row.iter().map(w).sum();
-            for (i, (&id, s)) in ids.iter().zip(row).enumerate() {
-                next.push((id, w(s) / z, Some(i), false));
-            }
-        }
-        if let Some((tokens, q)) = self.repeat
-            && repeated
-            && let Some(&id) = tokens.get(depth)
-        {
-            match next.iter_mut().find(|n| n.0 == id) {
-                Some(n) => (n.1, n.3) = (n.1.max(q), true),
-                None => next.push((id, q, None, true)),
+        let mut next: Vec<(u32, f64, [Option<usize>; SOURCES])> = Vec::new();
+        let mut found = Vec::new();
+        for (i, (source, from)) in self.sources.iter().zip(from).enumerate() {
+            let (Some(source), Some(from)) = (source, from) else {
+                continue;
+            };
+            source.after(depth, from, &mut found);
+            for f in found.drain(..) {
+                let at = next.iter().position(|n| n.0 == f.token);
+                let at = at.unwrap_or_else(|| {
+                    next.push((f.token, 0.0, [None; SOURCES]));
+                    next.len() - 1
+                });
+                next[at].1 = next[at].1.max(f.given);
+                next[at].2[i] = f.to;
             }
         }
         if self.rule.is_some() && !next.is_empty() {
@@ -150,7 +185,7 @@ impl<'a> Grower<'a> {
             let scale = 1.0 / (left + OUTSIDE).min(1.0);
             next.iter_mut().for_each(|n| n.1 *= scale);
         }
-        for (token, given, k, repeated) in next {
+        for (token, given, to) in next {
             self.heap.push(Candidate {
                 node: Node {
                     token,
@@ -159,8 +194,7 @@ impl<'a> Grower<'a> {
                     given,
                 },
                 depth,
-                k,
-                repeated,
+                to,
             });
         }
     }
@@ -221,6 +255,16 @@ pub struct Repeat {
     long: bool,
 }
 
+impl Guess for Repeat {
+    fn after(&self, depth: usize, _: usize, out: &mut Vec<Next>) {
+        out.extend(self.tokens.get(depth).map(|&token| Next {
+            token,
+            given: self.p,
+            to: Some(0),
+        }));
+    }
+}
+
 impl Ngram {
     /// `tokens` の最後の並びと同じ所を探す。前回からの続きだけを索引に加える。
     pub fn find(&mut self, tokens: &[u32], most: usize) -> Option<Repeat> {
@@ -267,10 +311,26 @@ mod tests {
     fn lattice(depth: usize, scores: [f32; 2]) -> Lattice {
         Lattice {
             top_k: 2,
+            chain: false,
             ids: (0..depth as u32)
                 .flat_map(|d| [10 * d, 10 * d + 1])
                 .collect(),
             scores: scores.repeat(2 * depth),
+        }
+    }
+
+    fn scored(lattice: &Lattice, temperature: f64) -> Scored<'_> {
+        Scored {
+            lattice,
+            temperature,
+        }
+    }
+
+    fn repeat(tokens: &[u32], p: f64) -> Repeat {
+        Repeat {
+            tokens: tokens.to_vec(),
+            p,
+            long: false,
         }
     }
 
@@ -282,7 +342,8 @@ mod tests {
     fn takes_the_most_likely_nodes_first() {
         // 1 番目の候補が 0.8、2 番目が 0.2
         let l = lattice(3, [4f32.ln(), 0.0]);
-        let mut g = Grower::new(Some(&l), 1.0, None, 3, Rule::default());
+        let sharp = scored(&l, 1.0);
+        let mut g = Grower::new([Some(&sharp), None], 3, Rule::default());
         grow(&mut g, 5);
         let got: Vec<_> = g.nodes.iter().map(|n| (n.token, n.parent)).collect();
         let first = [(0, None), (10, Some(0)), (20, Some(1)), (1, None)];
@@ -299,15 +360,36 @@ mod tests {
                 .all(|(i, n)| n.parent.is_none_or(|p| p < i))
         );
         // 温度を上げると、自信が下がる
-        let flat = Grower::new(Some(&l), 4.0, None, 3, Rule::default());
+        let flat = scored(&l, 4.0);
+        let flat = Grower::new([Some(&flat), None], 3, Rule::default());
         assert!(flat.peek().unwrap() < 0.7);
+    }
+
+    #[test]
+    fn chains_branch_only_from_the_first_candidate() {
+        let mut l = lattice(3, [4f32.ln(), 0.0]);
+        (l.chain, l.scores) = (true, [4f32.ln(), 0.0].repeat(3));
+        let table = scored(&l, 1.0);
+        let mut g = Grower::new([Some(&table), None], 5, Rule::default());
+        grow(&mut g, 100);
+        let got: Vec<_> = g.nodes.iter().map(|n| (n.token, n.parent)).collect();
+        let want = [
+            (0, None),
+            (10, Some(0)),
+            (20, Some(1)),
+            (1, None),
+            (11, Some(0)),
+            (21, Some(1)),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]
     fn repeats_join_the_same_tree() {
         let l = lattice(2, [4f32.ln(), 0.0]);
         // 1 つ目は候補と重なり、2 つ目は重ならず、3 つ目は候補より深い
-        let mut g = Grower::new(Some(&l), 1.0, Some((&[1, 77, 78], 0.9)), 5, Rule::default());
+        let (table, again) = (scored(&l, 1.0), repeat(&[1, 77, 78], 0.9));
+        let mut g = Grower::new([Some(&table), Some(&again)], 5, Rule::default());
         grow(&mut g, 4);
         let got: Vec<_> = g.nodes.iter().map(|n| (n.token, n.parent)).collect();
         assert_eq!(got, [(1, None), (77, Some(0)), (0, None), (78, Some(1))]);
@@ -317,7 +399,8 @@ mod tests {
         same.dedup();
         assert_eq!(same.len(), g.nodes.len(), "同じ親に同じ子は 1 つだけ");
         // n-gram だけでも木になる
-        let mut g = Grower::new(None, 1.0, Some((&[5, 6], 0.5)), 1, Rule::default());
+        let again = repeat(&[5, 6], 0.5);
+        let mut g = Grower::new([None, Some(&again)], 1, Rule::default());
         grow(&mut g, 9);
         assert_eq!(g.nodes.len(), 1, "深さの上限");
     }

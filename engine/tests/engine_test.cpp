@@ -236,7 +236,7 @@ struct Handle {
       const uint32_t p = place(places[l]);
       ls.push_back({p, 1u << p | (o.movable ? 6u : 0u), places[l] >= 'a', global(l) ? 0u : WINDOW, global(l) ? 0.f : 5e5f});
     }
-    const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS};
+    const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS, DENSIL_DRAFT_DFLASH2, 0};
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HEAD_DIM, c.vocab = V;
     c.context = CONTEXT, c.max_batch = 64, c.max_picks = 32, c.max_seqs = 8, c.global_blocks = c.local_blocks = BLOCKS, c.threads = 4, c.use_igpu = o.igpu;
@@ -336,7 +336,7 @@ struct Handle {
     std::vector<densil_draft> d;
     for (size_t i = 0; i < qs.size(); ++i) d.push_back({qs[i].view(), next[i], 0});
     std::pair<std::vector<uint32_t>, ref::Vec> r{qs.size() * (BLOCK - 1) * TOP, qs.size() * (BLOCK - 1) * TOP * TOP};
-    ok(densil_draft_run(e, d.data(), uint32_t(d.size()), r.first.data(), r.second.data()));
+    ok(densil_draft_run(e, d.data(), uint32_t(d.size()), r.first.data(), r.second.data(), nullptr));
     return r;
   }
 };
@@ -690,7 +690,7 @@ TEST(Engine, RefusesWhatDoesNotFit) {
   const uint32_t both[] = {0, 1};
   const densil_commit c{{ok, gone, 2, 400}, both, 2, 0, DENSIL_NONE, 0};
   EXPECT_EQ(densil_step_commit(h.e, k, &c, 1), DENSIL_INVALID) << "兄弟は 1 本の枝ではない";
-  EXPECT_EQ(densil_draft_run(h.e, nullptr, 0, nullptr, nullptr), DENSIL_INVALID) << "ドラフターがない";
+  EXPECT_EQ(densil_draft_run(h.e, nullptr, 0, nullptr, nullptr, nullptr), DENSIL_INVALID) << "ドラフターがない";
   EXPECT_EQ(densil_step_wait(h.e, k, nullptr, nullptr), DENSIL_INVALID);
 }
 

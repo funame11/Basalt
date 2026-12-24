@@ -36,7 +36,8 @@ Versions 1 and 2 are read. An incompatible change increments the version. Versio
 | `name`, `model`, `sampling` | Model name, structure (`densil_core::ModelConfig`), and recommended sampling settings |
 | `tensors` | Tensors of the main model: name, format, `first_row`, rows, columns, offset, size, BLAKE3, `from` |
 | `tokenizer` | Offset, size and BLAKE3 of the tokenizer definition (JSON) |
-| `draft` | The drafter: its configuration and list of tensors. `null` if there is none |
+| `draft` | The separate drafter (DFlash-2): its configuration and list of tensors. `null` if there is none |
+| `mtp` | The MTP layer that comes with the model, in the same form as `draft`. Left out if there is none |
 | `source` | Path and size of the original GGUF, if some tensors are read from it |
 
 `model.structure` describes how a model family computes. Older files without it are read as Muse Glimmer. `model.layers[].linear` marks linear attention layers, whose dimensions are in `model.linear`. `model.rope_factors` comes from `rope_freqs.weight` in the GGUF. If the GGUF has no output head, `token_embd` is also stored as `output`.
@@ -78,11 +79,12 @@ The minimum is stored as the product `min_base × min_mul` because it needs up t
 | 16-bit and 32-bit matrices, in a file with no quantized matrices | `q4_k`. The output head and the small matrices for linear attention's `α` and `β` become `q6_k` |
 | Matrices named with `--quant-attention` or `--quant-output` in `densil convert` | The given `q4_k` or `q6_k`. Matrices already smaller than that stay as they are |
 | Normalization and other vectors | `f32` |
-| Drafter matrices (Q8_0, BF16 and others) | `q4_k`. Weights not used in matrix products become `bf16` |
+| DFlash-2 matrices (Q8_0, BF16 and others) | `q4_k`. Weights not used in matrix products become `bf16` |
 
 - **`densil launch <model.gguf>` does not copy the weights.** Tensors used as they are point into the GGUF through `from`. Only the tensors that change format and the drafter are written to this file. Nothing moves to `int4_group`.
 - `attn_q` in Qwen3.5–3.8 holds Q and the gate side by side for each head, so it is split into `attn_q` and `attn_gate`. `post_attention_norm` in the GGUF is the normalization before the FFN, so it is stored as `ffn_norm`.
-- Image input and the extra lookahead layers (MTP) are not stored.
+- If a Qwen3.5–3.8 GGUF includes an MTP layer, it is stored in `mtp` without changing its formats.
+- Image input is not stored.
 
 ## Detecting damage
 

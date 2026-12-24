@@ -60,12 +60,16 @@ pub struct Draft<'a> {
     pub seq: SeqView<'a>,
     /// まだ本体に渡していない、確定済みの最後のトークン。
     pub token: u32,
+    /// 1 つずつ出すドラフターで、1 番目の候補が当たり続ける見込みがこれを下回ったら、先をやめる。
+    pub least: f32,
 }
 
 /// 1 つの系列の、続きの候補。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Lattice {
     pub top_k: usize,
+    /// 1 つずつ出したか。点数は、前の位置の 1 番目に続くものだけで、[先の位置][候補] になる。
+    pub chain: bool,
     /// [先の位置][候補]
     pub ids: Vec<u32>,
     /// [先の位置][前の候補][候補]。先頭の位置では、前の候補によらない。
@@ -88,6 +92,8 @@ pub struct DraftLimits {
     /// 先読みする位置の数。
     pub depth: u32,
     pub top_k: u32,
+    /// 1 つずつ出すか。先まで求めるほど時間がかかる。
+    pub chain: bool,
 }
 
 /// 受け付けられる大きさ。

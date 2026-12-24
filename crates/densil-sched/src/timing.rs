@@ -65,6 +65,18 @@ impl StepTimes {
         }
     }
 
+    /// 1 つずつ出すドラフターで、`depth` 個先まで求めた時間。
+    pub fn observe_round(&mut self, depth: usize, seconds: f64) {
+        let each = seconds / depth.max(1) as f64;
+        self.draft += 0.2 * (each.min(4.0 * self.draft + 1e-3) - self.draft);
+    }
+
+    /// 1 つずつ出すドラフターで、もう 1 つ先を求めて計算する時間。`sequences` 個のうち 1 つの分。
+    pub fn deeper(&self, sequences: usize) -> f64 {
+        let n = sequences.min(self.model.len() / 8).max(1);
+        self.draft / n as f64 + (self.step(8 * n) - self.step(4 * n)).max(0.0) / (4 * n) as f64
+    }
+
     /// `limit` 秒に収まる最大のトークン数。1 つも収まらなければ 0。
     pub fn largest(&self, limit: f64) -> usize {
         (1..=self.model.len())

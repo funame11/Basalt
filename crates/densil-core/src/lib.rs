@@ -10,4 +10,4 @@ pub use config::{DraftConfig, LayerConfig, LinearConfig, ModelConfig, Structure}
 pub use error::{Error, Result, Shortage};
 pub use lang::pick;
 pub use meta::{Meta, Value};
-pub use tensor::{DraftKind, Encoding, TensorKind, TensorRole};
+pub use tensor::{DraftKind, Drafter, Encoding, TensorKind, TensorRole};

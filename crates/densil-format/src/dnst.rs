@@ -80,25 +80,34 @@ impl Draft {
     /// 本体と組み合わせて計算できるかを確かめる。できなくても、本体だけなら動かせる。
     pub fn check(&self, c: &ModelConfig) -> Result<()> {
         self.config.check_target(c)?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         for t in &self.tensors {
             let role = DraftKind::parse(&t.name)
-                .filter(|(_, l)| l.is_none_or(|l| l < self.config.n_layer))
+                .filter(|(k, l)| {
+                    k.is_in(self.config.kind) && l.is_none_or(|l| l < self.config.n_layer)
+                })
                 .ok_or_else(|| {
                     Error::unsupported(tr!("drafter tensor {}", "ドラフターのテンソル {}", t.name))
                 })?;
-            if (t.rows, t.cols) != self.config.shape(role.0) {
+            let (rows, cols) = self.config.shape(role.0);
+            // 行の途中で形式が変わる行列は、続きの行を別の項目で持つ
+            let next = seen.entry(role).or_insert(0);
+            let fits = t.first_row == *next && t.rows <= rows - *next && t.cols == cols;
+            *next += t.rows;
+            if !fits {
                 return Err(Error::format(tr!(
                     "drafter tensor {} has the wrong size",
                     "ドラフターのテンソル {} の寸法が不正です",
                     t.name
                 )));
             }
-            seen.insert(role);
         }
         let layers = self.config.n_layer as usize;
-        let each = DraftKind::ALL.iter().filter(|k| k.0.per_layer()).count();
-        if seen.len() != DraftKind::ALL.len() - each + layers * each {
+        let own = DraftKind::ALL.map(|k| k.0).into_iter();
+        let own = own.filter(|k| k.is_in(self.config.kind));
+        let need: usize = own.map(|k| if k.per_layer() { layers } else { 1 }).sum();
+        let whole = |(&(k, _), &n): (&(DraftKind, _), &u32)| n == self.config.shape(k).0;
+        if seen.len() != need || !seen.iter().all(whole) {
             return Err(Error::format(pick(
                 "the drafter is missing tensors",
                 "ドラフターのテンソルが足りません",
@@ -117,6 +126,9 @@ pub struct Index {
     pub tensors: Vec<Entry>,
     pub tokenizer: Blob,
     pub draft: Option<Draft>,
+    /// 本体に付属する MTP。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<Draft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
 }
@@ -132,8 +144,13 @@ impl Index {
         self.pieces(kind, layer).next()
     }
 
+    /// 使えるかもしれないドラフター。優先する順。
+    pub fn drafters(&self) -> impl Iterator<Item = &Draft> {
+        self.draft.iter().chain(&self.mtp)
+    }
+
     fn entries(&self) -> impl Iterator<Item = &Entry> {
-        let draft = self.draft.iter().flat_map(|d| &d.tensors);
+        let draft = self.drafters().flat_map(|d| &d.tensors);
         self.tensors.iter().chain(draft)
     }
 
@@ -180,11 +197,7 @@ impl Index {
                 }
             }
         }
-        for t in self
-            .tensors
-            .iter()
-            .chain(self.draft.iter().flat_map(|d| &d.tensors))
-        {
+        for t in self.entries() {
             let want = t.encoding.bytes(t.rows as usize, t.cols as usize);
             if want != usize::try_from(t.blob.len).ok() || want.is_none() {
                 return Err(Error::format(tr!(

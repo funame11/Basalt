@@ -1,6 +1,6 @@
 //! モデルファイルの変換と表示。
 
-use densil_core::{Encoding, Result, pick, say, tr};
+use densil_core::{Drafter, Encoding, Result, pick, say, tr};
 use densil_format::convert::{Progress, Quant, convert as run_convert, link as run_link};
 use densil_format::dnst::{Dnst, Entry};
 use densil_format::quant::parse_target;
@@ -175,13 +175,19 @@ pub fn inspect(a: Inspect) -> Result<()> {
         }
     }
     line(pick("total", "合計"), &i.tensors.iter().collect::<Vec<_>>());
-    if let Some(dr) = &i.draft {
-        say!(
-            "Drafter (DFlash-2, {} layers, block length {})",
-            "ドラフター(DFlash-2、{} 層、ブロック長 {})",
-            dr.config.n_layer,
-            dr.config.block
-        );
+    for dr in i.drafters() {
+        match dr.config.kind {
+            Drafter::Dflash2 => say!(
+                "Drafter (DFlash-2, {} layers, block length {})",
+                "ドラフター(DFlash-2、{} 層、ブロック長 {})",
+                dr.config.n_layer,
+                dr.config.block
+            ),
+            Drafter::Mtp => say!(
+                "Drafter (MTP, comes with the model)",
+                "ドラフター(MTP、本体に付属)"
+            ),
+        }
         line(
             pick("total", "合計"),
             &dr.tensors.iter().collect::<Vec<_>>(),
@@ -194,7 +200,7 @@ pub fn inspect(a: Inspect) -> Result<()> {
         }
     }
     if a.verify {
-        let draft = i.draft.iter().flat_map(|d| &d.tensors);
+        let draft = i.drafters().flat_map(|d| &d.tensors);
         for t in i.tensors.iter().chain(draft) {
             d.read(t)?;
         }

@@ -495,6 +495,14 @@ __global__ void k_linear_shift(LinearArgs a, size_t layer, uint8_t* slot, const 
 }
 
 // ---- ドラフター ----
+__global__ void k_gather(const float* x, int n, int T, const uint8_t* slots, size_t slot, const uint32_t* from, int O, float* out) {
+  const uint32_t t = from[blockIdx.x];
+  const float* tail = reinterpret_cast<const float*>(slots + slot * (t & ~Gpu::IN_SLOT));
+  for (int i = threadIdx.x; i < n; i += VB) out[size_t(i) * O + blockIdx.x] = t & Gpu::IN_SLOT ? tail[i] : x[size_t(i) * T + t];
+}
+__global__ void k_keep(const float* x, int n, int T, int t, float* out) {
+  for (int i = threadIdx.x; i < n; i += VB) out[i] = x[size_t(i) * T + t];
+}
 __global__ void k_normalize(const float* x, const float* w, float eps, int n, int T, float* out) {
   __shared__ float sh[VB / 32];
   const int t = blockIdx.x, tid = threadIdx.x;
@@ -976,8 +984,8 @@ void Gpu::reserve_kv(KvPool& p) {
   reserve(&p.ks, rows * 4), reserve(&p.vs, rows * 4);
   reserve(&p.tks, scratch * 4), reserve(&p.tvs, scratch * 4);
 }
-static KvArgs args(const KvPool& p, int layer, int window) {
-  const size_t rows = p.layer_rows() * layer, scratch = size_t(layer) * p.heads * MAX_BATCH;
+static KvArgs args(const KvPool& p, int layer, int window, int first = 0) {
+  const size_t rows = p.layer_rows() * layer, scratch = size_t(layer) * p.heads * MAX_BATCH + first;
   return {p.k + rows * p.row(), p.v + rows * p.row(), p.tk + scratch * p.row(), p.tv + scratch * p.row(), p.ks + rows, p.vs + rows, p.tks + scratch, p.tvs + scratch, p.heads, window};
 }
 // ヘッドの次元ごとに作ったカーネルを選ぶ
@@ -988,7 +996,7 @@ static void by_dim(int dim, F&& f) {
 }
 void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
   const auto run = [&](auto kernel) {
-    kernel<<<(a.heads + a.kv->heads) * T, a.kv->dim, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.rope_dims, a.halves, args(*a.kv, a.layer, a.window), a.heads, T, q);
+    kernel<<<(a.heads + a.kv->heads) * T, a.kv->dim, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.rope_dims, a.halves, args(*a.kv, a.layer, a.window, a.first), a.heads, T, q);
   };
   by_dim(a.kv->dim, [&](auto dim) {
     if (a.kv->q8) run(k_qkv<true, decltype(dim)::value>);
@@ -1063,6 +1071,15 @@ void Gpu::linear_commit(const StatePool& p, int slot, const uint32_t* src, int n
 }
 void Gpu::copy(void* dst, const void* src, size_t n) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, d->s)); }
 void Gpu::clear(void* p, size_t n) { CK(cudaMemsetAsync(p, 0, n, d->s)); }
+
+void Gpu::gather(const float* x, int T, const StatePool& p, const uint32_t* from, int O, float* out) {
+  k_gather<<<O, VB, 0, d->s>>>(x, p.extra, T, reinterpret_cast<const uint8_t*>(p.extras(0)), p.slot_bytes(), from, O, out);
+  LAUNCHED();
+}
+void Gpu::keep(const float* x, int T, int t, const StatePool& p, int slot) {
+  k_keep<<<1, VB, 0, d->s>>>(x, p.extra, T, t, p.extras(slot));
+  LAUNCHED();
+}
 
 void Gpu::normalize(const float* x, const float* w, float eps, int n, int T, float* out) {
   k_normalize<<<T, VB, 0, d->s>>>(x, w, eps, n, T, out);

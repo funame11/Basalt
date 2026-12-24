@@ -297,6 +297,18 @@ impl TensorRole {
     }
 }
 
+/// 続きの候補を出すモデルの種類。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum Drafter {
+    /// 本体とは別に配布される、専用のドラフター。続きを一度に出す。
+    #[default]
+    Dflash2 = 0,
+    /// 本体に付属する 1 層。続きを 1 つずつ出す。
+    Mtp = 1,
+}
+
 /// ドラフターのテンソルの役割。値は C ABI と共有し、本体と同じ役割には同じ値を使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -306,6 +318,8 @@ pub enum DraftKind {
     AttnQ = 4,
     AttnK = 5,
     AttnV = 6,
+    /// ここと 36 からは、MTP だけにある。
+    AttnGate = 7,
     AttnOutput = 8,
     AttnQNorm = 9,
     AttnKNorm = 10,
@@ -323,11 +337,15 @@ pub enum DraftKind {
     AttnConvProj = 23,
     FfnConvBase = 24,
     FfnConvProj = 25,
+    /// 次のトークンの埋め込みと、本体の最後の特徴を 1 つにまとめる行列。
+    MtpIn = 36,
+    MtpEmbedNorm = 37,
+    MtpHiddenNorm = 38,
 }
 
 impl DraftKind {
     /// 役割と、GGUF での名前。`blk.` で始まる層番号は含まない。
-    pub const ALL: [(Self, &str); 21] = [
+    pub const ALL: [(Self, &str); 25] = [
         (Self::OutputNorm, "output_norm.weight"),
         (Self::FeatureProj, "fc.weight"),
         (Self::FeatureNorm, "enc.output_norm.weight"),
@@ -349,13 +367,36 @@ impl DraftKind {
         (Self::FfnDown, "ffn_down.weight"),
         (Self::FfnConvBase, "ffn_conv_base"),
         (Self::FfnConvProj, "ffn_conv_proj.weight"),
+        (Self::AttnGate, "attn_gate.weight"),
+        (Self::MtpIn, "nextn.eh_proj.weight"),
+        (Self::MtpEmbedNorm, "nextn.enorm.weight"),
+        (Self::MtpHiddenNorm, "nextn.hnorm.weight"),
     ];
+
+    /// `d` にあるテンソルか。
+    pub fn is_in(self, d: Drafter) -> bool {
+        use DraftKind::*;
+        match self {
+            OutputNorm | AttnNorm | AttnQ | AttnK | AttnV | AttnOutput | AttnQNorm | AttnKNorm
+            | FfnNorm | FfnGate | FfnUp | FfnDown => true,
+            AttnGate | MtpIn | MtpEmbedNorm | MtpHiddenNorm => d == Drafter::Mtp,
+            _ => d == Drafter::Dflash2,
+        }
+    }
 
     pub fn per_layer(self) -> bool {
         use DraftKind::*;
         !matches!(
             self,
-            OutputNorm | FeatureProj | FeatureNorm | SelectorHidden | SelectorPrev | SelectorNext
+            OutputNorm
+                | FeatureProj
+                | FeatureNorm
+                | SelectorHidden
+                | SelectorPrev
+                | SelectorNext
+                | MtpIn
+                | MtpEmbedNorm
+                | MtpHiddenNorm
         )
     }
 
@@ -369,7 +410,16 @@ impl DraftKind {
         use DraftKind::*;
         matches!(
             self,
-            FeatureProj | AttnQ | AttnK | AttnV | AttnOutput | FfnGate | FfnUp | FfnDown
+            FeatureProj
+                | MtpIn
+                | AttnQ
+                | AttnK
+                | AttnV
+                | AttnGate
+                | AttnOutput
+                | FfnGate
+                | FfnUp
+                | FfnDown
         )
     }
 
@@ -419,7 +469,11 @@ mod tests {
             p("blk.4.attn_conv_base"),
             Some((DraftKind::AttnConvBase, Some(4)))
         );
-        for bad in ["attn_q.weight", "blk.1.fc.weight", "blk.0.attn_gate.weight"] {
+        for bad in [
+            "attn_q.weight",
+            "blk.1.fc.weight",
+            "blk.0.nextn.enorm.weight",
+        ] {
             assert_eq!(p(bad), None, "{bad}");
         }
         // 本体と同じ名前の役割は、値も同じ
@@ -428,6 +482,7 @@ mod tests {
                 .into_iter()
                 .find(|t| name.strip_suffix(".weight") == Some(t.stem()));
             assert!(same.is_none_or(|t| t as u32 == k as u32), "{name}");
+            assert!(k.is_in(Drafter::Dflash2) || k.is_in(Drafter::Mtp), "{name}");
         }
     }
 

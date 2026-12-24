@@ -35,6 +35,7 @@ struct KvPool {
 // ステップの間は枠を変えず、トークンごとの更新量を scratch に置き、採用が決まってから枠へ反映する。
 struct StatePool {
   int layers = 0, heads = 0, keys = 0, kernel = 0;
+  int extra = 0;  // 枠の最後に置く、単精度の値の数。MTP が、最後のトークンの特徴を置く
   uint8_t* slots = nullptr;
   // scratch [層][MAX_BATCH]: 畳み込みの入力 [チャンネル]、K [keys][128]、更新量 [heads][128] は f16。減衰 [heads] は単精度
   uint8_t *tc = nullptr, *tk = nullptr, *td = nullptr;
@@ -43,7 +44,8 @@ struct StatePool {
   int channels() const { return (2 * keys + heads) * HEAD_DIM; }
   size_t matrix() const { return size_t(heads) * HEAD_DIM * HEAD_DIM * 4; }
   size_t layer_bytes() const { return matrix() + (size_t(channels()) * (kernel - 1) * 2 + 255) / 256 * 256; }
-  size_t slot_bytes() const { return pages(layer_bytes() * layers); }
+  size_t slot_bytes() const { return pages(layer_bytes() * layers + size_t(extra) * 4); }
+  float* extras(int slot) const { return reinterpret_cast<float*>(slots + slot_bytes() * slot + layer_bytes() * layers); }
 };
 
 // 1 トークンが KV のどこを見るか。GPU から読む。
@@ -137,6 +139,7 @@ class Gpu {
     const float *q_norm, *k_norm, *rope;  // なければ、その処理をしない
     bool halves = false;
     int rope_dims = HEAD_DIM;
+    int first = 0;  // K と V を書く、scratch の最初の番号
   };
   void qkv(const Attn& a, const float* in, int T, float* q);
   // gate がなければ、結果をそのまま書く
@@ -161,6 +164,11 @@ class Gpu {
   void clear(void* p, size_t n);
 
   // --- ドラフター。x と out は [要素][T] ---
+  // out の o 列目に、from[o] が IN_SLOT 未満なら x の from[o] 列目、以上なら残りの番号の枠の extras を写す
+  static constexpr uint32_t IN_SLOT = 1u << 31;
+  void gather(const float* x, int T, const StatePool& p, const uint32_t* from, int O, float* out);
+  // x の t 列目を、枠の extras に写す
+  void keep(const float* x, int T, int t, const StatePool& p, int slot);
   void normalize(const float* x, const float* w, float eps, int n, int T, float* out);
   void matmul_bf16(const uint8_t* m, int rows, int cols, const float* x, int T, float* out);
   // block トークンごとに独立な、過去方向の畳み込み。係数は base[tap][n] + dynamic[tap][n / group][T]

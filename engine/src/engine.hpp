@@ -25,7 +25,9 @@ enum Kind : uint32_t {
   // 線形 Attention の層だけにあるもの
   LinearIn = DENSIL_KIND_LINEAR_IN, LinearCtl, LinearConv, LinearDecay, LinearBias, LinearNorm, LinearOut,
   // あるモデルだけが持つもの
-  AttnQBias = DENSIL_KIND_ATTN_Q_BIAS, AttnKBias, AttnVBias, AllKinds
+  AttnQBias = DENSIL_KIND_ATTN_Q_BIAS, AttnKBias, AttnVBias, AllKinds,
+  // MTP だけにあるもの
+  MtpIn = DENSIL_KIND_MTP_IN, MtpEmbedNorm, MtpHiddenNorm
 };
 
 // 同じ入力を使う行列を、縦につないだもの。GPU 用の並びで置く。形式が同じ隣どうしは、1 つの行列にまとめて計算する。
@@ -66,7 +68,7 @@ class Engine {
   void cancel(uint64_t ticket);
   void wait(uint64_t ticket, densil_output* out, float* logits);
   void commit(uint64_t ticket, const densil_commit* commits, uint32_t n);
-  void draft(const densil_draft* d, uint32_t n, uint32_t* ids, float* scores);
+  void draft(const densil_draft* d, uint32_t n, uint32_t* ids, float* scores, uint32_t* depth);
   void kv_copy(const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);
   void state_copy(const uint32_t* pairs, uint32_t n);
 
@@ -140,6 +142,17 @@ class Engine {
   Stack stack(uint32_t draft, uint32_t layer, std::initializer_list<uint32_t> kinds) const;
   void commit_draft(const Refs& r, const uint32_t* src, int n);
   void draft_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
+  bool mtp() const { return !draft_.empty() && dc_.kind == DENSIL_DRAFT_MTP; }
+  // ドラフターの Q、K と V の幅
+  int draft_q() const { return int(dc_.n_head) * (mtp() ? HD_ : HEAD_DIM); }
+  int draft_kv() const { return int(dc_.n_kv_head) * (mtp() ? HD_ : HEAD_DIM); }
+  void reserve_mtp(const densil_config& c);
+  void gather_mtp(const densil_commit* commits, uint32_t n);
+  void commit_mtp(const Refs& r, int n);
+  // [n] 個の系列を進め、求めた位置の数を返す
+  int mtp_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
+  // cat_ から、埋め込みと特徴をまとめた T 個を h_ に作り、Attention の入力を x_ に置く
+  void enter_mtp(int T);
   void start_stream();
 
   densil_config c_;
@@ -178,6 +191,8 @@ class Engine {
   // 中間特徴 [層 * D][T]、畳み込みの係数、特徴をまとめる行列、候補を絞る行列
   float *feat_ = nullptr, *dyn_ = nullptr, *feat_norm_ = nullptr, *draft_norm_ = nullptr;
   uint8_t *feat_at_ = nullptr, *selector_ = nullptr;
+  // MTP。直前のステップの、入力の埋め込みと最後の特徴 [D][T]、まとめる前の入力 [2D][T]。feat_in_ と feat_norm_ も使う
+  float *emb_ = nullptr, *hid_ = nullptr, *cat_ = nullptr, *emb_norm_ = nullptr;
 
   // --- CPU とやり取りする領域 ---
   HostMem embed_;
@@ -191,8 +206,8 @@ class Engine {
   Shared<densil_output> out_;
   RefBuf step_refs_, commit_refs_, draft_refs_;
   int stride_ = 0;  // 表の 1 系列分の長さ
-  Shared<uint32_t> commit_src_, commit_order_, cand_ids_;
-  Shared<float> commit_rope_, draft_rope_, cand_values_, gate_;
+  Shared<uint32_t> commit_src_, commit_order_, commit_from_, draft_from_, cand_ids_;
+  Shared<float> commit_rope_, draft_rope_, draft_h0_, cand_values_, gate_;
   HostMem selector_prev_, selector_next_;
   HostMem g_, u_, act_, q2_, sum2_, scale2_, sub2_;
   std::vector<float> host_logits_;

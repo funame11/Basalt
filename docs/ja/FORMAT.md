@@ -36,7 +36,8 @@
 | `name`、`model`、`sampling` | モデル名、構造(`densil_core::ModelConfig`)、推奨のサンプリング設定 |
 | `tensors` | 本体のテンソル。名前、形式、`first_row`、行数、列数、位置、大きさ、BLAKE3、`from` |
 | `tokenizer` | トークナイザの定義(JSON)の位置、大きさ、BLAKE3 |
-| `draft` | ドラフター領域。設定とテンソルの一覧。なければ `null` |
+| `draft` | 専用のドラフター(DFlash-2)。設定とテンソルの一覧。なければ `null` |
+| `mtp` | 本体に付属する MTP。`draft` と同じ形。なければ項目ごと省く |
 | `source` | 元の GGUF から読むテンソルがあるときの、そのパスと大きさ |
 
 `model.structure` は系列ごとの計算の違いで、書かれていない古いファイルは Muse Glimmer として読む。`model.layers[].linear` は線形 Attention の層を表し、寸法は `model.linear` にある。`model.rope_factors` は GGUF の `rope_freqs.weight` から移す。出力ヘッドのない GGUF では、`token_embd` を `output` としても格納する。
@@ -76,11 +77,12 @@
 | 16 bit と 32 bit の行列(どの行列も量子化されていないファイル) | `q4_k`。出力ヘッドと、線形 Attention の `α` と `β` を作る小さな行列は `q6_k` |
 | `densil convert` の `--quant-attention` か `--quant-output` で名指しした行列 | 指定した `q4_k` か `q6_k`。すでにそれより小さいものは元のまま |
 | 正規化などのベクトル | `f32` |
-| ドラフターの行列(Q8_0、BF16 など) | `q4_k`。行列積に使わない重みは `bf16` |
+| DFlash-2 の行列(Q8_0、BF16 など) | `q4_k`。行列積に使わない重みは `bf16` |
 
 - **`densil launch <モデル.gguf>` は重みを写さない。** 元のまま使うテンソルは `from` で GGUF の中を指し、形式を変えるものとドラフターだけをこのファイルに書く。`int4_group` には移さない。
 - Qwen3.5〜3.8 の `attn_q` は、ヘッドごとに Q とゲートが並んでいるので、`attn_q` と `attn_gate` に分ける。GGUF の `post_attention_norm` は FFN の前の正規化なので、`ffn_norm` として格納する。
-- 画像の入力と、先読み用の追加の層(MTP)は格納しない。
+- Qwen3.5〜3.8 の GGUF に MTP の層があれば、`mtp` に格納する。形式は変えない。
+- 画像の入力は格納しない。
 
 下限の値を `min_base × min_mul` の積で持つのは、積が最大 17 bit の有効桁を必要とし、f16 1 つでは表せないためだ。本体では約 95% のブロックが該当する。
 

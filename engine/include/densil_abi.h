@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 6u
+#define DENSIL_ABI_VERSION 7u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -50,7 +50,12 @@ typedef struct densil_layer {
   uint32_t linear;      // 1 なら、KV の代わりに系列ごとの状態を持つ線形 Attention(Gated DeltaNet)
 } densil_layer;
 
-// DFlash-2 ドラフター。行列の形式は densil_config.tensors で渡す
+// 続きの候補を出すモデルの種類
+#define DENSIL_DRAFT_DFLASH2 0u  // 本体とは別の、専用のドラフター。続きを一度に出す
+#define DENSIL_DRAFT_MTP 1u      // 本体に付属する 1 層。続きを 1 つずつ出す。線形 Attention のあるモデルだけ
+
+// ドラフター。行列の形式は densil_config.tensors で渡す。
+// MTP では、層の大きさは本体と同じにする。rank から n_targets までと targets は使わない
 typedef struct densil_draft_config {
   uint32_t n_layer, d_ff, n_head, n_kv_head;
   uint32_t block, top_k;  // 1 回に扱う位置の数(先頭は確定済みのトークン)と、位置ごとの候補数
@@ -59,6 +64,7 @@ typedef struct densil_draft_config {
   uint32_t window, mask_token, n_targets;
   float rope_theta, norm_eps;
   const uint32_t* targets;  // 入力を受け取る本体の層。n_targets 個
+  uint32_t kind, reserved;
 } densil_draft_config;
 
 // モデルの構造の違い
@@ -103,6 +109,10 @@ typedef struct densil_draft_config {
 #define DENSIL_KIND_ATTN_Q_BIAS 33u
 #define DENSIL_KIND_ATTN_K_BIAS 34u
 #define DENSIL_KIND_ATTN_V_BIAS 35u
+// MTP だけにあるもの。残りは、本体の層と同じ種類で、layer を 0 にする
+#define DENSIL_KIND_MTP_IN 36u           // [d_model][2 * d_model] 埋め込みと、本体の最後の特徴
+#define DENSIL_KIND_MTP_EMBED_NORM 37u   // [1][d_model] F32
+#define DENSIL_KIND_MTP_HIDDEN_NORM 38u  // [1][d_model] F32
 
 // 1 つのテンソル。kind は densil_core::TensorKind。
 // 行の途中で形式が変わる行列は、行の範囲ごとに分けて渡す。
@@ -206,7 +216,7 @@ typedef struct densil_commit {
 typedef struct densil_draft {
   densil_seq seq;
   uint32_t token;  // まだ本体に渡していない、確定済みの最後のトークン。位置は seq.length
-  uint32_t reserved;
+  float least;     // 続きを 1 つずつ出すとき、1 番目の候補が当たり続ける見込みがこれを下回ったら、先をやめる
 } densil_draft;
 
 // 起動時に決まる値
@@ -241,7 +251,7 @@ typedef struct densil_layer_time {
 } densil_layer_time;
 
 static_assert(sizeof(densil_layer) == 24, "densil_layer");
-static_assert(sizeof(densil_draft_config) == 64, "densil_draft_config");
+static_assert(sizeof(densil_draft_config) == 72, "densil_draft_config");
 static_assert(sizeof(densil_config) == 184, "densil_config");
 static_assert(sizeof(densil_tensor) == 40, "densil_tensor");
 static_assert(sizeof(densil_seq) == 32, "densil_seq");
@@ -286,7 +296,9 @@ DENSIL_API densil_status densil_step_commit(densil_engine* e, uint64_t ticket, c
 
 // 続きの候補を求める。ids は [n][block - 1][top_k]、scores は [n][block - 1][前の候補][候補]。
 // 先頭の位置では、前の候補によらず同じ値になる。
-DENSIL_API densil_status densil_draft_run(densil_engine* e, const densil_draft* d, uint32_t n, uint32_t* ids, float* scores);
+// MTP では、どの位置の点数も前の位置の 1 番目に続くものだけで、scores は [n][block - 1][候補]。
+// depth(NULL 可)には、求めた位置の数を返す。その先の ids と scores は書かない。
+DENSIL_API densil_status densil_draft_run(densil_engine* e, const densil_draft* d, uint32_t n, uint32_t* ids, float* scores, uint32_t* depth);
 
 // KV のブロックを写す。pairs は (元, 先) の組の列。
 DENSIL_API densil_status densil_kv_copy(densil_engine* e, const uint32_t* global_pairs, uint32_t n_global, const uint32_t* local_pairs, uint32_t n_local);

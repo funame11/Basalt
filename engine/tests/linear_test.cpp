@@ -17,6 +17,8 @@ constexpr int LH = 16, LK = 8, KERNEL = 4, LV = LH * HEAD_DIM, LC = (2 * LK + LH
 constexpr float EPS = 1e-6f, THETA = 1e7f;
 using Id = std::pair<uint32_t, uint32_t>;
 
+constexpr uint32_t MTP = 100, MTP_ONCE = 101;  // MTP のテンソルは、この層の番号で区別する
+constexpr int BLOCK = 7, TOP = 4;
 constexpr uint32_t PIECE = 1000;  // 行列の後半は、種類の番号にこれを足して区別する
 bool full(uint32_t l) { return l == 2; }
 float sigmoid(float x) { return 1 / (1 + std::exp(-x)); }
@@ -45,8 +47,62 @@ struct Model {
         vec(l, LinearConv, LC * KERNEL, .3f, .4f), vec(l, LinearNorm, HEAD_DIM), vec(l, LinearBias, LH, -2, 1), vec(l, LinearDecay, LH, -1, .3f);
       }
     }
+    mat(MTP_ONCE, MtpIn, D, 2 * D, Enc::Q6K);
+    for (uint32_t k : {MtpEmbedNorm, MtpHiddenNorm, OutputNorm}) vec(MTP_ONCE, k, D);
+    mat(MTP, AttnQ, QD, D), mat(MTP, AttnGate, QD, D), mat(MTP, AttnK, HD, D, Enc::Q6K), mat(MTP, AttnV, HD, D), mat(MTP, AttnOutput, D, QD);
+    mat(MTP, FfnGate, FF, D), mat(MTP, FfnUp, FF, D), mat(MTP, FfnDown, D, FF, Enc::Q6K);
+    vec(MTP, AttnNorm, D), vec(MTP, FfnNorm, D), vec(MTP, AttnQNorm, HD), vec(MTP, AttnKNorm, HD);
   }
-  std::vector<ref::Vec> run(const std::vector<uint32_t>& tokens, float jitter = 0, unsigned seed = 0) const {
+  // tokens を確定した後、next から続きを 1 つずつ出す。hidden は、本体の最後の正規化を終えた特徴。戻り値は [先の位置] のロジット
+  std::vector<ref::Vec> draft(const std::vector<uint32_t>& tokens, const std::vector<ref::Vec>& hidden, uint32_t next, int depth) const {
+    const auto M = [&](uint32_t k, const ref::Vec& x) { return mats.at({MTP, k}).mul(x); };
+    const auto N = [&](uint32_t l, uint32_t k, const ref::Vec& x) { return ref::rms_norm(x, &vecs.at({l, k}), EPS); };
+    const auto heads = [&](ref::Vec v, uint32_t norm, size_t p, bool kv) {
+      for (size_t i = 0; i < v.size(); i += HD) {
+        ref::Vec one(v.begin() + ptrdiff_t(i), v.begin() + ptrdiff_t(i + HD));
+        if (norm) one = N(MTP, norm, one), ref::rope(one.data(), ROPE, int(p), THETA, true);
+        if (kv) ref::q8(one.data(), HD);
+        std::copy(one.begin(), one.end(), v.begin() + ptrdiff_t(i));
+      }
+      return v;
+    };
+    std::vector<ref::Vec> ks, vs, out;
+    ref::Vec before(D, 0.f);
+    for (size_t p = 0; p < tokens.size() + size_t(depth); ++p) {
+      const bool known = p < tokens.size();
+      auto in = N(MTP_ONCE, MtpEmbedNorm, mats.at({DENSIL_NO_LAYER, TokenEmbd}).row(int(known ? tokens[p] : next)));
+      const auto rest = N(MTP_ONCE, MtpHiddenNorm, before);
+      in.insert(in.end(), rest.begin(), rest.end());
+      auto h = mats.at({MTP_ONCE, MtpIn}).mul(in);
+      const auto x = N(MTP, AttnNorm, h);
+      ks.push_back(heads(M(AttnK, x), AttnKNorm, p, true)), vs.push_back(heads(M(AttnV, x), 0, p, true));
+      if (known) {
+        before = hidden[p];
+        continue;
+      }
+      const auto q = heads(M(AttnQ, x), AttnQNorm, p, false), gate = M(AttnGate, x);
+      std::vector<const float*> kp, vp;
+      for (size_t i = 0; i <= p; ++i) kp.push_back(ks[i].data()), vp.push_back(vs[i].data());
+      ref::Vec a;
+      for (int e = 0; e < HEADS; ++e)
+        for (double v : ref::attend(&q[size_t(e) * HD], kp, vp, HD)) a.push_back(float(v) * sigmoid(gate[a.size()]));
+      const auto add = [&](const ref::Vec& b) {
+        for (size_t i = 0; i < h.size(); ++i) h[i] += b[i];
+      };
+      add(M(AttnOutput, a));
+      const auto y = N(MTP, FfnNorm, h);
+      auto g = M(FfnGate, y);
+      const auto u = M(FfnUp, y);
+      for (size_t i = 0; i < g.size(); ++i) g[i] = ref::swiglu(g[i], u[i]);
+      add(M(FfnDown, g));
+      before = N(MTP_ONCE, OutputNorm, h);
+      out.push_back(mats.at({DENSIL_NO_LAYER, Output}).mul(before));
+      next = uint32_t(std::max_element(out.back().begin(), out.back().end()) - out.back().begin());
+    }
+    return out;
+  }
+  // hidden があれば、最後の正規化を終えた特徴を入れる
+  std::vector<ref::Vec> run(const std::vector<uint32_t>& tokens, float jitter = 0, unsigned seed = 0, std::vector<ref::Vec>* hidden = nullptr) const {
     std::mt19937 rng(seed);
     std::normal_distribution<float> noise(0, 1);
     std::vector<ref::Vec> h;
@@ -132,7 +188,9 @@ struct Model {
         add(h[p], M(FfnDown, g));
       }
     }
-    for (auto& x : h) x = mats.at({DENSIL_NO_LAYER, Output}).mul(ref::rms_norm(x, &vecs.at({DENSIL_NO_LAYER, OutputNorm}), EPS));
+    for (auto& x : h) x = ref::rms_norm(x, &vecs.at({DENSIL_NO_LAYER, OutputNorm}), EPS);
+    if (hidden) *hidden = h;
+    for (auto& x : h) x = mats.at({DENSIL_NO_LAYER, Output}).mul(x);
     return h;
   }
 };
@@ -155,7 +213,7 @@ struct Handle {
   densil_engine* e = nullptr;
   uint32_t used = 0;
   static constexpr uint32_t BLOCKS = 9;
-  explicit Handle(const std::string& places, bool igpu = true) {
+  explicit Handle(const std::string& places, bool igpu = true, bool mtp = false) {
     std::vector<densil_layer> ls;
     for (uint32_t l = 0; l < LAYERS; ++l) {
       const char c = char(places[l] | 32);
@@ -169,14 +227,21 @@ struct Handle {
     c.vram_budget = 1 << 28, c.pinned_budget = 1 << 26, c.layers = ls.data();
     c.rope_dims = ROPE;
     c.linear_heads = LH, c.linear_key_heads = LK, c.linear_kernel = KERNEL, c.states = STATES, c.saved_states = SAVED;
+    densil_draft_config d{};
+    d.kind = DENSIL_DRAFT_MTP, d.n_layer = 1, d.d_ff = FF, d.n_head = HEADS, d.n_kv_head = 1, d.block = BLOCK, d.top_k = TOP, d.rope_theta = THETA, d.norm_eps = EPS;
+    if (mtp) c.draft = &d;
     ref::Weights w;
+    const auto layer = [](uint32_t l) { return l == MTP ? 0u : l == MTP_ONCE ? DENSIL_NO_LAYER : l; };
+    const auto draft = [](uint32_t l) { return uint32_t(l == MTP || l == MTP_ONCE); };
     for (const auto& [id, b] : model().mats) {
+      if (draft(id.first) && !mtp) continue;
       const uint32_t kind = id.second % PIECE, first = id.second < PIECE ? 0u : uint32_t(model().mats.at({id.first, kind}).rows);
-      w.add(id.first, kind, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size(), 0, first);
+      w.add(layer(id.first), kind, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size(), draft(id.first), first);
     }
     for (const auto& [id, v] : model().vecs) {
+      if (draft(id.first) && !mtp) continue;
       const size_t rows = id.second == LinearConv ? LC : 1;
-      w.add(id.first, id.second, DENSIL_ENC_F32, rows, v.size() / rows, v.data(), v.size() * 4);
+      w.add(layer(id.first), id.second, DENSIL_ENC_F32, rows, v.size() / rows, v.data(), v.size() * 4, draft(id.first));
     }
     ok(w.create(c, &e));
     if (!e) return;
@@ -230,6 +295,17 @@ struct Handle {
     }
     q = qs[0];
     return all;
+  }
+  using Drafts = std::pair<std::vector<uint32_t>, ref::Vec>;
+  Drafts draft(const std::vector<Seq>& qs, const std::vector<uint32_t>& next, uint32_t want = BLOCK - 1, float least = 0) {
+    std::vector<densil_draft> d;
+    for (size_t i = 0; i < qs.size(); ++i) d.push_back({qs[i].view(), next[i], least});
+    const size_t n = qs.size() * (BLOCK - 1) * TOP;
+    Drafts r{std::vector<uint32_t>(n), ref::Vec(n)};
+    uint32_t depth = 0;
+    ok(densil_draft_run(e, d.data(), uint32_t(d.size()), r.first.data(), r.second.data(), &depth));
+    EXPECT_EQ(depth, want);
+    return r;
   }
   ref::Vec run(const std::vector<uint32_t>& tokens, const std::vector<uint32_t>& counts) {
     copy(DENSIL_NONE, 0);
@@ -355,6 +431,83 @@ TEST(Linear, SavedStatesResumeAnywhere) {
     h.copy(STATES, STATES + 1), h.copy(STATES + 1, 2), h.copy(2, 1);  // RAM どうし、RAM から VRAM、VRAM どうし
     EXPECT_TRUE(equal(h.run(q, b, {9}), part(want, keep))) << keep;
   }
+}
+
+// 本体に付属する MTP。確定した列の KV と、最後の特徴から、続きを 1 つずつ出す。
+TEST(Mtp, MatchesTheReferenceModel) {
+  Handle h("GSRG", true, true);
+  const auto t = text(40);
+  std::vector<ref::Vec> hidden;
+  model().run(t, 0, 0, &hidden);
+  for (int n : {0, 1, 17, 40}) {
+    h.copy(DENSIL_NONE, 0);
+    Seq q;
+    h.grow(q, 1);
+    if (n) h.run(q, {t.begin(), t.begin() + n}, {16, 1, 7});
+    const auto want = model().draft({t.begin(), t.begin() + n}, hidden, 9, BLOCK - 1);
+    const auto got = h.draft({q}, {9});
+    for (int o = 0; o < BLOCK - 1; ++o) {
+      double e = 0, s = 0;
+      for (int k = 0; k < TOP; ++k) {
+        const double w = want[size_t(o)][got.first[size_t(o * TOP + k)]];
+        e += std::pow(got.second[size_t(o * TOP + k)] - w, 2), s += w * w;
+      }
+      if (o == 0 || o == BLOCK - 2) std::printf("確定 %2d、%d 個先: 誤差 %.2e\n", n, o + 1, std::sqrt(e / s));
+      EXPECT_LT(std::sqrt(e / s), .02) << n << " " << o;
+      EXPECT_EQ(got.first[size_t(o * TOP)], std::max_element(want[size_t(o)].begin(), want[size_t(o)].end()) - want[size_t(o)].begin());
+    }
+  }
+}
+
+// 分け方、担当、外れた候補、同時に進める系列、状態の保存と復元によらず、候補はビット単位で同じになる。
+TEST(Mtp, DoesNotDependOnHowTheSequenceWasComputed) {
+  Handle h("GSRG", true, true), other("RRGS", false, true);
+  std::vector<std::vector<uint32_t>> t;
+  std::vector<Seq> qs(STATES);
+  std::vector<Handle::Drafts> want;
+  for (uint32_t i = 0; i < STATES; ++i) {
+    t.push_back(text(30 + 25 * int(i), 40 + i));
+    other.copy(DENSIL_NONE, 0);
+    Seq q;
+    other.run(q, t[i], {1});
+    want.push_back(other.draft({q}, {i}));
+    qs[i].state = STATES - 1 - i;
+  }
+  std::mt19937 r(3);
+  while (std::any_of(qs.begin(), qs.end(), [&](const Seq& q) { return q.length < t[size_t(&q - qs.data())].size(); })) {
+    std::vector<densil_token> b;
+    std::vector<Path> taken(STATES);
+    for (uint32_t i = 0; i < STATES; ++i)
+      for (uint32_t k = 0, n = r() % 9; k < n && qs[i].length + k < t[i].size(); ++k) {
+        const uint32_t parent = k ? taken[i].back() : DENSIL_NONE;
+        if (r() % 2) b.push_back({uint32_t(r() % V), i, parent});
+        taken[i].push_back(uint32_t(b.size())), b.push_back({t[i][qs[i].length + k], i, parent});
+      }
+    if (b.empty()) continue;
+    b.resize(std::min<size_t>(b.size(), 32));
+    for (auto& p : taken) std::erase_if(p, [&](uint32_t x) { return x >= b.size(); });
+    const uint64_t k = h.submit(qs, b);
+    h.wait(k, b.size());
+    h.commit(k, qs, taken);
+    if (r() % 3 == 0) h.draft(qs, {1, 2, 3});  // 途中で出しても、後に影響しない
+  }
+  const auto got = h.draft(qs, {0, 1, 2});
+  constexpr size_t N = size_t(BLOCK - 1) * TOP;
+  for (size_t i = 0; i < STATES; ++i) {
+    EXPECT_TRUE(std::equal(want[i].first.begin(), want[i].first.end(), got.first.begin() + ptrdiff_t(i * N))) << i;
+    EXPECT_FALSE(std::memcmp(want[i].second.data(), &got.second[i * N], N * 4)) << i;
+  }
+  // 途中の状態から続けても同じ
+  other.copy(DENSIL_NONE, 0);
+  Seq q;
+  other.run(q, t[2], {16, 5}, 37);
+  q.length = 37, q.state = 1;
+  other.copy(STATES, 1);
+  other.run(q, t[2], {9});
+  EXPECT_TRUE(other.draft({q}, {2}) == want[2]);
+  // 見込みが下がったらやめる
+  const auto one = other.draft({q}, {2}, 1, 1.5f);
+  EXPECT_TRUE(std::equal(one.first.begin(), one.first.begin() + TOP, want[2].first.begin()));
 }
 
 TEST(Linear, BadStatesAreRefused) {

@@ -7,7 +7,7 @@ use crate::{
 };
 use densil_core::lang::{self, Lang};
 use densil_core::{
-    DraftConfig, DraftKind, Error, ModelConfig, Result, Structure, TensorRole, pick, tr,
+    DraftConfig, DraftKind, Drafter, Error, ModelConfig, Result, Structure, TensorRole, pick, tr,
 };
 use densil_format::dnst::{Dnst, Entry};
 use std::ffi::{CStr, c_char, c_void};
@@ -34,7 +34,8 @@ pub struct NativeConfig {
     pub copies: Vec<u32>,
     /// Attention の重みを転送する層。
     pub attn_streamed: Vec<bool>,
-    pub draft: bool,
+    /// 使うドラフター。
+    pub draft: Option<Drafter>,
     /// 線形 Attention の状態を、VRAM と RAM に置く数。線形 Attention のないモデルでは使わない。
     pub states: u32,
     pub saved_states: u32,
@@ -206,7 +207,8 @@ impl Native {
     /// エンジンを作り、`.dnst` の重みを読み込む。`progress` には読み込んだバイト数を渡す。
     pub fn load(d: &Dnst, c: &NativeConfig, progress: &mut dyn FnMut(u64)) -> Result<Self> {
         let m = &d.index.model;
-        let draft = d.index.draft.as_ref().filter(|_| c.draft);
+        let mut found = d.index.drafters();
+        let draft = found.find(|d| Some(d.config.kind) == c.draft);
         let all = d.index.tensors.iter().map(|t| (t, false));
         let all = all.chain(draft.iter().flat_map(|d| &d.tensors).map(|t| (t, true)));
         let entries: Vec<_> = all.collect();
@@ -253,6 +255,8 @@ impl Native {
             })
             .collect();
         let draft = d.map(|d| ffi::DraftConfig {
+            kind: d.kind as u32,
+            reserved: 0,
             n_layer: d.n_layer,
             d_ff: d.d_ff,
             n_head: d.n_head,
@@ -329,6 +333,7 @@ impl Native {
             draft: d.map(|d| DraftLimits {
                 depth: d.block - 1,
                 top_k: d.top_k,
+                chain: d.kind == Drafter::Mtp,
             }),
         };
         let mut e = std::ptr::null_mut();
@@ -541,11 +546,14 @@ impl Backend for Native {
             .map(|d| ffi::Draft {
                 seq: seq(&d.seq),
                 token: d.token,
-                reserved: 0,
+                least: d.least,
             })
             .collect();
         let mut ids = vec![0; v.len() * d * k];
-        let mut scores = vec![0.0; v.len() * d * k * k];
+        // 1 つずつ出すドラフターは、前の候補の 1 番目に続く点数だけを返す
+        let rows = if l.chain { 1 } else { k };
+        let mut scores = vec![0.0; v.len() * d * rows * k];
+        let mut depth = 0;
         // SAFETY: ids と scores は、系列の数だけの大きさがある。
         self.ok(unsafe {
             (self.h.api.draft)(
@@ -554,14 +562,17 @@ impl Backend for Native {
                 v.len() as u32,
                 ids.as_mut_ptr(),
                 scores.as_mut_ptr(),
+                &mut depth,
             )
         })?;
-        let parts = ids.chunks(d * k).zip(scores.chunks(d * k * k));
+        let n = (depth as usize).min(d);
+        let parts = ids.chunks(d * k).zip(scores.chunks(d * rows * k));
         Ok(parts
             .map(|(i, s)| Lattice {
                 top_k: k,
-                ids: i.to_vec(),
-                scores: s.to_vec(),
+                chain: l.chain,
+                ids: i[..n * k].to_vec(),
+                scores: s[..n * rows * k].to_vec(),
             })
             .collect())
     }

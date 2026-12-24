@@ -244,6 +244,10 @@ const HELP: &[(&str, &str)] = &[
         "ドラフターを読み込まない。空いた VRAM には FFN を置く",
     ),
     (
+        "Which drafter to use: the separate DFlash-2 one, or the MTP layer that comes with the model. Automatic if left out",
+        "使うドラフター。別に配布される DFlash-2 か、本体に付属する MTP。省略すると自動",
+    ),
+    (
         "Don't move layers or change memory use while running",
         "実行中に、層の担当とメモリの使い方を見直さない",
     ),
