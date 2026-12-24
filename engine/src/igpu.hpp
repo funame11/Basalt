@@ -28,6 +28,7 @@ class Igpu {
     int rows, first;   // 行 [first, rows) を計算する。どちらも 64 の倍数
     int out;
     Enc enc = Enc::Int4;  // RAM 用の形式
+    float factor = 1;     // 結果に掛ける数
   };
   // 行列ごとの計算を投入し、すぐ戻る。
   void submit(const Input& x, const std::vector<Rows>& work);

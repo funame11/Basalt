@@ -23,6 +23,11 @@ std::vector<int> every(int step, int count) {
   for (int i = 0; i < count; ++i) v.push_back(i * step);
   return v;
 }
+std::vector<int> pairs(int step) {  // 32 要素ごとに 2 つ
+  std::vector<int> v;
+  for (int i = 0; i < 8; ++i) v.push_back(i * step), v.push_back(i * step + 2);
+  return v;
+}
 const Case CASES[] = {
     {"Q2_K", Enc::Q2K, 84, {80, 82}, 0xE0945223C5D83B77},
     {"Q3_K", Enc::Q3K, 110, {108}, 0xDE2E66C1956787DF},
@@ -40,6 +45,12 @@ const Case CASES[] = {
     {"IQ4_XS", Enc::Iq4Xs, 136, {0}, 0x7DA17AE48B53BC86},
     {"IQ4_NL", Enc::Iq4Nl, 144, every(18, 8), 0xF56AF4F974521432},
     {"Q2_0", Enc::Q20, 72, every(18, 4), 0xA91712CD5C9079E0},
+    {"Q4_0", Enc::Q40, 144, every(18, 8), 0x5D43D6623C336888},
+    {"Q4_1", Enc::Q41, 160, pairs(20), 0x31801681E07C9964},
+    {"Q5_0", Enc::Q50, 176, every(22, 8), 0x8087062BE6482CB0},
+    {"Q5_1", Enc::Q51, 192, pairs(24), 0x8C66399937821715},
+    {"MXFP4", Enc::Mxfp4, 136, {}, 0xBE8E5A91154522AF},
+    {"NVFP4", Enc::Nvfp4, 144, {}, 0xEBBDEE4AE3525DBC},
 };
 
 uint64_t mix(uint64_t x) {
@@ -70,10 +81,16 @@ TEST(Formats, DecodeLikeGgml) {
         const Mat::Parts n = Mat::parts(ram_form(c.enc));
         std::vector<uint8_t> value(n.codes), aux(n.aux);
         open_blocks(c.enc, &b[i * c.bytes], 1, value.data(), aux.data());
-        const bool floats = f == Form::F4 || f == Form::F8, nibbles = f == Form::W4 || f == Form::W4Min || f == Form::F4, min = f == Form::W4Min || f == Form::W8Min;
+        const bool floats = many_floats(f), min = has_min(f);
         const uint8_t* p = value.data();
-        ASSERT_EQ(std::memcmp(aux.data(), o.d, floats ? 32 : 4), 0) << c.name;
-        ASSERT_EQ(n.aux, floats ? 32u : min ? 8u : 4u);
+        ASSERT_EQ(n.aux, has_low(f) ? 64u : floats ? 32u : min ? 8u : 4u);
+        for (int k = 0; k < (floats ? 16 : 1); ++k) {
+          float d;
+          uint16_t h;
+          std::memcpy(&d, aux.data() + k / 2 * 4, 4), std::memcpy(&h, aux.data() + k * 2, 2);
+          ASSERT_EQ(f == Form::F4Half ? ref::half_to_float(h) : d, o.d[k]) << c.name;
+        }
+        if (has_low(f)) ASSERT_EQ(std::memcmp(aux.data() + 32, o.low, 32), 0) << c.name;
         if (!floats) {
           ASSERT_EQ(std::memcmp(p, o.scale, 16), 0) << c.name;
           p += 16;
@@ -82,8 +99,8 @@ TEST(Formats, DecodeLikeGgml) {
           ASSERT_TRUE(!std::memcmp(aux.data() + 4, &o.dmin, 4) && !std::memcmp(p, o.min, 16)) << c.name;
           p += 16;
         }
-        for (int k = 0; k < GROUP; ++k) ASSERT_EQ(nibbles ? level(c.enc, p[k / 64 * 32 + k % 32] >> k % 64 / 32 * 4 & 15) : int8_t(p[k]), o.value[k]) << c.name;
-        ASSERT_EQ(p + (nibbles ? 128 : 256), value.data() + n.codes) << c.name;
+        for (int k = 0; k < GROUP; ++k) ASSERT_EQ(nibbles(f) ? level(c.enc, p[k / 64 * 32 + k % 32] >> k % 64 / 32 * 4 & 15) : int8_t(p[k]), o.value[k]) << c.name;
+        ASSERT_EQ(p + (nibbles(f) ? 128 : 256), value.data() + n.codes) << c.name;
       }
       for (size_t k = 0; k < GROUP; ++k) sum += mix(std::bit_cast<uint32_t>(v[k] + 0.f) ^ (i * GROUP + k) * 0x9E3779B97F4A7C15u);
     }
@@ -106,7 +123,8 @@ TEST(Formats, RamSideMatchesTheReference) {
     HostMem w(Mat::bytes(rows, cols, ram_form(enc)));
     const bool igpu = ig && ig->prepare(ram_form(enc));
     EXPECT_EQ(igpu, ig && enc != Enc::F16 && enc != Enc::Bf16);
-    const Mat open = Mat::at(w.data(), rows, cols, ram_form(enc));
+    Mat open = Mat::at(w.data(), rows, cols, ram_form(enc));
+    open.factor = m.factor;
     to_ram_layout(m.raw(), 0, 2, open), to_ram_layout(m.raw(), 2, rows, open);
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 11, 64}) {
       ref::Vec h(size_t(cols) * T), sum(size_t(groups) * T + 8);
@@ -133,7 +151,7 @@ TEST(Formats, RamSideMatchesTheReference) {
       if (!igpu || enc == Enc::Q4K) continue;  // Q4_K は blocks_test.cpp で確かめる
       std::memset(outs.data(), 0, outs.size());
       const auto id = [&](const HostMem& m) { return ig->share(m.data(), m.size()); };
-      ig->submit({id(qs), -1, -1, id(scales), groups, T}, {{id(w), 0, rows, 0, id(outs), open.enc}});
+      ig->submit({id(qs), -1, -1, id(scales), groups, T}, {{id(w), 0, rows, 0, id(outs), open.enc, open.factor}});
       ig->wait();
       for (int r = 0; r < rows; ++r)
         for (int t = 0; t < T; ++t) ASSERT_EQ(out[size_t(r) * T + t], want[t][r]) << "内蔵 GPU 形式 " << uint32_t(enc) << " T=" << T;
@@ -158,7 +176,7 @@ TEST(Formats, GpuMatchesTheReference) {
     g.upload_matrix(Mat::at(m.raw().codes + Mat::bytes(64, cols, enc), rows - 64, cols, enc), d, 64, pool);
     g.upload_matrix(Mat::at(m.raw().codes, 64, cols, enc), d, 0, pool);
     Mat view = d;
-    view.rows = rows;
+    view.rows = rows, view.factor = m.factor;
     for (int T = 1; T <= 64; T += T < 18 ? 1 : 23) {
       const auto h = g.share<float>(size_t(cols) * T), out = g.share<float>(size_t(rows) * T), sum = g.share<float>(size_t(groups) * T + 8), scale = g.share<float>(size_t(groups) * T + 8), tmp = g.share<float>(1);
       const auto q = g.share<int8_t>(size_t(cols) * T);
@@ -193,7 +211,7 @@ TEST(Formats, DISABLED_GpuThroughput) {
   std::printf("  形式       バイト/群   T=1    T=4    T=8    T=16 (10 億重み/秒)   T=8 の 1 重みの時間 / Q4_K\n");
   const char* only = std::getenv("DENSIL_FORMATS");
   double base = 0;
-  for (const auto& [name, enc] : {std::pair{"Q4_K", Enc::Q4K}, {"Int4", Enc::Int4}, {"Q3_K", Enc::Q3K}, {"Q2_K", Enc::Q2K}, {"Q5_K", Enc::Q5K}, {"Q6_K", Enc::Q6K}, {"Q8_0", Enc::Q80}, {"IQ1_S", Enc::Iq1S}, {"IQ1_M", Enc::Iq1M}, {"IQ2_XXS", Enc::Iq2Xxs}, {"IQ2_XS", Enc::Iq2Xs}, {"IQ2_S", Enc::Iq2S}, {"IQ3_XXS", Enc::Iq3Xxs}, {"IQ3_S", Enc::Iq3S}, {"IQ4_XS", Enc::Iq4Xs}, {"IQ4_NL", Enc::Iq4Nl}, {"Q2_0", Enc::Q20}, {"F16", Enc::F16}, {"BF16", Enc::Bf16}}) {
+  for (const auto& [name, enc] : {std::pair{"Q4_K", Enc::Q4K}, {"Int4", Enc::Int4}, {"Q3_K", Enc::Q3K}, {"Q2_K", Enc::Q2K}, {"Q5_K", Enc::Q5K}, {"Q6_K", Enc::Q6K}, {"Q8_0", Enc::Q80}, {"IQ1_S", Enc::Iq1S}, {"IQ1_M", Enc::Iq1M}, {"IQ2_XXS", Enc::Iq2Xxs}, {"IQ2_XS", Enc::Iq2Xs}, {"IQ2_S", Enc::Iq2S}, {"IQ3_XXS", Enc::Iq3Xxs}, {"IQ3_S", Enc::Iq3S}, {"IQ4_XS", Enc::Iq4Xs}, {"IQ4_NL", Enc::Iq4Nl}, {"Q2_0", Enc::Q20}, {"Q4_0", Enc::Q40}, {"Q4_1", Enc::Q41}, {"Q5_0", Enc::Q50}, {"Q5_1", Enc::Q51}, {"MXFP4", Enc::Mxfp4}, {"NVFP4", Enc::Nvfp4}, {"F16", Enc::F16}, {"BF16", Enc::Bf16}}) {
     if (only && !std::strstr(only, name)) continue;
     const auto part = enc == Enc::Int4 ? Blocks::random(Enc::Q4K, 512, cols, rng) : Blocks::random(enc, 512, cols, rng);
     uint8_t* const mem = g.alloc(Mat::bytes(rows, cols, enc));

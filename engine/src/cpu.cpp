@@ -42,7 +42,7 @@ struct Args {
   const float *scale, *min;  // Int4 だけ。群ごとの係数
   Enc enc;
   const uint8_t* aux = nullptr;    // 開いた並びだけ。その行の係数
-  const int16_t* pairs = nullptr;  // min のある開いた並びだけ。sums16 の結果
+  const int16_t* pairs = nullptr;  // min か low のある開いた並びだけ。sums16 の結果
 };
 
 // 活性値の、16 要素ごとの和 [群][トークン][16]。前半に偶数番目、後半に奇数番目の和を置く。
@@ -168,9 +168,9 @@ __m256 q4k_kernel(const uint8_t* w, const Args& args) {
 // 開いた並びの 1 行と N 本の活性値の積。重みの符号を活性値の側へ移し、符号なし × 符号付きの積にする。
 template <bool VNNI, int N, Form F>
 __m256 open_kernel(const uint8_t* w, const Args& args) {
-  constexpr bool NIBBLES = F == Form::W4 || F == Form::W4Min || F == Form::F4, FLOATS = F == Form::F4 || F == Form::F8, MIN = F == Form::W4Min || F == Form::W8Min;
+  constexpr bool NIBBLES = nibbles(F), FLOATS = many_floats(F), MIN = has_min(F), LOW = has_low(F), TREE = F == Form::F4Half;
   const auto [G, T, x0, sum, xs0, sub, scales, mins, enc, aux, pairs] = args;
-  constexpr size_t HEAD = FLOATS ? 0 : MIN ? 32 : 16, STEP = HEAD + (NIBBLES ? 128 : 256), COEFS = FLOATS ? 8 : MIN ? 2 : 1;
+  constexpr size_t HEAD = FLOATS ? 0 : MIN ? 32 : 16, STEP = HEAD + (NIBBLES ? 128 : 256), COEFS = LOW ? 16 : FLOATS ? 8 : MIN ? 2 : 1;
   const float* d = reinterpret_cast<const float*>(aux);
   const __m256i mask = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
   __m256i table = mask, sizes = mask;
@@ -191,6 +191,17 @@ __m256 open_kernel(const uint8_t* w, const Args& args) {
     __m256i s[8], m[8];
     for (int j = 0; j < 8; ++j) s[j] = m[j] = _mm256_setzero_si256();
     __m256i parts[8];  // T = 1 の F だけで使う、32 要素ごとの積
+    __m256 d16[2], tree[4];  // F4Half の、16 要素ごとの係数と、足し終わっていない部分和
+    if constexpr (TREE)
+      for (int i = 0; i < 2; ++i) d16[i] = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d) + i));
+    const auto sum32 = [&](int k) {  // N 本の、k 番目の 32 要素の和
+      alignas(32) float v[8]{};
+      for (int j = 0; j < N; ++j) {
+        const int16_t* p = pairs + (size_t(g) * T + j) * 16 + k;
+        v[j] = float(p[0] + p[8]);
+      }
+      return _mm256_load_ps(v);
+    };
     for (int k = 0; k < 8; ++k) {
       __m256i v, a;
       if constexpr (NIBBLES) {
@@ -219,13 +230,38 @@ __m256 open_kernel(const uint8_t* w, const Args& args) {
       if constexpr (N > 6) one(6);
       if constexpr (N > 7) one(7);
       if constexpr (FLOATS && N == 1) parts[k] = s[0];
-      else if constexpr (FLOATS) acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each<N>(s)), f), _mm256_broadcast_ss(d + k), acc);
+      else if constexpr (TREE) {
+        // 前半と後半の 16 要素の和を、別々に求める
+        const __m256i lo = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
+        const __m256i hi = N > 4 ? _mm256_hadd_epi32(_mm256_hadd_epi32(s[4], s[5]), _mm256_hadd_epi32(s[6], s[7])) : lo;
+        alignas(32) float each[16];
+        _mm256_store_ps(each, d16[0]), _mm256_store_ps(each + 8, d16[1]);
+        __m256 t = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x20)), _mm256_broadcast_ss(each + 2 * k));
+        t = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x31)), _mm256_broadcast_ss(each + 2 * k + 1), t);
+        if (k % 2 == 1) t = _mm256_add_ps(tree[0], t);
+        if (k % 4 == 3) t = _mm256_add_ps(tree[1], t);
+        if (k == 7) acc = _mm256_fmadd_ps(_mm256_add_ps(tree[2], t), f, acc);
+        else tree[k % 4 == 3 ? 2 : k % 2] = t;
+      } else if constexpr (FLOATS) acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each<N>(s)), f), _mm256_broadcast_ss(d + k), acc);
+      if constexpr (LOW && N > 1) acc = _mm256_fmadd_ps(_mm256_mul_ps(sum32(k), f), _mm256_broadcast_ss(d + 8 + k), acc);
     }
-    if constexpr (FLOATS && N == 1) {
+    if constexpr (TREE && N == 1) {
+      const __m256i a = _mm256_hadd_epi32(_mm256_hadd_epi32(parts[0], parts[1]), _mm256_hadd_epi32(parts[2], parts[3]));
+      const __m256i b = _mm256_hadd_epi32(_mm256_hadd_epi32(parts[4], parts[5]), _mm256_hadd_epi32(parts[6], parts[7]));
+      // a は {前半 0〜3, 後半 0〜3}。交互に並べると、係数と同じ順になる
+      const auto mix = [](__m256i v) { return _mm256_cvtepi32_ps(_mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))); };
+      const __m256 h = _mm256_hadd_ps(_mm256_mul_ps(mix(a), d16[0]), _mm256_mul_ps(mix(b), d16[1])), t = _mm256_hadd_ps(h, h);
+      __m128 v = _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));
+      v = _mm_add_ss(v, _mm_movehdup_ps(v));
+      acc = _mm256_castps128_ps256(_mm_fmadd_ss(v, _mm_load_ss(xs), _mm256_castps256_ps128(acc)));
+    } else if constexpr (FLOATS && N == 1) {
       alignas(32) float v[8];
       _mm256_store_ps(v, _mm256_mul_ps(_mm256_cvtepi32_ps(sum_each<8>(parts)), _mm256_broadcast_ss(xs)));
       __m128 a = _mm256_castps256_ps128(acc);
-      for (int k = 0; k < 8; ++k) a = _mm_fmadd_ss(_mm_load_ss(v + k), _mm_load_ss(d + k), a);
+      for (int k = 0; k < 8; ++k) {
+        a = _mm_fmadd_ss(_mm_load_ss(v + k), _mm_load_ss(d + k), a);
+        if constexpr (LOW) a = _mm_fmadd_ss(_mm_mul_ss(_mm256_castps256_ps128(sum32(k)), _mm_load_ss(xs)), _mm_load_ss(d + 8 + k), a);
+      }
       acc = _mm256_castps128_ps256(a);
     }
     if constexpr (!FLOATS) acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(sum_each<N>(s)), f), _mm256_broadcast_ss(d), acc);
@@ -278,6 +314,9 @@ Kernels kernels(Enc e, std::integer_sequence<int, I...>) {
     case Form::W8Min: return {open_kernel<VNNI, I + 1, Form::W8Min>...};
     case Form::F4: return {open_kernel<VNNI, I + 1, Form::F4>...};
     case Form::F8: return {open_kernel<VNNI, I + 1, Form::F8>...};
+    case Form::F4Low: return {open_kernel<VNNI, I + 1, Form::F4Low>...};
+    case Form::F8Low: return {open_kernel<VNNI, I + 1, Form::F8Low>...};
+    case Form::F4Half: return {open_kernel<VNNI, I + 1, Form::F4Half>...};
     case Form::Same: break;
   }
   return {};
@@ -322,7 +361,7 @@ void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, b
   float *scale = aux.data(), *min = scale + G;
   constexpr auto SEQ = std::make_integer_sequence<int, 8>{};
   thread_local std::vector<int16_t> pairs;
-  const bool min16 = opened(m.enc) && (form(m.enc) == Form::W4Min || form(m.enc) == Form::W8Min);
+  const bool min16 = opened(m.enc) && (has_min(form(m.enc)) || has_low(form(m.enc)));
   if (min16) pairs.resize(size_t(G) * T * 16), sums16(G, T, x.q, pairs.data());
   const Kernels run = vnni ? kernels<true>(m.enc, SEQ) : kernels<false>(m.enc, SEQ);
   for (int r = r0; r < r1; ++r) {
@@ -333,7 +372,7 @@ void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, b
     for (int t = 0; t < T; t += 8) {
       const int n = std::min(8, T - t);
       const Args a{G, T, x.q + size_t(t) * GROUP, x.sum ? x.sum + t : nullptr, x.scale + t, x.sub ? x.sub + size_t(t) * 8 : nullptr, scale, min, m.enc, m.aux + size_t(r) * G * z.aux, min16 ? pairs.data() + size_t(t) * 16 : nullptr};
-      const __m256 v = run[n - 1](w, a);
+      const __m256 v = _mm256_mul_ps(run[n - 1](w, a), _mm256_set1_ps(m.factor));
       if (n == 8) {
         _mm256_storeu_ps(o + t, v);
       } else {

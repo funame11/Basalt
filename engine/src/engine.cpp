@@ -66,11 +66,12 @@ float next_share(float f, double cpu, double igpu) {
   return float(std::clamp(f + .25 * (r / (r + c) - f), .05, .95));
 }
 int ceil_div(int a, int b) { return (a + b - 1) / b; }
+float factor(const densil_tensor& t) { return t.factor == 0 ? 1 : t.factor; }
 }  // namespace
 
-void Stack::add(Enc e, int n) {
-  if (!parts.empty() && parts.back().enc == e && parts.back().rows % 32 == 0) parts.back().rows += n;
-  else parts.push_back({e, rows, n, 0});
+void Stack::add(Enc e, int n, float factor) {
+  if (!parts.empty() && parts.back().enc == e && parts.back().factor == factor && parts.back().rows % 32 == 0) parts.back().rows += n;
+  else parts.push_back({e, rows, n, 0, factor});
   rows += n, bytes = 0, weights = 0;
   for (Part& p : parts) p.at = bytes, bytes += pages(Mat::bytes(ceil_div(p.rows, 32) * 32, cols, p.enc)), weights += Mat::bytes(p.rows, cols, p.enc);
 }
@@ -78,7 +79,7 @@ Mat Stack::mat(uint8_t* p, const Part& s, int from, int n) const {
   const Mat m = Mat::at(p + s.at, ceil_div(s.rows, 32) * 32, cols, s.enc);
   const Mat::Parts z = Mat::parts(s.enc);
   const size_t o = size_t(from) * m.groups();
-  return {m.codes + o * z.codes, m.aux + o * z.aux, m.mul + o * z.mul, n, cols, s.enc};
+  return {m.codes + o * z.codes, m.aux + o * z.aux, m.mul + o * z.mul, n, cols, s.enc, s.factor};
 }
 bool Stack::uses(bool (*f)(Enc)) const {
   return std::any_of(parts.begin(), parts.end(), [&](const Part& p) { return f(p.enc); });
@@ -91,7 +92,7 @@ Stack Engine::stack(uint32_t draft, uint32_t layer, std::initializer_list<uint32
     const auto at = tensors_.find({draft, layer, k});
     if (at == tensors_.end()) continue;
     s.cols = int(at->second[0].cols);
-    for (const densil_tensor& t : at->second) s.add(Enc(t.encoding), int(t.rows));
+    for (const densil_tensor& t : at->second) s.add(Enc(t.encoding), int(t.rows), factor(t));
   }
   return s;
 }
@@ -208,7 +209,7 @@ Engine::Engine(const densil_config& c)
       for (const auto& [m, k] : mats) {
         const densil_tensor& t = tensors_.at({0, i, k})[0];
         const Enc from = Enc(t.encoding), to = ram_form(from);
-        if (pass) *m = Mat::at(l.ram.data() + n, int(t.rows), int(t.cols), to);
+        if (pass) *m = Mat::at(l.ram.data() + n, int(t.rows), int(t.cols), to), m->factor = factor(t);
         n += pages(Mat::bytes(int(t.rows), int(t.cols), to)), l.same &= from == to;
       }
       if (!pass) l.ram = HostMem(n), ram_used_ += l.ram.size();
@@ -389,6 +390,7 @@ void Engine::plan_tensors(const densil_config& c) {
       if (t.first_row != row || !t.rows || int(t.cols) != cols || t.rows > uint32_t(rows) - row) fail(DENSIL_INVALID, who(id) + tr(": wrong size", " の寸法"));
       row += t.rows;
       if (plain ? t.encoding != DENSIL_ENC_F32 : wide ? t.encoding != DENSIL_ENC_BF16 : !known(t.encoding)) fail(DENSIL_UNSUPPORTED, who(id) + tr(": wrong format", " の形式"));
+      if (!std::isfinite(t.factor) || ((plain || wide) && factor(t) != 1)) fail(DENSIL_INVALID, who(id) + tr(": wrong factor", " の倍率"));
       const size_t n = size_t(t.rows) * t.cols;
       if (t.bytes != (plain ? n * 4 : wide ? n * 2 : Mat::bytes(int(t.rows), cols, Enc(t.encoding)))) fail(DENSIL_INVALID, tr("length of the tensor data", "テンソルの大きさ"));
     }
@@ -981,7 +983,7 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   int mine = split(FF_, 0);
   if (mine < FF_)
     igpu_->submit({ids_.q1, l.ffn.in.uses(uses_sum) ? ids_.sum1 : -1, l.ffn.in.uses(uses_sub) ? ids_.sub1 : -1, ids_.scale1, D_ / GROUP, T},
-                  {{l.ram_id, offset(gate), FF_, mine, ids_.g, gate.enc}, {l.ram_id, offset(up), FF_, mine, ids_.u, up.enc}});
+                  {{l.ram_id, offset(gate), FF_, mine, ids_.g, gate.enc, gate.factor}, {l.ram_id, offset(up), FF_, mine, ids_.u, up.enc, up.factor}});
   step_igpu_bytes_ += Mat::bytes(FF_ - mine, D_, gate.enc) + Mat::bytes(FF_ - mine, D_, up.enc);
   pool_.each(mine, 32, [&](int a, int b) {
     cpu_matmul(gate, a, b, T, x1, g, vnni_);
@@ -998,7 +1000,7 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   // 3. down
   const uint64_t third = now();
   mine = split(D_, 1);
-  if (mine < D_) igpu_->submit({ids_.q2, uses_sum(down.enc) ? ids_.sum2 : -1, uses_sub(down.enc) ? ids_.sub2 : -1, ids_.scale2, FF_ / GROUP, T}, {{l.ram_id, offset(down), D_, mine, ids_.y, down.enc}});
+  if (mine < D_) igpu_->submit({ids_.q2, uses_sum(down.enc) ? ids_.sum2 : -1, uses_sub(down.enc) ? ids_.sub2 : -1, ids_.scale2, FF_ / GROUP, T}, {{l.ram_id, offset(down), D_, mine, ids_.y, down.enc, down.factor}});
   step_igpu_bytes_ += Mat::bytes(D_ - mine, FF_, down.enc);
   pool_.each(mine, 16, [&](int a, int b) { cpu_matmul(down, a, b, T, x2, y_.host, vnni_); });
   time.end = join(1, D_, mine, third);

@@ -7,7 +7,7 @@ namespace {
 // ---- INT4 × INT8 の行列積 ----
 template <int N>
 __global__ void k_matmul(const uint8_t* codes, const uint8_t* aux, const uint8_t* mul, int rows, int G, int T, int t0, int valid,
-                         const int8_t* x, const int* sums, const float* xs, float* out) {
+                         const int8_t* x, const int* sums, const float* xs, float factor, float* out) {
   const float* xsum = reinterpret_cast<const float*>(sums);
   __shared__ int sx[2 * N * 64];
   __shared__ float ss[2 * N], sc[2 * N];
@@ -62,14 +62,14 @@ __global__ void k_matmul(const uint8_t* codes, const uint8_t* aux, const uint8_t
     }
   }
   if (on)
-    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j];
+    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j] * factor;
 }
 
 // ---- ggml の Q4_K と Q6_K × INT8 の行列積 ----
 // 分担と読む順序は k_matmul と同じ。小ブロックごとの内積に 6 ビットか 8 ビットの係数を掛け、整数のまま 1 群分を足す。
 template <int N>
 __global__ void k_matmul_q4k(const uint8_t* codes, const uint8_t* aux, const uint8_t*, int rows, int G, int T, int t0, int valid,
-                             const int8_t* x, const int* xsub, const float* xs, float* out) {
+                             const int8_t* x, const int* xsub, const float* xs, float factor, float* out) {
   __shared__ int sx[2 * N * 64], sb[2 * N * 8];
   __shared__ float sc[2 * N];
   const int tid = threadIdx.x, row = blockIdx.x * MB + tid, lane = row % 32;
@@ -133,11 +133,11 @@ __global__ void k_matmul_q4k(const uint8_t* codes, const uint8_t* aux, const uin
     }
   }
   if (on)
-    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j];
+    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j] * factor;
 }
 template <int N>
 __global__ void k_matmul_q6k(const uint8_t* codes, const uint8_t* aux, const uint8_t* mul, int rows, int G, int T, int t0, int valid,
-                             const int8_t* x, const int*, const float* xs, float* out) {
+                             const int8_t* x, const int*, const float* xs, float factor, float* out) {
   __shared__ int sx[2 * N * 64];
   __shared__ float sc[2 * N];
   const int tid = threadIdx.x, row = blockIdx.x * MB + tid, lane = row % 32;
@@ -190,13 +190,13 @@ __global__ void k_matmul_q6k(const uint8_t* codes, const uint8_t* aux, const uin
     for (int j = 0; j < N; ++j) acc[j] = fmaf(float(s[j]) * sc[h * N + j], f, acc[j]);
   }
   if (on)
-    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j];
+    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j] * factor;
 }
 
 // ---- F16 と BF16 × INT8 の行列積。要素の番号を 8 で割った余りごとに足す ----
 template <int N, Enc E>
 __global__ void k_matmul_half(const uint8_t* codes, const uint8_t*, const uint8_t*, int rows, int G, int T, int t0, int valid,
-                              const int8_t* x, const int*, const float* xs, float* out) {
+                              const int8_t* x, const int*, const float* xs, float factor, float* out) {
   __shared__ int sx[2 * N * 64];
   __shared__ float sc[2 * N];
   const int tid = threadIdx.x, row = blockIdx.x * MB + tid, lane = row % 32;
@@ -240,7 +240,7 @@ __global__ void k_matmul_half(const uint8_t* codes, const uint8_t*, const uint8_
     }
   }
   if (on)
-    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j];
+    for (int j = 0; j < valid; ++j) out[size_t(row) * T + t0 + j] = acc[j] * factor;
 }
 
 }  // namespace
@@ -258,11 +258,9 @@ bool matmul(cudaStream_t s, const Mat& m, const Act& x, int T, float* out) {
     LAUNCH(Enc::Q2K, (k_matmul_ggml<n(), Enc::Q2K>));
     LAUNCH(Enc::Q3K, (k_matmul_ggml<n(), Enc::Q3K>));
     LAUNCH(Enc::Q5K, (k_matmul_ggml<n(), Enc::Q5K>));
-    LAUNCH(Enc::Q80, (k_matmul_ggml<n(), Enc::Q80>));
-    LAUNCH(Enc::Q20, (k_matmul_ggml<n(), Enc::Q20>));
     LAUNCH(Enc::F16, (k_matmul_half<n(), Enc::F16>));
     LAUNCH(Enc::Bf16, (k_matmul_half<n(), Enc::Bf16>));
-    default: return matmul_iq(s, m, x, T, out);
+    default: return matmul_iq(s, m, x, T, out) || matmul_block(s, m, x, T, out);
   }
 }
 

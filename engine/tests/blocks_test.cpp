@@ -31,10 +31,10 @@ struct Model {
   explicit Model(Shape shape) : s(shape) {
     std::mt19937 rng(17);
     std::normal_distribution<float> n(1, .2f);
-    // すべての形式を順に使う。行列は 18 + 7 個以上あるので、どの形式も 1 度は現れる
-    constexpr Enc all[] = {Enc::Q4K, Enc::Iq3Xxs, Enc::Q6K, Enc::Iq2S, Enc::Q80, Enc::Iq4Xs, Enc::Q3K, Enc::Bf16, Enc::Iq2Xs, Enc::Q5K, Enc::Iq3S, Enc::F16, Enc::Iq2Xxs, Enc::Iq4Nl, Enc::Q2K, Enc::Iq1M, Enc::Q20, Enc::Iq1S};
+    // すべての形式を順に使う。行列は 23 個なので、最後の Q5_0 だけは現れない(Formats の試験で確かめる)
+    constexpr Enc all[] = {Enc::Q4K, Enc::Iq3Xxs, Enc::Q6K, Enc::Iq2S, Enc::Q80, Enc::Iq4Xs, Enc::Q3K, Enc::Bf16, Enc::Iq2Xs, Enc::Q5K, Enc::Iq3S, Enc::F16, Enc::Iq2Xxs, Enc::Iq4Nl, Enc::Q2K, Enc::Iq1M, Enc::Q20, Enc::Iq1S, Enc::Q40, Enc::Nvfp4, Enc::Q51, Enc::Mxfp4, Enc::Q41, Enc::Q50};
     int i = 0;
-    const auto mat = [&](uint32_t l, Kind k, int r, int c) { mats.emplace(Id{l, k}, Blocks::random(all[i++ % 18], r, c, rng)); };
+    const auto mat = [&](uint32_t l, Kind k, int r, int c) { mats.emplace(Id{l, k}, Blocks::random(all[i++ % std::size(all)], r, c, rng)); };
     const auto vec = [&](uint32_t l, Kind k, int c) {
       auto& v = vecs[{l, k}];
       for (int j = 0; j < c; ++j) v.push_back(n(rng));
@@ -107,7 +107,7 @@ struct Model {
 
 ref::Weights weights(const Model& m) {
   ref::Weights w;
-  for (const auto& [id, b] : m.mats) w.add(id.first, id.second, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size());
+  for (const auto& [id, b] : m.mats) w.add(id.first, id.second, uint32_t(b.enc), size_t(b.rows), size_t(b.cols), b.b.data(), b.b.size()), w.list.back().factor = b.factor;
   for (const auto& [id, v] : m.vecs) w.add(id.first, id.second, DENSIL_ENC_F32, 1, v.size(), v.data(), v.size() * 4);
   return w;
 }

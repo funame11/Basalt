@@ -168,7 +168,7 @@ fn describe(t: &Entry, draft: bool) -> Result<ffi::Tensor> {
         rows: t.rows,
         cols: t.cols,
         draft: draft.into(),
-        reserved: 0,
+        factor: t.factor.unwrap_or(1.0),
         bytes: t.blob.len,
     })
 }

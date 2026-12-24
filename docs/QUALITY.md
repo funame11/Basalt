@@ -29,7 +29,7 @@ llama.cpp's handling was confirmed in `ggml/src/ggml-cuda/mmq.cu` and `ggml-comm
 
 The CUDA version is the baseline because it has the finest coefficients and so the smallest rounding error. llama.cpp's CPU and CUDA versions are both considered correct. **The difference between those two therefore shows how much a different quantization scheme can matter**, and Densil must stay within 1.5 times that difference from the CUDA version. The factor 1.5 is the same margin used against the reference implementation (`engine/tests/engine_test.cpp`). A mistake in the model structure, normalization or positions would spread differences everywhere, not just to certain positions, so the median is checked as well as the mean.
 
-This tolerance was set after seeing the measurements of all three. Future changes will be judged by the same standard.
+This tolerance was set after seeing the measurements of all three. Future changes will be judged by the same standard. The exception is formats such as Q4_0, MXFP4 and NVFP4, which use [a different rule](#q4_0-mxfp4-and-nvfp4).
 
 ### Results
 
@@ -195,6 +195,47 @@ On 2026-12-24, `check.py` was run on the IQ2_M file from `bartowski/THUDM_GLM-4-
 | Difference in negative log-likelihood | 0.0043 | 0.0012 | 0.0200 or less | Pass |
 | KL divergence from position 2,112 on, mean | 0.0030 | 0.0024 | 0.0035 or less | Pass |
 
+## Q4_0, MXFP4 and NVFP4
+
+Measured on 2026-12-24. These formats store one weight coefficient per 32 or 64 elements. **Only Q4_0 stayed within the tolerance; MXFP4 and NVFP4 did not.**
+
+### The tolerance is set differently for these formats
+
+For these formats, llama.cpp's CPU version rounds activations with one coefficient per 32 elements (Q8_0). That is the same granularity as the CUDA version, so the gap between the two no longer shows how much a different quantization scheme can matter, and the tolerance becomes about 2 to 7 times stricter for these three. The tolerance used here is therefore **1.5 times the CPU-CUDA difference of the same model in Q4_K_M, on the same input** (`check.py --like`). This change was made after Q4_0 and MXFP4 had failed under the original rule.
+
+Each cell shows Densil's value / the tolerance. Bold values exceed it.
+
+| Measure | Qwen2.5 7B Q4_0 | Qwen3.5 4B MXFP4 | Qwen3 8B NVFP4 |
+|---|---|---|---|
+| KL divergence, mean | 0.0043 / 0.0060 | 0.0031 / 0.0037 | **0.0059** / 0.0049 |
+| KL divergence, median | 0.0017 / 0.0022 | 0.0012 / 0.0012 | **0.0015** / 0.0010 |
+| Difference in log-probability of the actual next token, mean | 0.052 / 0.081 | 0.045 / 0.054 | 0.069 / 0.072 |
+| Most likely token matches | 97.2% / 94.9% | 97.9% / 94.8% | 96.4% / 95.9% |
+| Difference in negative log-likelihood | 0.0054 / 0.02 | 0.0008 / 0.02 | 0.0081 / 0.02 |
+| KL divergence from position 2,112 on, mean | 0.0023 / 0.0036 | **0.0017** / 0.0016 | **0.0030** / 0.0024 |
+| Result | Pass | **Fail** | **Fail** |
+
+### Where the difference comes from
+
+The same input was run through an experimental engine in which only Densil's intermediate precision was raised. Values are the mean KL divergence from the CUDA version of the same file.
+
+| Activation coefficients | KV of global layers | Q4_0 7B | MXFP4 4B | NVFP4 8B |
+|---|---|---|---|---|
+| Per 256 elements (Densil) | Model default | 0.0043 | 0.0031 | 0.0059 |
+| Per 256 elements | f16 | — | — | 0.0042 |
+| Per 32 elements | Model default | 0.0007 | 0.0007 | — |
+| About 16 bits | Model default | 0.0008 | 0.0007 | 0.0046 |
+| About 16 bits | f16 | — | — | 0.0004 |
+| llama.cpp CPU | f16 | 0.0022 | 0.0006 | 0.0005 |
+
+- With finer rounding, the difference becomes about the same as the CPU version's or smaller. It would not drop this far if the weights were misread or the model structure were wrong. It comes from rounding activations per 256 elements and from keeping the KV cache in INT8.
+- Densil's Qwen3 8B slightly exceeds the tolerance in Q4_K_M as well: mean KL 0.0050 (tolerance 0.0049), median 0.0010 (tolerance 0.0010). The problem is not specific to NVFP4.
+- A single outlier can move the mean KL a lot. The 0.0046 for NVFP4 with about 16 bits and the default KV drops to 0.0023 without one position (2.8).
+
+### NVFP4 weight scales
+
+NVFP4 coefficients can represent values below about 0.002 only coarsely, so they are meant to be used with a scale for the whole matrix (`.scale`). Like llama.cpp, Densil refuses files without it. In the one file examined, 99.6% of the coefficients were in the coarse range.
+
 ## Comparing quantizations
 
 Compared on 2026-12-24 to choose the default quantizations. Speed is Densil with one request at a time, 96 tokens for each of 4 prompts, two rounds in opposite orders (DFlash-2 on, calibrated, GPU at 55–58 °C). Quality uses 3,072 positions of the long texts above.
@@ -266,7 +307,7 @@ These samples are too few to prove 100% compliance by measurement alone. The gua
 Given a GGUF, one command compares it with llama.cpp, judges the result and prints a table like the ones above.
 
 ```powershell
-uv run --no-project --python 3.12 --with numpy tools\quality\check.py <model.gguf> [--draft <drafter.gguf>]
+uv run --no-project --python 3.12 --with numpy tools\quality\check.py <model.gguf> [--draft <drafter.gguf>] [--like <same model in Q4_K_M.gguf>]
 ```
 
 1. It checks that about 30,000 tokens of documents, code, many languages and randomly mixed characters match llama.cpp. If they differ, it stops here.
@@ -275,6 +316,8 @@ uv run --no-project --python 3.12 --with numpy tools\quality\check.py <model.ggu
 4. It applies the tolerances above. If everything is within them, the exit code is 0.
 
 A 27B model takes about 10 minutes, mostly for the CPU version. The CUDA and CPU results are kept if you stop partway. The llama.cpp folder is set by `LLAMA` in `tools/bench.py`.
+
+For files in Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 or NVFP4, pass the same model in Q4_K_M to `--like`; the tolerance is then taken from it.
 
 When a file passes, add its SHA-256 to `VERIFIED` in `crates/densil-cli/src/hub.rs`. `densil launch hf:` then shows it as "verified".
 

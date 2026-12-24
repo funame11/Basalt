@@ -34,7 +34,7 @@ Versions 1 to 3 are read. An incompatible change increments the version. Version
 | Field | Contents |
 |---|---|
 | `name`, `model`, `sampling` | Model name, structure (`densil_core::ModelConfig`), and recommended sampling settings |
-| `tensors` | Tensors of the main model: name, format, `first_row`, rows, columns, offset, size, BLAKE3, `from` |
+| `tensors` | Tensors of the main model: name, format, `first_row`, rows, columns, `factor`, offset, size, BLAKE3, `from`. `factor` multiplies the result of the matrix product; without it, the factor is 1 |
 | `tokenizer` | Offset, size and BLAKE3 of the tokenizer definition (JSON) |
 | `draft` | The separate drafter (DFlash-2): its configuration and list of tensors. `null` if there is none |
 | `mtp` | The MTP layer that comes with the model, in the same form as `draft`. Left out if there is none |

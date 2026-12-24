@@ -124,7 +124,8 @@ pub struct Tensor {
     pub rows: u32,
     pub cols: u32,
     pub draft: u32,
-    pub reserved: u32,
+    /// 行列積の結果に掛ける数。0 は 1 と同じ。
+    pub factor: f32,
     pub bytes: u64,
 }
 
