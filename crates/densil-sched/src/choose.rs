@@ -32,7 +32,8 @@ impl Method {
         let ratio = match self {
             Self::None => return 1.0,
             Self::Of(Drafter::Dflash2) => 1.0,
-            Self::Of(Drafter::Mtp | Drafter::Assistant) => 0.88,
+            Self::Of(Drafter::Mtp) => 0.88,
+            Self::Of(Drafter::Assistant) => 1.2,
             Self::Small => 0.75,
         };
         let i = TREE.partition_point(|p| p.0 < checked).clamp(1, 7);

@@ -60,6 +60,7 @@ With `hf:`, Densil lists each GGUF with its size, its expected speed on this PC,
 - "Verified" means that the probabilities stayed within [tolerance](QUALITY.md) of llama.cpp using the same GGUF. Files marked "not verified" run too, but their output has not been checked.
 - If the publisher offers a DFlash-2 drafter next to the model, Densil uses it automatically. For one published elsewhere, add `--draft hf:<owner>/<name>`.
 - If the GGUF includes an MTP layer (often marked `mtp` in the file name), speculative decoding works without a separate drafter. This is supported for Qwen3.5–3.8.
+- For Gemma 4, the official MTP is a separate file (`mtp-gemma-4-…`). If it is published next to the model, Densil uses it automatically.
 - If a model asks you to accept its terms, download it yourself and run `densil launch <file.gguf>`.
 
 The weights are neither copied nor quantized again. The one exception is a GGUF with only 16-bit weights, which is converted to 4-bit.
@@ -75,15 +76,35 @@ The weights are neither copied nor quantized again. The one exception is a GGUF 
 | Granite 4.1 | Supported. Tested with Granite 4.1 8B |
 | OLMo 3 | Supported. Tested with OLMo 3 7B |
 | GLM-4 32B | Supported. Tested with GLM-4 32B 0414 |
+| Gemma 4 12B, 31B | Supported. Tested with 12B. The official MTP makes it faster. Image and audio input are not supported |
 | Seed-OSS, EXAONE 4 | Expected to run, but **not tested with real models.** Only the tokenizers have been checked against llama.cpp |
 | Other Llama-family models | Run, but **not tested with real models.** No drafter is available |
+| Gemma 3, Gemma 4 E2B, E4B and 26B | Not supported |
 | MoE, image or audio input | Not supported |
 
 The supported quantizations are IQ1_S to IQ4_XS, IQ4_NL, Q2_K to Q6_K, Q2_0, Q8_0, NVFP4, MXFP4, Q4_0, Q4_1, Q5_0 and Q5_1. Q4_1 and Q5_1 are slower for layers kept in RAM. MXFP4 and NVFP4 work, but their difference from llama.cpp [slightly exceeds the tolerance](QUALITY.md#q4_0-mxfp4-and-nvfp4). If you have a choice, use Q4_K_M or IQ4_XS of a similar size instead. Like llama.cpp, Densil refuses NVFP4 files without weight scales (`.scale`). Files that use a different format for each matrix, such as `imatrix` and GSQ-RCO files, work as they are.
 
+### Choosing a quantization
+
+When a model comes in several quantizations, choose in this order:
+
+1. **If there is one from quantization-aware training (QAT), or one made specially for the model such as GSQ-RCO, use it.** It loses less quality at the same size.
+2. **Otherwise use Q4_K_M.** If it is too slow, go smaller: IQ4_XS, then IQ3_S, then IQ3_XXS.
+3. **Use Q8_0 or Q6_K only if the model fits in VRAM.** If it does not, the extra data to read makes it slower.
+
+| Example with Qwen3.8 27B | Download | Speed | Loss in quality (increase in negative log-likelihood) |
+|---|---|---|---|
+| 4-bit (Q4_K_M with attention reduced to 4-bit) | 21.5 GB | 16.5 tok/s | 0.010 |
+| About 3.5 bits on average (GSQ-RCO IQ3_S) | 13.8 GB | 20.9 tok/s | 0.021 |
+| Smaller still (GSQ-RCO IQ3_XXS) | 12.2 GB | 24.1 tok/s | 0.051 |
+
+For models that do not fit in VRAM, smaller is faster. Download sizes include the drafter. See the [measurements](QUALITY.md#comparing-quantizations) for details. The expected speeds listed by `densil launch hf:` can also help you choose.
+
+### Adding a drafter
+
 `--draft` takes one of these:
 
-- **A DFlash-2 drafter made for that exact model.** A drafter for another model will not work.
+- **A DFlash-2 drafter made for that exact model, or the MTP file of Gemma 4.** A drafter for another model will not work.
 - **A small model from the same family.** This speeds up models that have no drafter of their own. A model with a different vocabulary is refused.
 
 ```powershell
@@ -94,4 +115,4 @@ This pair went from 14.7 to 26.2 tok/s ([measurements](BASELINE.md)). The small 
 
 If a model has both, Densil uses DFlash-2, or the smaller MTP when DFlash-2 does not fit in VRAM. To choose yourself, add `--drafter mtp` or `--drafter dflash2` to `run`, `serve` or `bench`. The output is the same with either one, or with none.
 
-Tool calls work in the formats of Muse Glimmer, Qwen3 or later, and Mistral. Qwen3 sometimes reasons until it reaches the token limit. If that happens, set `reasoning_effort` to `none`.
+Tool calls work in the formats of Muse Glimmer, Qwen3 or later, Mistral and Gemma 4. Qwen3 sometimes reasons until it reaches the token limit. If that happens, set `reasoning_effort` to `none`. Gemma 4 reasons only if you set `reasoning_effort` to `low` or higher; all levels do the same.

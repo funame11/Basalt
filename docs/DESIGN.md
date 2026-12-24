@@ -306,6 +306,14 @@ In Qwen3.8 27B, 48 of the 64 layers use linear attention (Gated DeltaNet) and 16
 - **Each sequence needs a lot of VRAM.** On 8 GB, more simultaneous requests leave too little room for the drafter or for streaming. The server's default is the highest number that loses nothing compared with one request.
 - **The built-in model uses GSQ-RCO, whose attention is small too.** The widely used Q4_K_M keeps attention and the output head in 8-bit, so the part on the GPU alone is 8.6 GB. Densil reduces attention only when asked, with `densil convert --quant-attention`. [QUALITY.md](QUALITY.md) compares the options.
 
+### 6.11 Gemma 4
+
+The 12B and 31B sizes are supported. The other sizes (E2B, E4B and the 26B MoE) use different mechanisms, such as sharing KV between layers, and are refused before loading.
+
+- **Attention sizes depend on the kind of layer.** One layer in six is global, with heads twice the size of those in local layers and fewer KV heads. Each kind already has its own area of KV blocks, so allocation works as before.
+- **The activation function is GELU.** To get the same result on the CPU and the GPU, it is computed from the same approximation of the exponential as SwiGLU (`NUMERICS.md`).
+- **The official MTP reads the main model's KV.** It has none of its own, so it needs only about 0.5 GB of VRAM for 12B. Drafting also needs the features of the main model's last token. One set is kept per KV block and written together with the KV. A new request always computes at least one token before drafting, even when it reuses a prefix, so the features are always the right ones.
+
 ## 7. Settled decisions
 
 | Question | Decision | Reason |
