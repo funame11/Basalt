@@ -270,6 +270,13 @@ Measured on 2026-12-24 with Qwen3 14B Q4_K_M. Tokens per step come from llama.cp
 - Using Q8_0 for the drafter hardly changes the tokens per step (3.19 for 0.6B and 2.17 for EAGLE-3).
 - The estimates leave out the gain from adding second and later candidates to a tree. With MTP, this tree and other differences took Densil about 30% further per step than llama.cpp.
 
+**Result.** Small models were chosen and built in P4-18. Qwen3 0.6B advances 3.40 tokens per step, and one request runs at 26.2 tok/s, against 14.7 without speculation. `BASELINE.md` describes the measurement.
+
+- The small model has its own compute engine and KV cache, all in VRAM.
+- Only confirmed tokens are written to that cache. Candidates are computed again together each time, so nothing has to be rolled back.
+- Computing 1 to 16 tokens takes nearly the same time, so each round looks past up to 3 branches.
+- While the main model reads the input, the small model reads it too. Until it catches up, the main model continues without speculation.
+
 - **Breaking even is easy.** By estimate it takes 1.13 tokens per step on Qwen3 32B and 1.49 on 14B. The heavier the model, the better the deal.
 - Only pairs with exactly the same vocabulary work, which is checked on loading.
 - EAGLE-3 is compared at the same time. Qwen3 14B and 32B allow both.
@@ -345,11 +352,10 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
   - Depends on: P4-01, P4-02
   - Done when: expanded values are identical to the original, speed at T = 1 is at least 90% of Q4_K, and loading takes at most 10 seconds longer
   - Exception: Q5_K, Q6_K and Q8_0 reach 76–82%, not 90%. RAM bandwidth sets this limit, and the owner accepted it on 2026-12-24
-- [ ] **P4-04** Integrated GPU kernels (medium)
+- [x] **P4-04** Integrated GPU kernels (medium)
   - Depends on: P4-03
   - Done when: results are bit-identical to the CPU, and W4 runs at 90% or more of today's Q4_K
-  - Exception: IQ4_XS reaches 82% at T = 8. The owner accepted this on the same day
-  - Open: Q2_K also stops at 85% at T = 1. This was left out when acceptance was asked for, so the task stays open until the owner has seen it
+  - Exception: IQ4_XS reaches 82% at T = 8, and Q2_K 85% at T = 1. The owner accepted this on the same day
 - [x] **P4-05** Decoding on the GPU (large)
   - Depends on: P4-01, P4-02
   - Done when: results are bit-identical to the reference, and at T = 8 the time per weight is at most 1.3 times Q4_K in every format. Formats that miss this are recorded
@@ -393,10 +399,11 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-16** MTP (large)
   - Depends on: P4-07, P4-15
   - Done when: tokens are the same with and without speculation, tokens per step are at least those of llama.cpp's MTP on the same file, and the comparison with DFlash-2 is recorded
-- [ ] **P4-17** [Gate G4] Measure small models and EAGLE-3: Qwen3 0.6B and EAGLE-3 (small)
+- [x] **P4-17** [Gate G4] Measure small models and EAGLE-3: Qwen3 0.6B and EAGLE-3 (small)
   - Depends on: P4-13
   - Done when: tokens per step are measured with llama.cpp, the expected speed net of the VRAM used is shown, and the owner decides
-- [ ] **P4-18** Build what G4 chose (large)
+  - Decision (2026-12-24): build small models only, and leave out EAGLE-3
+- [x] **P4-18** Build what G4 chose (large)
   - Depends on: P4-15, P4-17
   - Done when: tokens are the same with and without speculation, the speed set at G4 is reached, and models with a different vocabulary are refused
 

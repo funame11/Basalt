@@ -35,6 +35,14 @@ pub struct Next {
     pub to: Option<usize>,
 }
 
+/// 点数の並びを、補正した自信で確率に直す。
+pub(crate) fn chances(scores: &[f32], temperature: f64) -> impl Iterator<Item = f64> + '_ {
+    let top = scores.iter().copied().fold(f32::MIN, f32::max);
+    let w = move |s: &f32| (f64::from(s - top) / temperature).exp();
+    let z: f64 = scores.iter().map(w).sum();
+    scores.iter().map(move |s| w(s) / z)
+}
+
 /// ドラフターが返した表を、補正した自信で読む。
 pub struct Scored<'a> {
     pub lattice: &'a Lattice,
@@ -50,20 +58,30 @@ impl Guess for Scored<'_> {
             false => (depth * n + from) * n,
         };
         let row = l.scores.get(row..row + n).unwrap_or(&[]);
-        let top = row.iter().copied().fold(f32::MIN, f32::max);
-        let w = |s: &f32| (f64::from(s - top) / self.temperature).exp();
-        let z: f64 = row.iter().map(w).sum();
         out.extend(
             ids.iter()
-                .zip(row)
+                .zip(chances(row, self.temperature))
                 .enumerate()
-                .map(|(i, (&token, s))| Next {
+                .map(|(i, (&token, given))| Next {
                     token,
-                    given: w(s) / z,
+                    given,
                     // 1 つずつ出すドラフターは、1 番目の候補の続きだけを知っている
                     to: (!l.chain || i == 0).then_some(i),
                 }),
         );
+    }
+}
+
+/// 小型モデルが、選んだ枝の先だけを求めた木。
+#[derive(Debug, Clone, Default)]
+pub struct Branches {
+    /// 0 番目は根に続く候補。ほかは、いずれかの候補の先。
+    pub rows: Vec<Vec<Next>>,
+}
+
+impl Guess for &Branches {
+    fn after(&self, _: usize, from: usize, out: &mut Vec<Next>) {
+        out.extend(self.rows.get(from).into_iter().flatten());
     }
 }
 

@@ -61,7 +61,7 @@ Densil reads input at about 50 tokens per second, so a long document can take mi
 Densil runs only as many at once as it can without losing speed, and the rest wait. For the built-in models on 8 GB of VRAM, that is 4. `densil serve <model.dnst> --parallel 8` raises the number, but each request gets slower. For around 8 at once, adding `--no-draft` gives a higher total speed.
 
 **"Running without the drafter" or "the plan leaves out the drafter".**
-There is not enough VRAM for speculative decoding, and speed drops to less than half. Close apps that use the GPU, or lower `--parallel`.
+There is not enough VRAM for speculative decoding (this also applies to "The small model for drafting does not fit in VRAM"), and speed drops to less than half. Close apps that use the GPU, or lower `--parallel`.
 
 ## Replies
 

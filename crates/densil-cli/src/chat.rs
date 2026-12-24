@@ -2,7 +2,7 @@
 
 use crate::open::Open;
 use densil_core::{Error, Result, pick, say, tr};
-use densil_engine::{Backend, Sampling};
+use densil_engine::Sampling;
 use densil_sched::{Config, Event, Id, Params, Request, Runtime, Speculation, Stop};
 use densil_text::channel::{Channel, Channels, Piece, Style};
 use serde_json::{Map, Value, json};
@@ -271,12 +271,12 @@ fn soak(r: &mut Runtime, t: u32, seconds: u64) -> Result<()> {
     );
     let start = Instant::now();
     while start.elapsed().as_secs() < seconds {
-        let (begin, first, mut times) = (Instant::now(), r.engine.stats()?, Vec::new());
+        let (begin, first, mut times) = (Instant::now(), r.engine_stats()?, Vec::new());
         while begin.elapsed().as_secs_f64() < 2.5 {
             times.push(r.time_once(t)?);
         }
         times.sort_by(f64::total_cmp);
-        let s = r.engine.stats()?.since(&first);
+        let s = r.engine_stats()?.since(&first);
         let gb = |b: u64, ns: u64| b as f64 / ns.max(1) as f64;
         say!(
             "{:4} s  {:7.0}, {:5.0} ms       {:4.0} ms   {:4.1} GB/s   {:4.1} / {:4.1} GB/s   {:.2} / {:.2}  {:4.1} GB/s",
@@ -358,7 +358,7 @@ pub fn bench(a: Bench) -> Result<()> {
     let warm = ask(&r, &"こんにちは".into(), 12)?;
     r.generate(warm, &mut |_| ControlFlow::Continue(()))?;
     let peak = r.engine.info()?.pcie_peak;
-    let (start, before) = (r.engine.stats()?, r.sched.counters());
+    let (start, before) = (r.engine_stats()?, r.sched.counters());
     let (mut rows, mut index): (Vec<Row>, HashMap<Id, usize>) = Default::default();
     let mut left = prompts.iter();
     let wall = Instant::now();
@@ -410,7 +410,7 @@ pub fn bench(a: Bench) -> Result<()> {
         }
     }
     let wall = wall.elapsed().as_secs_f64();
-    let (s, c) = (r.engine.stats()?.since(&start), r.sched.counters());
+    let (s, c) = (r.engine_stats()?.since(&start), r.sched.counters());
     let n = rows.len().max(1) as f64;
     let (mean, turns) = (
         rows.iter().map(Row::speed).sum::<f64>() / n,

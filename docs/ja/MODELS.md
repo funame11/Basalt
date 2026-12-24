@@ -68,14 +68,23 @@ densil launch hf:<所有者>/<名前>                       # Hugging Face か�
 |---|---|
 | Qwen3.5〜3.8 の Dense モデル | 動きます。確かめたのは Qwen3.8 27B だけです |
 | Muse Glimmer 1.5 の INT4 | 動きます |
-| Qwen3 | 動きます。確かめたのは Qwen3 14B です。専用のドラフターはありません |
+| Qwen3 | 動きます。確かめたのは Qwen3 14B です。小型モデルを付けると速くなります |
 | Mistral | 動きます。確かめたのは Mistral Small 3.2 24B です。専用のドラフターはありません |
 | ほかの Llama 系 | 動きますが、**実物では未検証です。** 専用のドラフターはありません |
 | MoE、画像や音声の入力 | 対応していません |
 
 使える量子化は、IQ1_S〜IQ4_XS、Q2_K〜Q6_K、Q2_0、Q8_0 です。`imatrix` や GSQ-RCO のように、行列ごとに形式が違うものも、そのまま使えます。
 
-`--draft` には、そのモデル用に作られた DFlash-2 のドラフターを指定します。別のモデルのものは使えません。
+`--draft` には、次のどちらかを指定します。
+
+- **そのモデル用に作られた DFlash-2 のドラフター。** 別のモデルのものは使えません。
+- **同じ系列の小さなモデル。** 専用のドラフターがないモデルも速くできます。語彙が違うモデルは断ります。
+
+```powershell
+densil launch hf:bartowski/Qwen_Qwen3-14B-GGUF/Qwen_Qwen3-14B-Q4_K_M.gguf --draft hf:bartowski/Qwen_Qwen3-0.6B-GGUF
+```
+
+この組み合わせでは、14.7 tok/s が 26.2 tok/s になりました([測定](BASELINE.md))。小さなモデルは VRAM を 0.9 GB ほど使います。`run`、`serve`、`bench` では、用意済みの `.dnst` を `--draft-model` で指定します。
 
 DFlash-2 と MTP の両方があるときは、DFlash-2 を使います。VRAM に載らなければ、小さい MTP に替えます。自分で選ぶなら、`run`、`serve`、`bench` に `--drafter mtp` か `--drafter dflash2` を付けます。どれを使っても、使わなくても、出力は変わりません。
 

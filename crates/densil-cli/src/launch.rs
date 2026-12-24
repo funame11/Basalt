@@ -2,7 +2,7 @@
 
 use crate::hub::{self, Address, Source, fetch, head_of_file, left};
 use crate::model;
-use densil_core::{Error, Result, pick, say, tr};
+use densil_core::{Error, ModelConfig, Result, pick, say, tr};
 use densil_format::convert::{Quant, outline};
 use densil_format::dnst::{Dnst, Draft, Index};
 use densil_format::gguf::Gguf;
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct Launch {
     /// Model name (muse or qwen3.8), a .gguf or .dnst file, or hf:owner/name on Hugging Face. If left out, choose from a list
     model: Option<String>,
-    /// DFlash-2 drafter to use with a .gguf or hf: model: a GGUF file or hf:owner/name/file.gguf
+    /// Drafter for a .gguf or hf: model: a DFlash-2 drafter, or a small model from the same family. A GGUF file, or hf:owner/name
     #[arg(long, value_name = "GGUF")]
     draft: Option<PathBuf>,
     /// Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder
@@ -46,6 +46,14 @@ pub struct Launch {
     /// Keep the downloaded GGUF after converting it
     #[arg(long)]
     keep: bool,
+    /// `--draft` が小型モデルのときの、用意したファイル。
+    #[arg(skip)]
+    small: Option<Box<Small>>,
+}
+
+struct Small {
+    path: PathBuf,
+    index: Index,
 }
 
 struct Item {
@@ -64,6 +72,8 @@ const QWEN: &str = "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF";
 const QWEN_REVISION: &str = "b00a77081c17303af762b6166ebfe0f07d0bfc90";
 const QWEN_DRAFT: &str = "ggml-org/Qwen3.8-27B-GGUF";
 const QWEN_DRAFT_REVISION: &str = "04022f64f79dd60cc01a1916a0021683f6bf5a06";
+/// Qwen3 の候補を作る小型モデル。
+const SMALL_QWEN3: &str = "bartowski/Qwen_Qwen3-0.6B-GGUF";
 const MUSE: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const MUSE_REVISION: &str = "916bf4e6737f6e99751310a7d4c569f21da516aa";
 
@@ -216,8 +226,9 @@ fn check_text<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<()> {
 }
 
 /// 起動の前に、動くか、重みをどこに置くか、どのくらいの速さかを示す。
-fn outlook(m: &Machine, i: &Index) -> Result<()> {
-    let f = Forecast::new(m.clone(), i, &Options::default())?;
+fn outlook(m: &Machine, i: &Index, a: &Launch) -> Result<()> {
+    let small = a.small.as_ref().map(|s| &s.index);
+    let f = Forecast::new(m.clone(), i, small, &Options::default())?;
     let p = &f.plan;
     let main: u64 = i.tensors.iter().map(|t| t.blob.len).sum();
     say!(
@@ -259,12 +270,20 @@ fn outlook(m: &Machine, i: &Index) -> Result<()> {
             ),
         }
     );
+    // 14B で確かめた組(docs/PHASE4.md 5.3)。ずっと小さいモデルでは、候補を作る時間のほうが惜しい
+    let large = i.model.n_layer() > 36 && i.model.vocab == 151_936;
+    if a.draft.is_none() && !p.draft && i.model.arch == "qwen3" && large {
+        say!(
+            "  Tip: a small model makes it faster. Add --draft hf:{SMALL_QWEN3}",
+            "  ヒント: 小型モデルを付けると速くなります。--draft hf:{SMALL_QWEN3} を付けてください"
+        );
+    }
     Ok(())
 }
 
 /// いまの空きでは動かないとき、用意だけなら知らせて続ける。
 fn judge(m: &Machine, i: &Index, a: &Launch) -> Result<()> {
-    match outlook(m, i) {
+    match outlook(m, i, a) {
         Err(Error::Shortage(s)) if a.prepare => {
             say!(
                 "Note: this PC cannot run it right now ({})",
@@ -426,12 +445,20 @@ enum Hope {
     No(String),
 }
 
-fn hope(m: &Machine, g: Result<Gguf<Vec<u8>>>, draft: Option<&Gguf<Vec<u8>>>) -> Hope {
+fn hope(
+    m: &Machine,
+    g: Result<Gguf<Vec<u8>>>,
+    draft: Option<&Gguf<Vec<u8>>>,
+    small: Option<&Index>,
+) -> Hope {
     let run = || {
         let g = g?;
         let i = outline(&g, draft)?;
         let raw = g.tensors.iter().all(|t| !t.encoding.is_quantized());
-        Ok((Forecast::new(m.clone(), &i, &Options::default())?, raw))
+        Ok((
+            Forecast::new(m.clone(), &i, small, &Options::default())?,
+            raw,
+        ))
     };
     match run() {
         Ok((f, raw)) => Hope::Runs(f.speed(), f.plan.draft, raw),
@@ -446,7 +473,9 @@ fn pick_file<'a>(
     all: &[Source<'a>],
     draft: Option<&Gguf<Vec<u8>>>,
     dir: &Path,
+    a: &Launch,
 ) -> Result<Source<'a>> {
+    let small = a.small.as_ref().map(|s| &s.index);
     say!(
         "Reading the headers of {} files. The models themselves are not downloaded yet",
         "{} 個のファイルの目次を読んでいます。本体はまだ取得しません",
@@ -460,7 +489,7 @@ fn pick_file<'a>(
     let work = || {
         let mut v = Vec::new();
         while let Some(s) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-            v.push((s, hope(m, hub::sibling(s, &like), draft)));
+            v.push((s, hope(m, hub::sibling(s, &like), draft, small)));
         }
         v
     };
@@ -522,11 +551,11 @@ fn from_hub(m: &Machine, at: &Address, dir: &Path, a: &Launch) -> Result<PathBuf
                 "そこに DFlash-2 のドラフターが見つかりません。ファイル名も付けてください",
             ))
         })?),
-        None if a.draft.is_some() => None,
+        None if a.draft.is_some() || a.small.is_some() => None,
         None => repo.drafter(),
     };
     let known = CATALOG.iter().find(|i| repo.is_about(i.name));
-    if let (None, None, Some(i)) = (&draft, &a.draft, known) {
+    if let (None, None, None, Some(i)) = (&draft, &a.draft, &a.small, known) {
         say!(
             "Tip: a drafter makes it faster. Add --draft hf:{}/{}",
             "ヒント: ドラフターを付けると速くなります。--draft hf:{}/{} を付けてください",
@@ -553,22 +582,25 @@ fn from_hub(m: &Machine, at: &Address, dir: &Path, a: &Launch) -> Result<PathBuf
                 models[0].file
             )));
         }
-        None => pick_file(m, &models, d.as_ref(), dir)?,
+        None => pick_file(m, &models, d.as_ref(), dir, a)?,
     };
     let main_at = main.place(dir);
     let g = main.head(&main_at)?;
     check_text(&g)?;
     judge(m, &outline(&g, d.as_ref())?, a)?;
     say!("  Status: {}", "  状態: {}", main.status());
-    let sources = [
-        Some((&main, &main_at)),
-        draft.as_ref().zip(draft_at.as_ref()),
-    ];
-    let sources = || sources.iter().flatten();
-    let rest: u64 = sources().map(|(s, p)| left(s, p)).sum();
+    let mut all = vec![(main, main_at.clone())];
+    all.extend(draft.zip(draft_at.clone()));
+    // ドラフターは、変換したものをもう 1 つ置く
+    download(&all, draft.map_or(0, |s| s.size), dir, a)?;
+    link(&main_at, draft_at.as_deref(), dir, |_| Ok(()))
+}
+
+/// まだないファイルを、確かめてから取得する。`more` は、取得した後に使うディスクの大きさ。
+fn download(all: &[(Source, PathBuf)], more: u64, dir: &Path, a: &Launch) -> Result<()> {
+    let rest: u64 = all.iter().map(|(s, p)| left(s, p)).sum();
     if rest > 0 {
-        // ドラフターは、変換したものをもう 1 つ置く
-        let need = rest + draft.map_or(0, |s| s.size) + (1 << 30);
+        let need = rest + more + (1 << 30);
         fs::create_dir_all(dir).map_err(|e| Error::io(dir.display(), e))?;
         let free = free_space(dir)?;
         say!(
@@ -578,22 +610,61 @@ fn from_hub(m: &Machine, at: &Address, dir: &Path, a: &Launch) -> Result<PathBuf
             dir.display(),
             gb(free)
         );
-        sources().for_each(|(s, _)| println!("  {}", s.page()));
+        all.iter().for_each(|(s, _)| println!("  {}", s.page()));
         if free < need {
             return Err(no_space(need, free));
         }
         confirm(a)?;
     }
-    for (s, p) in sources() {
+    for (s, p) in all {
         let folder = p.parent().expect("inside the model folder");
         fs::create_dir_all(folder).map_err(|e| Error::io(folder.display(), e))?;
         fetch(&s.url(), s, p)?;
     }
-    link(&main_at, draft_at.as_deref(), dir, |_| Ok(()))
+    Ok(())
+}
+
+/// `--draft` が、1 つの完結したモデルを指していれば、小型モデルとして用意する。DFlash-2 なら `None`。
+fn small(a: &Launch, dir: &Path) -> Result<Option<Small>> {
+    let Some(given) = &a.draft else {
+        return Ok(None);
+    };
+    let ready = |path: PathBuf| {
+        let index = Dnst::open(&path)?.index;
+        Ok(Some(Small { path, index }))
+    };
+    let whole = |g: &Gguf<Vec<u8>>| ModelConfig::from_meta(&g.meta).is_ok();
+    let make = |p: &Path| ready(link(p, None, dir, |_| Ok(()))?);
+    if given.extension().is_some_and(|e| e == "dnst") {
+        return ready(given.clone());
+    }
+    let Some(at) = given.to_str().and_then(Address::parse).transpose()? else {
+        return match whole(&head_of_file(given, size(given))?) {
+            true => make(given),
+            false => Ok(None),
+        };
+    };
+    let repo = at.look()?;
+    let s = match &at.file {
+        Some(f) => repo.file(f)?,
+        None if repo.drafter().is_some() => return Ok(None),
+        None => repo.small()?,
+    };
+    let to = s.place(dir);
+    if !whole(&s.head(&to)?) {
+        return Ok(None);
+    }
+    say!(
+        "\n{} will draft for the model",
+        "\n候補を作る小型モデル: {}",
+        s.name()
+    );
+    download(&[(s, to.clone())], 0, dir, a)?;
+    make(&to)
 }
 
 /// 起動するコマンドの引数を返す。準備だけなら `None`。
-pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
+pub fn launch(mut a: Launch) -> Result<Option<Vec<OsString>>> {
     let m = Machine::detect()?;
     let Some(g) = &m.gpu else {
         return Err(Error::unsupported(pick(
@@ -609,6 +680,10 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
         gb(m.ram_total)
     );
     let dir = folder(&a)?;
+    a.small = small(&a, &dir)?.map(Box::new);
+    if a.small.is_some() {
+        a.draft = None;
+    }
     let is = |s: &str, ext| {
         let e = Path::new(s).extension();
         e.is_some_and(|e| e.eq_ignore_ascii_case(ext))
@@ -616,8 +691,8 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
     let hub = a.model.as_deref().and_then(Address::parse).transpose()?;
     if a.draft.is_some() && hub.is_none() && !a.model.as_ref().is_some_and(|s| is(s, "gguf")) {
         return Err(Error::invalid(pick(
-            "--draft only works with a .gguf or hf: model",
-            "--draft は .gguf か hf: のモデルでだけ使えます",
+            "a DFlash-2 drafter only works with a .gguf or hf: model",
+            "DFlash-2 のドラフターは、.gguf か hf: のモデルでだけ使えます",
         )));
     }
     let path = match &a.model {
@@ -690,6 +765,9 @@ pub fn launch(a: Launch) -> Result<Option<Vec<OsString>>> {
         ]);
     } else {
         v.extend(["run".into(), path.into()]);
+    }
+    if let Some(s) = a.small {
+        v.extend(["--draft-model".into(), s.path.into()]);
     }
     Ok(Some(v))
 }

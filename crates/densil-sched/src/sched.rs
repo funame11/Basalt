@@ -6,12 +6,14 @@
 use crate::constraint::{Constraint, Rule};
 use crate::kv::{Kv, Track, common};
 use crate::pressure::Level;
-use crate::spec::{Confidence, Grower, Guess, Ngram, Node, Repeat, Scored, path};
+use crate::small::{Ask, Small};
+use crate::spec::{Branches, Confidence, Grower, Guess, Ngram, Node, Repeat, Scored, path};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
 use densil_core::{Error, Result, pick, tr};
 use densil_engine::{
-    Backend, Commit, Draft, Interrupt, Limits, NONE, Output, Pick, Sampling, SeqView, Step, Token,
+    Backend, Commit, Draft, Interrupt, Lattice, Limits, NONE, Output, Pick, Sampling, SeqView,
+    Step, Token,
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -188,6 +190,8 @@ pub struct Scheduler {
     pub times: StepTimes,
     /// FFN の担当を、ステップごとに選ぶ。
     pub tuner: Option<Tuner>,
+    /// 候補を作る小型モデル。あれば、本体のドラフターの代わりに使う。
+    pub small: Option<Small>,
     kv: Kv,
     waiting: VecDeque<Job>,
     active: Vec<Active>,
@@ -200,6 +204,25 @@ pub struct Scheduler {
     rest: u32,
     /// 直前のステップで見込んだ、1 秒あたりのトークン数。
     rate: f64,
+}
+
+/// ドラフターが出した、系列ごとの候補。
+enum Drafts {
+    Tables(Vec<Lattice>),
+    Trees(Vec<Branches>),
+}
+
+impl Drafts {
+    fn guess(&self, k: usize, temperature: f64) -> Box<dyn Guess + '_> {
+        match self {
+            Self::Tables(l) => Box::new(Scored {
+                lattice: &l[k],
+                temperature,
+            }),
+            // 補正は、求めるときに済ませてある
+            Self::Trees(t) => Box::new(&t[k]),
+        }
+    }
 }
 
 /// 1 つのリクエストが、このステップで計算するもの。
@@ -224,6 +247,7 @@ impl Scheduler {
             limits,
             times,
             tuner: None,
+            small: None,
             kv: Kv::new(limits),
             waiting: VecDeque::new(),
             active: Vec::new(),
@@ -270,6 +294,9 @@ impl Scheduler {
     /// 残してある過去の系列を捨て、次のリクエストを初めから計算させる。
     pub fn forget(&mut self) {
         self.kv.clear();
+        if let Some(s) = &mut self.small {
+            s.clear();
+        }
     }
     pub fn set_config(&mut self, f: impl FnOnce(&mut Config)) {
         f(&mut self.config);
@@ -396,7 +423,7 @@ impl Scheduler {
             if cancelled.contains(&self.active[i].job.id) {
                 let a = self.active.remove(i);
                 end(&a.job);
-                self.kv.close(a.track, false, b)?;
+                self.close(a, false, b)?;
             }
         }
         Ok(())
@@ -413,11 +440,20 @@ impl Scheduler {
     fn preempt(&mut self, b: &mut dyn Backend) -> Result<()> {
         while self.active.len() > self.max_active() {
             let a = self.active.pop().expect("there is at least one");
-            self.waiting.push_front(a.job);
             self.counters.preempted += 1;
-            self.kv.close(a.track, true, b)?;
+            let job = self.close(a, true, b)?;
+            self.waiting.push_front(job);
         }
         Ok(())
+    }
+
+    /// 進行中のものを終え、KV を返す。`keep` なら、次の入力のために残す。
+    fn close(&mut self, a: Active, keep: bool, b: &mut dyn Backend) -> Result<Job> {
+        if let Some(s) = &mut self.small {
+            s.close(a.job.id, keep)?;
+        }
+        self.kv.close(a.track, keep, b)?;
+        Ok(a.job)
     }
 
     /// 受け付けた順に始める。先頭が始められなければ、後ろを先に通さずに待つ。
@@ -484,6 +520,12 @@ impl Scheduler {
         let (ready, filling): (Vec<_>, Vec<_>) =
             (0..self.active.len()).partition(|&i| self.active[i].left() == 1);
         let most = self.limits.max_batch as usize;
+        if self.drafting()
+            && let Some(s) = &mut self.small
+        {
+            let jobs = self.active.iter().map(|a| (a.job.id, &a.job.tokens[..]));
+            s.follow(&jobs.collect::<Vec<_>>())?;
+        }
         if ready.is_empty() {
             return Ok(self.fill(&filling, most));
         }
@@ -498,7 +540,7 @@ impl Scheduler {
             room = room.min(2 * ready.len());
         }
         let picks = self.limits.max_picks as usize - filling.len();
-        let mut parts = self.speculate(&ready, draft.as_deref(), draft_s, room.min(picks));
+        let mut parts = self.speculate(&ready, draft.as_ref(), draft_s, room.min(picks));
         let used: usize = parts.iter().map(|p| 1 + p.nodes.len()).sum();
         parts.extend(self.fill(&filling, cap - used.min(cap)));
         Ok(parts)
@@ -527,16 +569,21 @@ impl Scheduler {
         parts
     }
 
+    /// ドラフターを使う状況か。
+    fn drafting(&self) -> bool {
+        self.config.speculation == Speculation::Auto && self.level < Level::NarrowSpeculation
+    }
+
+    /// 候補の深さの上限。最後のトークンと、コンテキスト長を超えない。
+    fn depth(&self, i: usize) -> usize {
+        let j = &self.active[i].job;
+        let left = (j.params.max_tokens - j.generated) as usize - 1;
+        left.min(self.limits.context as usize - j.tokens.len())
+    }
+
     /// ドラフターの候補と、それにかかる時間。
-    fn draft(
-        &mut self,
-        b: &mut dyn Backend,
-        ready: &[usize],
-    ) -> Result<Option<(Vec<densil_engine::Lattice>, f64)>> {
-        let Some(limits) = self.limits.draft else {
-            return Ok(None);
-        };
-        if self.config.speculation != Speculation::Auto || self.level >= Level::NarrowSpeculation {
+    fn draft(&mut self, b: &mut dyn Backend, ready: &[usize]) -> Result<Option<(Drafts, f64)>> {
+        if !self.drafting() || (self.small.is_none() && self.limits.draft.is_none()) {
             return Ok(None);
         }
         if self.rest > 0 {
@@ -545,6 +592,25 @@ impl Scheduler {
         }
         // 1 つ先を求めて増える見込みのトークン数が、その時間に普段進む数を下回ったら、先をやめる
         let least = self.rate * self.times.deeper(ready.len());
+        let depths: Vec<_> = ready.iter().map(|&i| self.depth(i)).collect();
+        if let Some(small) = &mut self.small {
+            let ask = |(&i, depth): (&usize, usize)| {
+                let j = &self.active[i].job;
+                Ask {
+                    id: j.id,
+                    tokens: &j.tokens,
+                    depth,
+                    temperature: j.confidence.temperature(),
+                }
+            };
+            let asks: Vec<_> = ready.iter().zip(depths).map(ask).collect();
+            let d = small.draft(&asks, least)?;
+            if d.rounds == 0 {
+                return Ok(None);
+            }
+            self.times.observe_round(d.rounds, d.seconds);
+            return Ok(Some((Drafts::Trees(d.trees), d.seconds)));
+        }
         let d: Vec<_> = ready
             .iter()
             .map(|&i| &self.active[i])
@@ -557,33 +623,29 @@ impl Scheduler {
         let before = b.stats()?.draft_ns;
         let l = b.draft(&d)?;
         let seconds = (b.stats()?.draft_ns - before) as f64 / 1e9;
-        if !limits.chain {
+        if !l[0].chain {
             self.times.observe_draft(d.len(), seconds);
-            return Ok(Some((l, self.times.draft(d.len()))));
+            let each = self.times.draft(d.len());
+            return Ok(Some((Drafts::Tables(l), each)));
         }
         self.times
             .observe_round(l[0].ids.len() / l[0].top_k, seconds);
         // 求めた数で変わるので、平均ではなく、今回の時間を使う
-        Ok(Some((l, seconds)))
+        Ok(Some((Drafts::Tables(l), seconds)))
     }
 
     /// 「見込みのトークン数 ÷ 見込みの時間」が最も大きくなるまで、当たりやすい順に候補を加える。
     fn speculate(
         &mut self,
         ready: &[usize],
-        draft: Option<&[densil_engine::Lattice]>,
+        draft: Option<&Drafts>,
         draft_s: f64,
         room: usize,
     ) -> Vec<Part> {
         let off = self.config.speculation == Speculation::Off;
         let depths: Vec<usize> = ready
             .iter()
-            .map(|&i| {
-                let j = &self.active[i].job;
-                let left = (j.params.max_tokens - j.generated) as usize - 1;
-                let context = self.limits.context as usize - j.tokens.len();
-                if off { 0 } else { left.min(context) }
-            })
+            .map(|&i| if off { 0 } else { self.depth(i) })
             .collect();
         let repeats: Vec<Option<Repeat>> = ready
             .iter()
@@ -593,19 +655,17 @@ impl Scheduler {
                 j.ngram.find(&j.tokens, d.min(16))
             })
             .collect();
-        let scored: Vec<Option<Scored>> = (0..ready.len())
+        let scored: Vec<Option<Box<dyn Guess>>> = (0..ready.len())
             .map(|k| {
-                Some(Scored {
-                    lattice: &draft?[k],
-                    temperature: self.active[ready[k]].job.confidence.temperature(),
-                })
+                let c = self.active[ready[k]].job.confidence;
+                Some(draft?.guess(k, c.temperature()))
             })
             .collect();
         let mut trees: Vec<_> = (0..ready.len())
             .map(|k| {
                 let rule = std::mem::take(&mut self.active[ready[k]].job.rule);
                 let sources = [
-                    scored[k].as_ref().map(|s| s as &dyn Guess),
+                    scored[k].as_deref(),
                     repeats[k].as_ref().map(|r| r as &dyn Guess),
                 ];
                 Grower::new(sources, depths[k], rule)
@@ -792,7 +852,7 @@ impl Scheduler {
             let a = self.active.remove(at);
             let (id, summary) = (a.job.id, a.job.summary(stop));
             events.push(Event::Done { id, summary });
-            self.kv.close(a.track, self.config.reuse, b)?;
+            self.close(a, self.config.reuse, b)?;
             let mut l = self.shared.live();
             l.jobs.remove(&id);
             l.cancelled.remove(&id);

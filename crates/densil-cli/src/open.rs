@@ -47,6 +47,9 @@ pub struct Open {
     /// Which drafter to use: the separate DFlash-2 one, or the MTP layer that comes with the model. Automatic if left out
     #[arg(long, value_enum, conflicts_with = "no_draft")]
     drafter: Option<Kind>,
+    /// Small .dnst model from the same family that drafts for this one, instead of the drafter that comes with it
+    #[arg(long, value_name = "DNST", conflicts_with_all = ["no_draft", "drafter"])]
+    draft_model: Option<PathBuf>,
     /// Don't move layers or change memory use while running
     #[arg(long)]
     fixed: bool,
@@ -71,6 +74,7 @@ impl Open {
                 Kind::Dflash2 => Drafter::Dflash2,
                 Kind::Mtp => Drafter::Mtp,
             }),
+            small: self.draft_model.clone(),
             adapt: !self.fixed,
         }
     }

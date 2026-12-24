@@ -91,6 +91,20 @@ impl World {
     fn audit(&self) {
         let t: Vec<_> = self.s.active.iter().map(|a| &a.track).collect();
         self.s.kv.audit(&t);
+        if let Some(s) = &self.s.small {
+            s.audit();
+        }
+    }
+    /// 4 回に 3 回ほど本体と同じ答えを出す、小型モデルを付ける。
+    fn add_small(&mut self, l: Limits) {
+        let model = |h: &[u32]| {
+            let right = hashed(h);
+            let wrong = mix(h.len() as u64 * 31 + u64::from(right)).is_multiple_of(4);
+            (right + u32::from(wrong)) % VOCAB
+        };
+        let clock = |_| Duration::from_millis(5);
+        let b = MockBackend::new(l, Box::new(model), Box::new(clock));
+        self.s.small = Some(Small::new(Box::new(b)));
     }
     fn finish(&mut self) {
         for _ in 0..100_000 {
@@ -201,12 +215,17 @@ proptest! {
             (0u32..3, 1usize..620, 1u32..40, any::<bool>(), 0usize..6, 0u32..12, any::<bool>()), 1..12),
         levels in prop::collection::vec((0usize..6, 0usize..5), 0..4),
         saved in prop::sample::select(vec![None, Some(0u32), Some(1), Some(4)]),
+        small in prop::sample::select(vec![None, Some((640u32, false)), Some((300, false)), Some((640, true))]),
     ) {
         const CONTEXT: usize = 640;
         let c = Config { max_active: active, speculation, ..Config::default() };
         let l = limits(CONTEXT as u32, 14);
         let l = saved.map_or(l, |n| linear(l, n));
         let mut w = World::with(l, c, hashed);
+        if let Some((context, stateful)) = small {
+            let l = Limits { draft: None, ..limits(context, 14) };
+            w.add_small(if stateful { linear(l, 0) } else { l });
+        }
         let mut want = Vec::new();
         let mut levels = levels.into_iter();
         for (family, n, most, random, wait, stop, picky) in requests {
@@ -240,6 +259,40 @@ proptest! {
         w.s.forget();
         prop_assert_eq!(w.s.kv_used(), (0, 0));
     }
+}
+
+#[test]
+fn a_small_model_drafts_after_catching_up() {
+    let run = |small: bool| {
+        let l = Limits {
+            draft: None,
+            ..limits(4096, 64)
+        };
+        let mut w = World::with(l, Config::default(), hashed);
+        if small {
+            w.add_small(l);
+        }
+        // 長い入力と短い入力を、同時に進める
+        let long = (0..1500).map(|i| i % VOCAB).collect();
+        let a = w.s.submit(request(long, 200)).unwrap();
+        let b = w.s.submit(request(vec![5; 9], 200)).unwrap();
+        w.finish();
+        let c = w.s.counters();
+        let out = [w.out[&a].clone(), w.out[&b].clone()];
+        (out, c.generated as f64 / c.turns as f64, w)
+    };
+    let (plain, _, _) = run(false);
+    let (fast, gain, mut w) = run(true);
+    assert_eq!(plain, fast);
+    // 4 回に 3 回当たるなら、平均で 4 トークンほど進める
+    assert!(gain > 2.5, "{gain}");
+    assert!(w.s.small.as_ref().unwrap().spent_ns() > 0);
+    // 会話の続きは、小型モデルも前の計算を使い回す
+    let mut next: Vec<u32> = (0..1500).map(|i| i % VOCAB).collect();
+    next.extend(&fast[0]);
+    let id = w.s.submit(request(next, 50)).unwrap();
+    w.finish();
+    assert!(w.done[&id].reused > 1600);
 }
 
 #[test]
