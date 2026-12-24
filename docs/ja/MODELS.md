@@ -70,6 +70,12 @@ densil launch hf:<所有者>/<名前>                       # Hugging Face か�
 | Muse Glimmer 1.5 の INT4 | 動きます |
 | Qwen3 | 動きます。確かめたのは Qwen3 14B です。小型モデルを付けると速くなります |
 | Mistral | 動きます。確かめたのは Mistral Small 3.2 24B です。専用のドラフターはありません |
+| Qwen2.5 | 動きます。確かめたのは Qwen2.5 7B です。DeepSeek-R1-Distill-Qwen も同じ構造です |
+| Ministral 3、Devstral 2 | 動きます。確かめたのは Ministral 3 8B です。画像の入力には対応していません |
+| Granite 4.1 | 動きます。確かめたのは Granite 4.1 8B です |
+| OLMo 3 | 動きます。確かめたのは OLMo 3 7B です |
+| GLM-4 32B | 動きます。確かめたのは GLM-4 32B 0414 です |
+| Seed-OSS、EXAONE 4 | 動くはずですが、**実物では未検証です。** 文字の分割だけは、llama.cpp との一致を確かめました |
 | ほかの Llama 系 | 動きますが、**実物では未検証です。** 専用のドラフターはありません |
 | MoE、画像や音声の入力 | 対応していません |
 

@@ -19,7 +19,7 @@ const SITE: &str = "https://huggingface.co";
 const HEAD: u64 = 32 << 20;
 
 /// 同じ GGUF の llama.cpp と、`docs/QUALITY.md` の許容差で一致したファイルの SHA-256。
-const VERIFIED: [&str; 9] = [
+const VERIFIED: [&str; 10] = [
     // Muse-Glimmer-1.5-30B-INT4-Q4_K
     "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
     // Qwen3.8-27B-GSQ-RCO-IQ3_S
@@ -38,6 +38,8 @@ const VERIFIED: [&str; 9] = [
     "ed902ac9eb6adce5a90c6a08c8ea201b50e23fdc5976d1cd0362006afac5309e",
     // allenai_Olmo-3-7B-Instruct-Q4_K_M(bartowski)
     "f20a42d5d72d467c11aebd2de940389c4ad9511febf14957dbcfd3789bedf3bf",
+    // THUDM_GLM-4-32B-0414-IQ2_M(bartowski)
+    "8e8deaf84e54b420f5bb4ec59938d75319a8ee1c2fe1c3173eb6941e3a55bd07",
 ];
 
 /// 取得するファイル。中身が後から変わらないよう、版と SHA-256 まで決めておく。

@@ -1,4 +1,4 @@
-// 構造ごとの違い(偏り、正規化の位置と幅、係数、RoPE の補正)。寸法は 512 の倍数でも 32 の倍数でもないものを使う。
+// 構造ごとの違い(偏り、正規化の位置と幅、係数、RoPE の補正)。Q の幅は埋め込みと違い、寸法は 512 の倍数でも 32 の倍数でもないものを使う。
 #include "densil_abi.h"
 #include "blocks.hpp"
 #include "engine.hpp"
@@ -12,7 +12,7 @@ using namespace densil;
 
 namespace {
 
-constexpr int D = 768, FF = 1280, HD = HEAD_DIM, HEADS = 6, KV = 2, QD = HEADS * HD, KD = KV * HD, V = 250, LAYERS = 4, CONTEXT = 512, WINDOW = 40;
+constexpr int D = 768, FF = 1280, HD = HEAD_DIM, HEADS = 8, KV = 2, QD = HEADS * HD, KD = KV * HD, V = 250, LAYERS = 4, CONTEXT = 512, WINDOW = 40;
 constexpr float EPS = 1e-6f, THETA = 1e6f;
 using Id = std::pair<uint32_t, uint32_t>;
 
@@ -22,13 +22,14 @@ struct Shape {
   bool bias = false, factors = false;
   int rope = HD;                 // 回す要素の数
   bool windows = false;          // 4 層に 3 層がローカル層
+  bool whole = false;            // 全体を見るが、KV は f16 で持つ
   bool still = false;            // グローバル層では RoPE を使わない
   float embed = 1, residual = 1, attn = 0, turn = 1, logit = 1;
   float beta = 0, origin = 0;
 };
 constexpr uint32_t QK = DENSIL_MODEL_QK_NORM, POST = DENSIL_MODEL_POST_NORM, HALF = DENSIL_MODEL_HALF_ROPE, NO_PRE = DENSIL_MODEL_NO_PRE_NORM;
 const Shape SHAPES[] = {
-    {.name = "qwen2", .features = HALF, .bias = true},
+    {.name = "qwen2", .features = HALF, .bias = true, .whole = true},  // seed_oss も同じ
     {.name = "mistral3", .factors = true, .turn = 1.2f, .beta = .1f, .origin = 16},
     {.name = "granite", .embed = 12, .residual = .22f, .attn = .0078125f, .logit = .125f},
     {.name = "glm4", .features = POST, .bias = true, .rope = 64},
@@ -43,7 +44,8 @@ struct Model {
   std::vector<float> factors;
 
   bool has(uint32_t f) const { return z.features & f; }
-  bool local(uint32_t l) const { return z.windows && l % 4 != 3; }
+  bool local(uint32_t l) const { return z.whole || (z.windows && l % 4 != 3); }
+  int window(uint32_t l) const { return !local(l) ? 0 : z.whole ? 1 << 30 : WINDOW; }  // LayerConfig::WHOLE と同じ
   float theta(uint32_t l) const { return z.still && !local(l) ? 0 : THETA; }
   explicit Model(const Shape& shape) : z(shape) {
     std::mt19937 rng(31);
@@ -114,7 +116,7 @@ struct Model {
         ref::Vec a;
         for (int e = 0; e < HEADS; ++e) {
           std::vector<const float*> kp, vp;
-          for (size_t i = local(l) && p >= WINDOW ? p - WINDOW + 1 : 0; i <= p; ++i) kp.push_back(&ks[i][size_t(e / (HEADS / KV)) * HD]), vp.push_back(&vs[i][size_t(e / (HEADS / KV)) * HD]);
+          for (size_t i = local(l) && p >= size_t(window(l)) ? p - size_t(window(l)) + 1 : 0; i <= p; ++i) kp.push_back(&ks[i][size_t(e / (HEADS / KV)) * HD]), vp.push_back(&vs[i][size_t(e / (HEADS / KV)) * HD]);
           for (double y : ref::attend(&q[size_t(e) * HD], kp, vp, HD)) a.push_back(float(y));
         }
         add(h[p], N(has(POST), AttnPostNorm, M(AttnOutput, a)));
@@ -141,7 +143,7 @@ struct Handle {
     std::vector<densil_layer> ls;
     for (uint32_t l = 0; l < LAYERS; ++l) {
       const uint32_t p = places[l] == 'G' ? 0 : places[l] == 'S' ? 1 : 2;
-      ls.push_back({p, 1u << p, 0, m.local(l) ? WINDOW : 0u, m.theta(l), 0});
+      ls.push_back({p, 1u << p, 0, uint32_t(m.window(l)), m.theta(l), 0});
     }
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = KV, c.head_dim = HD, c.vocab = V;

@@ -182,6 +182,19 @@ On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/allenai_Olm
 | Difference in negative log-likelihood | 0.0021 | 0.0017 | 0.0200 or less | Pass |
 | KL divergence from position 2,112 on, mean | 0.0018 | 0.0024 | 0.0035 or less | Pass |
 
+## GLM-4 32B 0414 IQ2_M
+
+On 2026-12-24, `check.py` was run on the IQ2_M file from `bartowski/THUDM_GLM-4-32B-0414-GGUF`. It covers 7 sequences and 1,208 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 39,138 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0037 | 0.0035 | 0.0052 or less | Pass |
+| KL divergence, median | 0.0015 | 0.0015 | 0.0022 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.048 | 0.048 | 0.073 or less | Pass |
+| Most likely token matches | 97.5% | 97.8% | 95.8% or more | Pass |
+| Difference in negative log-likelihood | 0.0043 | 0.0012 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0030 | 0.0024 | 0.0035 or less | Pass |
+
 ## Comparing quantizations
 
 Compared on 2026-12-24 to choose the default quantizations. Speed is Densil with one request at a time, 96 tokens for each of 4 prompts, two rounds in opposite orders (DFlash-2 on, calibrated, GPU at 55–58 °C). Quality uses 3,072 positions of the long texts above.

@@ -431,9 +431,9 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 
 ### 4e. More architectures (rest of A)
 
-- [ ] **P4-25** Support `qwen2` and `mistral3` (medium)
+- [x] **P4-25** Support `qwen2` and `mistral3` (medium)
   - Depends on: P4-13
-- [ ] **P4-26** Support `granite`, `glm4`, `olmo2`, `seed_oss` and `exaone4`, one at a time (large)
+- [x] **P4-26** Support `granite`, `glm4`, `olmo2`, `seed_oss` and `exaone4`, one at a time (large)
   - Depends on: P4-25
   - P4-25 and P4-26 are done when: they match a reference implementation. Models that were downloaded pass P4-12, and the rest are shown as "not verified"
 - [ ] **P4-27** Support the stage 2 formats (medium)

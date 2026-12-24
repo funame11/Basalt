@@ -70,6 +70,12 @@ The weights are neither copied nor quantized again. The one exception is a GGUF 
 | Muse Glimmer 1.5 INT4 | Supported |
 | Qwen3 | Supported. Tested with Qwen3 14B. A small model makes it faster |
 | Mistral | Supported. Tested with Mistral Small 3.2 24B. No drafter is available |
+| Qwen2.5 | Supported. Tested with Qwen2.5 7B. DeepSeek-R1-Distill-Qwen has the same structure |
+| Ministral 3, Devstral 2 | Supported. Tested with Ministral 3 8B. Image input is not supported |
+| Granite 4.1 | Supported. Tested with Granite 4.1 8B |
+| OLMo 3 | Supported. Tested with OLMo 3 7B |
+| GLM-4 32B | Supported. Tested with GLM-4 32B 0414 |
+| Seed-OSS, EXAONE 4 | Expected to run, but **not tested with real models.** Only the tokenizers have been checked against llama.cpp |
 | Other Llama-family models | Run, but **not tested with real models.** No drafter is available |
 | MoE, image or audio input | Not supported |
 
