@@ -505,6 +505,10 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-17 is measured and waits for a decision.** With Qwen3 14B and 4 candidates, a small model (Qwen3 0.6B) advances 2.78 tokens per step, and EAGLE-3 advances 2.18. After allowing for the VRAM they use, the estimates for Densil are 23 and 19–20 tok/s, against 14.1 tok/s without speculation (`PHASE4.md` 5.3).
+
+  - The speed estimate shown before starting is far off for small models: it says about 18 tok/s for Qwen3 0.6B, whose steps take 5 ms. P4-21 will fix this.
+- 2026-12-24 Mistral Small 3.2 24B Q4_K_M was compared with llama.cpp, and all six measures are within tolerance (`QUALITY.md`). It is now shown as "verified". It runs at 5.4 tok/s with one request, without speculation (average of two runs).
 - 2026-12-24 **P4-16 done.** Conversion and `densil launch` now take the MTP layer from a GGUF and use it for speculative decoding. With GSQ-RCO IQ3_S, one request runs at 18.4 tok/s (6.9 without speculation, 20.4 with DFlash-2), and four reach 26.2 tok/s in total (24.0 with DFlash-2). It advances 3.88 and 3.17 tokens per step, against 2.95 and 2.93 for llama.cpp with the same MTP (`BASELINE.md`).
 
   - Output was the same in all 12 runs that varied speculation, drafter and number of requests at temperature 0, and in 8 requests at temperature 0.8. Engine tests confirm agreement with a reference implementation, and bit-identical results however the work is split or placed.

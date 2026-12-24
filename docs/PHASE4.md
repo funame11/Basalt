@@ -252,6 +252,24 @@ Where DFlash-2 exists, it is 11% faster with one request, while MTP is 9% faster
 
 Their effect is unknown, so acceptance is measured with the local llama.cpp before building anything (gate G4).
 
+Measured on 2026-12-24 with Qwen3 14B Q4_K_M. Tokens per step come from llama.cpp (128 tokens for each of 8 prompts, temperature 0, one run each). Densil's step times were measured with `--vram` reduced by the drafter's size, twice each. The speeds are **estimates** from those two, except for the run without speculation, which was measured.
+
+| Drafter | VRAM used | Candidates | Tokens per step | Step time + time to draft | Estimated speed in Densil |
+|---|---|---|---|---|---|
+| None | 0 | 0 | 1.00 | 70 ms | 14.1 tok/s (measured) |
+| Qwen3 0.6B Q4_K_M | 0.9 GB | 2 | 2.13 | 87 + 10 ms | 22 tok/s |
+| | | 4 | 2.78 | 100 + 20 ms | **23 tok/s (1.6 times)** |
+| | | 8 | 3.17 | 174 + 40 ms | 15 tok/s |
+| Qwen3 1.7B Q4_K_M | 1.6 GB | 4 | 2.98 | 119–152 + 28 ms | 17–20 tok/s |
+| EAGLE-3 (RedHatAI, Q4_K_M) | 0.9 GB | 2 | 1.92 | 87 + 7 ms | 20 tok/s |
+| | | 4 | 2.18 | 100 + 14 ms | 19 tok/s |
+| | | 8 | 2.23 | 174 + 28 ms | 11 tok/s |
+
+- The time to draft one candidate with a small model was measured by running that model alone in Densil: 5 ms for 0.6B and 7 ms for 1.7B. The 3.5 ms for EAGLE-3 is an assumption, taken from MTP, which also has one layer.
+- Steps get much longer above 8 tokens: with the 14B model, 100 ms for 5 tokens and 174 ms for 9. Candidates should stay at 7 or fewer.
+- Using Q8_0 for the drafter hardly changes the tokens per step (3.19 for 0.6B and 2.17 for EAGLE-3).
+- The estimates leave out the gain from adding second and later candidates to a tree. With MTP, this tree and other differences took Densil about 30% further per step than llama.cpp.
+
 - **Breaking even is easy.** By estimate it takes 1.13 tokens per step on Qwen3 32B and 1.49 on 14B. The heavier the model, the better the deal.
 - Only pairs with exactly the same vocabulary work, which is checked on loading.
 - EAGLE-3 is compared at the same time. Qwen3 14B and 32B allow both.

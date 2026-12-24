@@ -115,6 +115,19 @@ On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/Qwen_Qwen3-
 | Difference in negative log-likelihood | 0.0046 | 0.0028 | 0.0200 or less | Pass |
 | KL divergence from position 2,112 on, mean | 0.0019 | 0.0015 | 0.0023 or less | Pass |
 
+## Mistral Small 3.2 24B Q4_K_M
+
+On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/mistralai_Mistral-Small-3.2-24B-Instruct-2506-GGUF`. It covers 7 sequences and 1,712 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 40,421 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0050 | 0.0055 | 0.0083 or less | Pass |
+| KL divergence, median | 0.0010 | 0.0008 | 0.0013 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.055 | 0.062 | 0.093 or less | Pass |
+| Most likely token matches | 97.7% | 97.7% | 95.7% or more | Pass |
+| Difference in negative log-likelihood | 0.0132 | 0.0091 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0010 | 0.0007 | 0.0011 or less | Pass |
+
 ## Comparing quantizations
 
 Compared on 2026-12-24 to choose the default quantizations. Speed is Densil with one request at a time, 96 tokens for each of 4 prompts, two rounds in opposite orders (DFlash-2 on, calibrated, GPU at 55–58 °C). Quality uses 3,072 positions of the long texts above.
