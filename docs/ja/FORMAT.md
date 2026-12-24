@@ -1,6 +1,6 @@
 <sub><a href="../FORMAT.md">English</a> · <b>日本語</b></sub>
 
-# `.dnst` v2
+# `.dnst` v3
 
 本体、ドラフター、トークナイザを 1 つにまとめたファイル形式。読み書きは `crates/densil-format/src/dnst.rs` だけが行い、計算エンジンにはメモリ上の位置だけを渡す。
 
@@ -27,7 +27,7 @@
 | 40 | 32 バイト | 目次の BLAKE3 |
 | 72 | 32 バイト | 0〜71 バイト目の BLAKE3 |
 
-バージョン 1 と 2 を読める。互換性のない変更をしたときは番号を増やす。2 では、目次に `first_row`、`from`、`source` を足した。
+バージョン 1〜3 を読める。互換性のない変更をしたときは番号を増やす。2 では、目次に `first_row`、`from`、`source` を足した。3 では、`model.factors` と、`model.structure` の項目を足した。
 
 ### 目次
 

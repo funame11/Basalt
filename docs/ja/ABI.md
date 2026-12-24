@@ -25,19 +25,23 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 
 `densil_config.features` で、系列ごとの計算の違いを渡す。
 
-| ビット | 内容 | Muse Glimmer | Llama | Qwen3 | Qwen3.5〜3.8 |
-|---|---|---|---|---|---|
-| `EMBED_NORM` | 入力埋め込みの正規化 | ○ | | | |
-| `ATTN_GATE` | Attention の出力のゲート | ○ | | | ○ |
-| `QK_NORM` | Q と K の正規化 | ○ | | ○ | ○ |
-| `POST_NORM` | 残差に足す前の正規化 | ○ | | | |
-| `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | | | ○ | ○ |
-| `NO_PRE_NORM` | Attention と FFN の前で正規化しない(予約。いまは断る) | | | | |
+| ビット | 内容 | 使う系列 |
+|---|---|---|
+| `EMBED_NORM` | 入力埋め込みの正規化 | Muse Glimmer |
+| `ATTN_GATE` | Attention の出力のゲート | Muse Glimmer、Qwen3.5〜3.8 |
+| `QK_NORM` | Q と K の正規化 | Muse Glimmer、Qwen3、Qwen3.5〜3.8、OLMo 2・3、EXAONE 4 |
+| `POST_NORM` | 残差に足す前の正規化 | Muse Glimmer、GLM-4、OLMo 2・3、EXAONE 4 |
+| `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | Qwen2.5、Qwen3、Qwen3.5〜3.8、OLMo 2・3、Seed-OSS、EXAONE 4 |
+| `NO_PRE_NORM` | Attention と FFN の前で正規化しない。`POST_NORM` と組み合わせる | OLMo 2・3、EXAONE 4 |
+| `WIDE_QK_NORM` | `QK_NORM` を、ヘッドごとではなく全ヘッドまとめて行う | OLMo 2・3 |
+| `GLOBAL_SCALING` | `rope_factors` と `rope_scale` を、`window` が 0 の層だけに使う | OLMo 3 |
 
 - 構造にないテンソルを渡すと `DENSIL_INVALID` を返す。
 - `rope_dims` は、ヘッドの先頭から何要素を RoPE で回すか。0 ならすべて。
 - `rope_factors` は、RoPE の周波数を割る値(Llama 3.1 以降)。
-- `embed_scale`、`residual_scale`、`attn_scale`、`rope_scale`、`temp_beta`、`temp_origin` は、あとで足す系列のための予約。標準の値(1、1、0、1、0、0)以外には `DENSIL_UNSUPPORTED` を返す。
+- `embed_scale`、`residual_scale`、`attn_scale` は Granite の係数、`rope_scale` は YaRN の係数、`temp_beta` と `temp_origin` は Ministral 3 の、位置で変わる Q の倍率。式は [NUMERICS.md](NUMERICS.md#nvidia-gpu-だけで行う計算) にある。使わないときは 1、1、0、1、0、0。
+- Q、K、V のバイアス(`ATTN_Q_BIAS` など)は、3 つともあるか、1 つもないかのどちらか。Qwen2.5 と Seed-OSS が使う。
+- 隠れ層と FFN の幅は 256 の倍数でなければならない。語彙の数に制限はない。
 
 ## テンソルの一覧
 

@@ -321,10 +321,7 @@ impl ModelConfig {
             )));
         }
         if arch == GLM4 && m.get(&k("rope.dimension_sections")).is_some() {
-            return Err(Error::unsupported(pick(
-                "RoPE for images",
-                "画像用の RoPE",
-            )));
+            return Err(Error::unsupported(pick("RoPE for images", "画像用の RoPE")));
         }
         let context = m.u32(&k("context_length"))?;
         let theta = m.f32_opt(&k("rope.freq_base"))?.unwrap_or(1e4);
@@ -380,7 +377,8 @@ impl ModelConfig {
                 })
                 .collect()
         } else {
-            let turns = arch != "granite" || m.bool_opt(&k("rope.scaling.finetuned"))? != Some(false);
+            let turns =
+                arch != "granite" || m.bool_opt(&k("rope.scaling.finetuned"))? != Some(false);
             let global = LayerConfig {
                 window: None,
                 rope_theta: turns.then_some(theta),
@@ -567,7 +565,9 @@ impl ModelConfig {
             )));
         }
         let f = &self.factors;
-        if f.temperature.is_some_and(|(b, n)| !(b.is_finite() && b > 0.0 && n > 0)) {
+        if f.temperature
+            .is_some_and(|(b, n)| !(b.is_finite() && b > 0.0 && n > 0))
+        {
             return Err(Error::format(pick(
                 "the attention temperature is out of range",
                 "Attention の温度が範囲外です",
@@ -1010,7 +1010,8 @@ pub(crate) mod tests {
         let kinds = |arch: &str| -> Vec<_> {
             let c = other(arch, &more).unwrap();
             let l = c.layers.iter();
-            l.map(|l| (l.window.is_some(), l.rope_theta.is_some())).collect()
+            l.map(|l| (l.window.is_some(), l.rope_theta.is_some()))
+                .collect()
         };
         let (local, all, still) = ((true, true), (false, true), (false, false));
         assert_eq!(kinds(OLMO2), [local, local, local, all, local]);

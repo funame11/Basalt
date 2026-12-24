@@ -584,7 +584,9 @@ fn sources<'a, B: AsRef<[u8]>>(
         LinearDecay => vec![all(find("ssm_a")?)],
         LinearBias => vec![all(find("ssm_dt.bias")?)],
         // この構造では、FFN の前の正規化に Attention の後という名前が付いている
-        FfnNorm if [QWEN35, "seed_oss"].contains(&c.arch.as_str()) => vec![all(find("post_attention_norm.weight")?)],
+        FfnNorm if [QWEN35, "seed_oss"].contains(&c.arch.as_str()) => {
+            vec![all(find("post_attention_norm.weight")?)]
+        }
         // ヘッドごとに、Q とゲートが交互に並んでいる
         AttnQ | AttnGate if c.arch == QWEN35 => {
             let t = find("attn_q.weight")?;
