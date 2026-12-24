@@ -70,7 +70,7 @@ Only one step can be submitted at a time. Calling in the wrong order returns `DE
 
 The engine only holds the contents of blocks. It does not know which sequence uses which block; Rust allocates, shares and frees them.
 
-- One block covers 256 positions. Global and local layers use separately numbered blocks. The drafter's KV is part of the local-layer blocks.
+- One block covers 256 positions. Global and local layers use separately numbered blocks. The drafter's KV is part of the local-layer blocks for DFlash-2, and of the global-layer blocks for MTP.
 - Entry `i` of a sequence's table is the number of the block holding positions `256i` to `256i + 255`.
 - Positions entirely outside the local-layer window may be `DENSIL_NONE`. The window is the larger of the main model's `window` and the drafter's.
 - Several sequences may read the same block. The caller guarantees that a block being written is not shared.
@@ -97,6 +97,11 @@ Instead of KV, layers where `densil_layer.linear` is 1 keep a state whose size d
 ## Drafting
 
 `draft_run` returns candidates that follow the last confirmed token, which has not been passed to the main model yet. Its input is the main model's intermediate features saved during `commit`. Those features never leave VRAM.
+
+`densil_draft_config.kind` chooses the kind of drafter.
+
+- `DENSIL_DRAFT_DFLASH2` returns candidates for all positions at once, with a score for each pair of neighboring candidates.
+- `DENSIL_DRAFT_MTP` is one layer that comes with the main model and moves ahead one position at a time, passing on only the top candidate. It stops once the chance that every top candidate so far is right falls below `densil_draft.least`, and returns the number of positions it covered in `depth`. It keeps the features of the last token together with the linear attention state, so it only works with models that have linear attention.
 
 ## Moving layers
 

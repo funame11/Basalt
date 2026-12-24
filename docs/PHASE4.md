@@ -244,9 +244,9 @@ This comes first, for three reasons.
 - Its structure is almost the same as a layer of the model.
 - It needs about 0.45 GB of VRAM (estimated, with working memory), less than the 1.1 GB or so of DFlash-2.
 
-It starts with a single line of candidates and grows into a tree if that helps. MTP in a separate file should load too. Gemma 4's official MTP waits for Gemma support.
+Only the top candidate is passed on to the next position, and the other candidates at each position are added to the tree. It goes further only while the expected gain is worth the time. MTP in a separate file does not load yet. Gemma 4's official MTP waits for Gemma support.
 
-Where DFlash-2 exists, it is slightly faster by estimate. Design D picks between them by measuring.
+Where DFlash-2 exists, it is 11% faster with one request, while MTP is 9% faster in total with four (`BASELINE.md`). For now Densil prefers DFlash-2 and uses MTP when DFlash-2 does not fit in VRAM. Once design D is built, it will pick between them by measuring.
 
 ### 5.3 Small models and EAGLE-3
 
@@ -360,19 +360,19 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [x] **P4-12** Check quality with one command (medium)
   - Depends on: P4-07
   - Done when: given a GGUF, it compares with llama.cpp, judges the result and prints the table for `QUALITY.md`
-- [ ] **P4-13** Check with a real model of another family: Qwen3 14B Q4_K_M, 9.0 GB (medium)
+- [x] **P4-13** Check with a real model of another family: Qwen3 14B Q4_K_M, 9.0 GB (medium)
   - Depends on: P4-09, P4-10, P4-12
   - Done when: it passes P4-12 and becomes "verified". Other models follow the same steps
-- [ ] **P4-14** More tool-call formats, and limits on templates (medium)
+- [x] **P4-14** More tool-call formats, and limits on templates (medium)
   - Depends on: P4-13
   - Done when: `tools` works in the formats of Qwen3 and Mistral with arguments that fit the definition, and a template that never ends is stopped
 
 ### 4c. Faster with more than DFlash-2 (C)
 
-- [ ] **P4-15** One interface for sources of proposals (medium)
+- [x] **P4-15** One interface for sources of proposals (medium)
   - Depends on: P4-01
   - Done when: DFlash-2 and n-gram use it with the same output and at most 2% difference in speed
-- [ ] **P4-16** MTP (large)
+- [x] **P4-16** MTP (large)
   - Depends on: P4-07, P4-15
   - Done when: tokens are the same with and without speculation, tokens per step are at least those of llama.cpp's MTP on the same file, and the comparison with DFlash-2 is recorded
 - [ ] **P4-17** [Gate G4] Measure small models and EAGLE-3: Qwen3 0.6B and EAGLE-3 (small)

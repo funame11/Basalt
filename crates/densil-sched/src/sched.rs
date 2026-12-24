@@ -198,6 +198,8 @@ pub struct Scheduler {
     /// ドラフトが割に合わなかった回数と、休む残りの回数。
     poor: u32,
     rest: u32,
+    /// 直前のステップで見込んだ、1 秒あたりのトークン数。
+    rate: f64,
 }
 
 /// 1 つのリクエストが、このステップで計算するもの。
@@ -234,6 +236,7 @@ impl Scheduler {
             counters: Counters::default(),
             poor: 0,
             rest: 0,
+            rate: 0.0,
         }
     }
 
@@ -484,10 +487,8 @@ impl Scheduler {
         if ready.is_empty() {
             return Ok(self.fill(&filling, most));
         }
-        let draft = self.draft(b, &ready)?;
-        let draft_s = draft
-            .as_ref()
-            .map_or(0.0, |_| self.times.draft(ready.len()));
+        let (draft, draft_s) = self.draft(b, &ready)?.unzip();
+        let draft_s = draft_s.unwrap_or(0.0);
         // 生成中のリクエストは必ず 1 つ以上進め、入力の計算も止めない
         let least = ready.len() + filling.len().min(1);
         let cap = self.times.largest(self.config.itl_limit_s - draft_s);
@@ -526,34 +527,44 @@ impl Scheduler {
         parts
     }
 
+    /// ドラフターの候補と、それにかかる時間。
     fn draft(
         &mut self,
         b: &mut dyn Backend,
         ready: &[usize],
-    ) -> Result<Option<Vec<densil_engine::Lattice>>> {
-        if self.config.speculation != Speculation::Auto
-            || self.limits.draft.is_none()
-            || self.level >= Level::NarrowSpeculation
-        {
+    ) -> Result<Option<(Vec<densil_engine::Lattice>, f64)>> {
+        let Some(limits) = self.limits.draft else {
+            return Ok(None);
+        };
+        if self.config.speculation != Speculation::Auto || self.level >= Level::NarrowSpeculation {
             return Ok(None);
         }
         if self.rest > 0 {
             self.rest -= 1;
             return Ok(None);
         }
+        // 1 つ先を求めて増える見込みのトークン数が、その時間に普段進む数を下回ったら、先をやめる
+        let least = self.rate * self.times.deeper(ready.len());
         let d: Vec<_> = ready
             .iter()
             .map(|&i| &self.active[i])
             .map(|a| Draft {
                 seq: a.track.view(),
                 token: a.job.tokens[a.track.len()],
+                least: least as f32,
             })
             .collect();
         let before = b.stats()?.draft_ns;
         let l = b.draft(&d)?;
-        let ns = b.stats()?.draft_ns - before;
-        self.times.observe_draft(d.len(), ns as f64 / 1e9);
-        Ok(Some(l))
+        let seconds = (b.stats()?.draft_ns - before) as f64 / 1e9;
+        if !limits.chain {
+            self.times.observe_draft(d.len(), seconds);
+            return Ok(Some((l, self.times.draft(d.len()))));
+        }
+        self.times
+            .observe_round(l[0].ids.len() / l[0].top_k, seconds);
+        // 求めた数で変わるので、平均ではなく、今回の時間を使う
+        Ok(Some((l, seconds)))
     }
 
     /// 「見込みのトークン数 ÷ 見込みの時間」が最も大きくなるまで、当たりやすい順に候補を加える。
@@ -619,6 +630,7 @@ impl Scheduler {
             }
         }
         order.truncate(best.1);
+        self.rate = best.0;
         // ドラフトの時間を取り返せないことが続いたら、しばらく休む
         if draft.is_some() && want.is_none() {
             self.poor = if best.0 < plain { self.poor + 1 } else { 0 };

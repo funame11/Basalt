@@ -4,12 +4,12 @@ use crate::pressure::{Level, Memory, Pressure};
 use crate::sched::{Config, Event, Request, Scheduler, Summary};
 use crate::timing::StepTimes;
 use crate::tuner::Tuner;
-use densil_core::{Error, ModelConfig, Result, pick, tr};
+use densil_core::{Drafter, Error, ModelConfig, Result, pick, tr};
 use densil_engine::{
     Backend, LayerTime, NONE, Native, NativeConfig, Output, Pick, Sampling, SeqView, Stats, Step,
     Token,
 };
-use densil_format::dnst::{Dnst, Index};
+use densil_format::dnst::{Dnst, Draft, Index};
 use densil_plan::layout::MAX_BATCH;
 use densil_plan::{Calibration, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, plan};
 use densil_text::chat::ChatTemplate;
@@ -34,6 +34,8 @@ pub struct Options {
     pub threads: u32,
     /// ドラフターがあれば使う。
     pub draft: bool,
+    /// 使うドラフターの種類。`None` なら自動。
+    pub drafter: Option<Drafter>,
     /// 担当とメモリの使い方を、実行中に見直す。
     pub adapt: bool,
 }
@@ -50,6 +52,7 @@ impl Default for Options {
             no_igpu: false,
             threads: 0,
             draft: true,
+            drafter: None,
             adapt: true,
         }
     }
@@ -66,6 +69,8 @@ pub struct Forecast {
     /// `plan.predicted` が、1 ステップに計算すると見込むトークン数。
     pub tokens: f64,
     pub plan: Plan,
+    /// 使うドラフター。
+    pub drafter: Option<Drafter>,
     options: Options,
 }
 
@@ -97,8 +102,9 @@ impl Forecast {
         };
         // 使えないドラフターは外して、投機なしで続ける
         let mut notes = Vec::new();
-        let draft = index.draft.as_ref().filter(|_| o.draft);
-        let draft = draft.filter(|d| match d.check(model) {
+        let kind = |d: &&Draft| o.drafter.is_none_or(|k| k == d.config.kind);
+        let mut found = index.drafters().filter(|_| o.draft).filter(kind);
+        let draft = found.find(|d| match d.check(model) {
             Ok(()) => true,
             Err(e) => {
                 notes.push(tr!(
@@ -108,7 +114,7 @@ impl Forecast {
                 false
             }
         });
-        if o.draft && index.draft.is_none() {
+        if o.draft && draft.is_none() && notes.is_empty() {
             notes.push(
                 pick(
                     "This model has no drafter, so it runs without one",
@@ -139,14 +145,27 @@ impl Forecast {
         let mut plan = plan(&sizes, budget, request, &calibration)?;
         plan.notes.splice(0..0, notes);
         // 外したドラフターの分は、KV と作業領域も小さくする
-        if !plan.draft && draft.is_some() {
+        if let Some(d) = draft.filter(|_| !plan.draft) {
+            // DFlash-2 が載らなくても、ずっと小さい MTP なら載ることがある
+            let smaller = d.config.kind == Drafter::Dflash2 && index.mtp.is_some();
+            let mtp = smaller && o.drafter.is_none();
             let o = Options {
-                draft: false,
+                draft: mtp,
+                drafter: mtp.then_some(Drafter::Mtp),
                 ..o.clone()
             };
             let notes = plan.notes;
             let mut p = Self::new(machine, index, &o)?;
-            p.plan.notes = notes;
+            p.plan.notes = match p.drafter {
+                None => notes,
+                Some(_) => vec![
+                    pick(
+                        "The DFlash-2 drafter does not fit in VRAM, so the smaller MTP is used instead",
+                        "DFlash-2 が VRAM に載らないため、小さい MTP を使います",
+                    )
+                    .into(),
+                ],
+            };
             return Ok(p);
         }
         Ok(Self {
@@ -156,6 +175,7 @@ impl Forecast {
             calibration,
             calibrated,
             tokens,
+            drafter: draft.filter(|_| plan.draft).map(|d| d.config.kind),
             plan,
             options: o.clone(),
         })
@@ -163,11 +183,11 @@ impl Forecast {
 
     /// 1 件だけを進めるときの、1 秒あたりのトークン数の見込み。
     pub fn speed(&self) -> f64 {
-        // 投機ありでは、候補を作るのに 15 ms ほどかかり、1 ステップに 4 トークンほど進む(docs/BASELINE.md)
-        let (gain, more) = if self.plan.draft {
-            (4.0, 0.015)
-        } else {
-            (1.0, 0.0)
+        // 1 ステップに進むトークン数と、候補を作る時間(docs/BASELINE.md)
+        let (gain, more) = match self.drafter {
+            Some(Drafter::Dflash2) => (4.0, 0.015),
+            Some(Drafter::Mtp) => (3.5, 0.03),
+            None => (1.0, 0.0),
         };
         gain / (self.plan.predicted.step_s + more)
     }
@@ -187,7 +207,7 @@ impl Prepared {
     /// 読み込む重みのバイト数。
     pub fn total_bytes(&self) -> u64 {
         let i = &self.file.index;
-        let draft = i.draft.iter().filter(|_| self.plan.draft);
+        let draft = i.drafters().filter(|d| Some(d.config.kind) == self.drafter);
         let all = i.tensors.iter().chain(draft.flat_map(|d| &d.tensors));
         all.map(|t| t.blob.len).sum()
     }
@@ -227,7 +247,7 @@ impl Prepared {
             places: p.layers.iter().map(|&p| p as u32).collect(),
             copies: p.copies(),
             attn_streamed: p.attn_streamed.clone(),
-            draft: p.draft,
+            draft: self.drafter,
             states: s.sequences,
             saved_states: p.saved_states,
         };

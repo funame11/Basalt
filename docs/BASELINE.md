@@ -21,6 +21,23 @@ Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use th
 
 To run it again: `$env:PYTHONPATH = "tools"; uv run --no-project --python 3.12 tools/compare.py --model qwen3.8-iq3s`.
 
+### Comparing drafters
+
+Measured on 2026-12-24 under the same conditions (context of 2,048, 96 output tokens, 4 requests, temperature 0), changing only Densil's drafter, twice each. The GPU was at 48–59 °C. The MTP is the one in `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf`, which llama.cpp also used in the table above.
+
+| Requests | Drafter | Per request | Total with input | Tokens per step | Time to draft |
+|---|---|---|---|---|---|
+| 1 | DFlash-2 | **20.38** (19.98–20.78) | 16.63 | 4.41 | 11 ms |
+| 1 | MTP | 18.43 (18.19–18.66) | 15.90 | 3.88 | 29 ms |
+| 1 | None | 6.94 (6.86–7.02) | 6.60 | 1.00 | – |
+| 4 | DFlash-2 | 9.81 (9.75–9.87) | 23.95 | 3.49 | 29 ms |
+| 4 | MTP | **9.88** (9.84–9.91) | **26.15** | 3.17 | 33 ms |
+| 4 | None | 5.77 (5.66–5.87) | 19.64 | 1.00 | – |
+
+- **With the same MTP, Densil advances further per step than llama.cpp**: 3.88 against 2.95 with one request, and 3.17 against 2.93 with four. llama.cpp ran with its fastest setting, a single line of up to 3 candidates. Densil checks a tree that also holds the second and later candidates, and varies how far ahead it goes.
+- With one request, DFlash-2 is 11% faster. With four, MTP uses less VRAM and gives a 9% higher total.
+- All 12 runs gave the same output, whatever the drafter and the number of requests.
+
 ## Qwen3.8 27B GSQ-RCO IQ3_XXS
 
 Measured on 2026-12-24 in the same way as Qwen3.8 27B below. Both engines use the same GGUF for the main model, with every weight unchanged. The GPU peaked at 55–65 °C.

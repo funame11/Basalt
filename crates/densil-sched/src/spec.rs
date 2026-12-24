@@ -45,7 +45,10 @@ impl Guess for Scored<'_> {
     fn after(&self, depth: usize, from: usize, out: &mut Vec<Next>) {
         let (l, n) = (self.lattice, self.lattice.top_k);
         let ids = l.ids.chunks(n).nth(depth).unwrap_or(&[]);
-        let row = (depth * n + from) * n;
+        let row = match l.chain {
+            true => depth * n,
+            false => (depth * n + from) * n,
+        };
         let row = l.scores.get(row..row + n).unwrap_or(&[]);
         let top = row.iter().copied().fold(f32::MIN, f32::max);
         let w = |s: &f32| (f64::from(s - top) / self.temperature).exp();
@@ -57,7 +60,8 @@ impl Guess for Scored<'_> {
                 .map(|(i, (&token, s))| Next {
                     token,
                     given: w(s) / z,
-                    to: Some(i),
+                    // 1 つずつ出すドラフターは、1 番目の候補の続きだけを知っている
+                    to: (!l.chain || i == 0).then_some(i),
                 }),
         );
     }
@@ -307,6 +311,7 @@ mod tests {
     fn lattice(depth: usize, scores: [f32; 2]) -> Lattice {
         Lattice {
             top_k: 2,
+            chain: false,
             ids: (0..depth as u32)
                 .flat_map(|d| [10 * d, 10 * d + 1])
                 .collect(),
@@ -358,6 +363,25 @@ mod tests {
         let flat = scored(&l, 4.0);
         let flat = Grower::new([Some(&flat), None], 3, Rule::default());
         assert!(flat.peek().unwrap() < 0.7);
+    }
+
+    #[test]
+    fn chains_branch_only_from_the_first_candidate() {
+        let mut l = lattice(3, [4f32.ln(), 0.0]);
+        (l.chain, l.scores) = (true, [4f32.ln(), 0.0].repeat(3));
+        let table = scored(&l, 1.0);
+        let mut g = Grower::new([Some(&table), None], 5, Rule::default());
+        grow(&mut g, 100);
+        let got: Vec<_> = g.nodes.iter().map(|n| (n.token, n.parent)).collect();
+        let want = [
+            (0, None),
+            (10, Some(0)),
+            (20, Some(1)),
+            (1, None),
+            (11, Some(0)),
+            (21, Some(1)),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]

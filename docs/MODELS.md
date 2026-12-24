@@ -59,6 +59,7 @@ With `hf:`, Densil lists each GGUF with its size, its expected speed on this PC,
 
 - "Verified" means that the probabilities stayed within [tolerance](QUALITY.md) of llama.cpp using the same GGUF. Files marked "not verified" run too, but their output has not been checked.
 - If the publisher offers a DFlash-2 drafter next to the model, Densil uses it automatically. For one published elsewhere, add `--draft hf:<owner>/<name>`.
+- If the GGUF includes an MTP layer (often marked `mtp` in the file name), speculative decoding works without a separate drafter. This is supported for Qwen3.5–3.8.
 - If a model asks you to accept its terms, download it yourself and run `densil launch <file.gguf>`.
 
 The weights are neither copied nor quantized again. The one exception is a GGUF with only 16-bit weights, which is converted to 4-bit.
@@ -67,9 +68,15 @@ The weights are neither copied nor quantized again. The one exception is a GGUF 
 |---|---|
 | Qwen3.5–3.8 dense models | Supported. Only Qwen3.8 27B has been tested |
 | Muse Glimmer 1.5 INT4 | Supported |
-| Llama family and Qwen3 | Runs, but **not tested with real models.** No drafter is available for them |
+| Qwen3 | Supported. Tested with Qwen3 14B. No drafter is available |
+| Mistral | Supported. Tested with Mistral Small 3.2 24B. No drafter is available |
+| Other Llama-family models | Run, but **not tested with real models.** No drafter is available |
 | MoE, image or audio input | Not supported |
 
 The supported quantizations are IQ1_S to IQ4_XS, Q2_K to Q6_K, Q2_0 and Q8_0. Files that use a different format for each matrix, such as `imatrix` and GSQ-RCO files, work as they are.
 
 `--draft` takes a DFlash-2 drafter made for that exact model. A drafter for another model will not work.
+
+If a model has both, Densil uses DFlash-2, or the smaller MTP when DFlash-2 does not fit in VRAM. To choose yourself, add `--drafter mtp` or `--drafter dflash2` to `run`, `serve` or `bench`. The output is the same with either one, or with none.
+
+Tool calls work in the formats of Muse Glimmer, Qwen3 or later, and Mistral. Qwen3 sometimes reasons until it reaches the token limit. If that happens, set `reasoning_effort` to `none`.

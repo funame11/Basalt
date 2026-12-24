@@ -2,7 +2,8 @@
 
 use crate::plan::Place;
 use densil_core::{
-    DraftConfig, DraftKind, Error, LinearConfig, ModelConfig, Result, TensorKind, tensor::GROUP, tr,
+    DraftConfig, DraftKind, Drafter, Error, LinearConfig, ModelConfig, Result, TensorKind,
+    tensor::GROUP, tr,
 };
 use densil_format::dnst::{Draft, Entry, Index};
 
@@ -176,7 +177,7 @@ impl Sizes {
             attn_total: (0..c.n_layer()).map(attn).sum(),
             head: get(TensorKind::Output, None) + get(TensorKind::OutputNorm, None),
             embedding: get(TensorKind::TokenEmbd, None) + bytes(true),
-            draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape)),
+            draft: draft.map_or(0, |d| bytes(false) + draft_bytes(&d.config, shape, c)),
             kv: kv_bytes(c, shape),
             work: work_bytes(c, shape) + if uses_sums { sums } else { 0 },
             state: state_bytes(c),
@@ -261,8 +262,16 @@ fn widest(c: &ModelConfig) -> u32 {
 }
 
 /// ドラフターの KV と、ドラフターがあるときだけ増える作業領域。
-fn draft_bytes(d: &DraftConfig, s: Shape) -> u64 {
+fn draft_bytes(d: &DraftConfig, s: Shape, c: &ModelConfig) -> u64 {
     let t = u64::from(MAX_BATCH);
+    if d.kind == Drafter::Mtp {
+        let (dim, width) = (u64::from(d.head_dim), u64::from(d.d_model));
+        let kv = pool(1, d.n_kv_head, s.global_blocks, dim + 4);
+        // 本体の最後の特徴と、まとめる前の入力。系列ごとの、最後のトークンの特徴
+        let floats = 4 * width * t + width * u64::from(s.sequences);
+        let wider = (2 * width).saturating_sub(widest(c).into());
+        return kv + floats * 4 + wider * t * 3 + 8 * PAGE;
+    }
     let features = u64::from(d.d_model) * d.target_layers.len() as u64;
     let taps = u64::from(2 * d.conv_kernel * (d.d_model / d.conv_group));
     let kv = pool(

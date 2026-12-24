@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -53,6 +53,9 @@ pub struct DraftConfig {
     pub rope_theta: f32,
     pub norm_eps: f32,
     pub targets: *const u32,
+    /// `Drafter` と同じ。
+    pub kind: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -210,7 +213,7 @@ pub struct Commit {
 pub struct Draft {
     pub seq: Seq,
     pub token: u32,
-    pub reserved: u32,
+    pub least: f32,
 }
 
 #[repr(C)]
@@ -350,7 +353,7 @@ api! {
     wait = b"densil_step_wait\0": fn(E, u64, *mut Output, *mut f32) -> Status;
     cancel = b"densil_step_cancel\0": fn(E, u64) -> Status;
     commit = b"densil_step_commit\0": fn(E, u64, *const Commit, u32) -> Status;
-    draft = b"densil_draft_run\0": fn(E, *const Draft, u32, *mut u32, *mut f32) -> Status;
+    draft = b"densil_draft_run\0": fn(E, *const Draft, u32, *mut u32, *mut f32, *mut u32) -> Status;
     kv_copy = b"densil_kv_copy\0": fn(E, *const u32, u32, *const u32, u32) -> Status;
     state_copy = b"densil_state_copy\0": fn(E, *const u32, u32) -> Status;
     set_places = b"densil_engine_set_places\0": fn(E, *const u32, u32) -> Status;

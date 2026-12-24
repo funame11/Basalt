@@ -1,11 +1,18 @@
 //! モデルを開くときの共通の指定と、読み込みの表示。
 
-use densil_core::{Result, tr};
+use densil_core::{Drafter, Result, tr};
 use densil_plan::Place;
 use densil_sched::{Config, Options, Prepared, Runtime};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Instant;
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Kind {
+    #[value(name = "dflash2")]
+    Dflash2,
+    Mtp,
+}
 
 #[derive(clap::Args)]
 pub struct Open {
@@ -37,6 +44,9 @@ pub struct Open {
     /// Don't load the drafter; use the VRAM for FFN layers instead
     #[arg(long)]
     no_draft: bool,
+    /// Which drafter to use: the separate DFlash-2 one, or the MTP layer that comes with the model. Automatic if left out
+    #[arg(long, value_enum, conflicts_with = "no_draft")]
+    drafter: Option<Kind>,
     /// Don't move layers or change memory use while running
     #[arg(long)]
     fixed: bool,
@@ -57,6 +67,10 @@ impl Open {
             no_igpu: self.no_igpu,
             threads: self.threads,
             draft: !self.no_draft,
+            drafter: self.drafter.map(|k| match k {
+                Kind::Dflash2 => Drafter::Dflash2,
+                Kind::Mtp => Drafter::Mtp,
+            }),
             adapt: !self.fixed,
         }
     }

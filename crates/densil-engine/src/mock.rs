@@ -311,7 +311,12 @@ impl Backend for MockBackend {
 
     /// 正しい続きを `accuracy` の割合で先頭の候補にし、外れた位置では 2 番目に置くか、候補から外す。
     fn draft(&mut self, drafts: &[Draft]) -> Result<Vec<Lattice>> {
-        let Some(DraftLimits { depth, top_k }) = self.limits.draft else {
+        let Some(DraftLimits {
+            depth,
+            top_k,
+            chain,
+        }) = self.limits.draft
+        else {
             return Err(Error::invalid(pick(
                 "no drafter is loaded",
                 "ドラフターを読み込んでいません",
@@ -323,6 +328,7 @@ impl Backend for MockBackend {
             h.push(d.token);
             let mut l = Lattice {
                 top_k: top_k as usize,
+                chain,
                 ..Lattice::default()
             };
             for _ in 0..depth {
@@ -337,7 +343,7 @@ impl Backend for MockBackend {
                     // 正解の位置を基準に、番号を 1 つずつずらした候補を並べる
                     (right + k + self.limits.vocab - at.min(top_k)) % self.limits.vocab
                 }));
-                for _ in 0..top_k {
+                for _ in 0..if chain { 1 } else { top_k } {
                     l.scores.extend((0..top_k).map(|k| -2.0 * k as f32));
                 }
                 h.push(right);
@@ -407,7 +413,11 @@ mod tests {
         window: 100,
         states: 0,
         saved_states: 0,
-        draft: Some(DraftLimits { depth: 5, top_k: 3 }),
+        draft: Some(DraftLimits {
+            depth: 5,
+            top_k: 3,
+            chain: false,
+        }),
     };
 
     /// 直前のトークン + 1 を出す。
@@ -589,6 +599,7 @@ mod tests {
             let d = Draft {
                 seq: EMPTY,
                 token: 7,
+                least: 0.0,
             };
             let l = &m.draft(&[d]).unwrap()[0];
             assert_eq!((l.ids.len(), l.scores.len()), (15, 45));

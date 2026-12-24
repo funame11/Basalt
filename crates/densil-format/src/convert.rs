@@ -7,7 +7,8 @@ use crate::tokenizer::TokenizerSpec;
 use crate::{int4, quant};
 use densil_core::config::{MUSE_GLIMMER, QWEN35};
 use densil_core::{
-    DraftConfig, DraftKind, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole, Value, tr,
+    DraftConfig, DraftKind, Drafter, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole,
+    Value, tr,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -84,6 +85,7 @@ pub fn convert(
         tensors,
         tokenizer,
         draft: None,
+        mtp: None,
         source: None,
     };
     finish(w, index, draft, progress)
@@ -124,6 +126,18 @@ fn from_file(
         progress(e.blob.len, &e.name);
         index.tensors.push(e);
     }
+    if let Some(p) = mtp_pieces(&g, &index.model)? {
+        let mut tensors = Vec::new();
+        for p in &p {
+            let e = match source.is_some() && p.kept() {
+                true => p.linked(&g)?,
+                false => p.copy(&g, &mut w)?,
+            };
+            progress(e.blob.len, &e.name);
+            tensors.push(e);
+        }
+        index.mtp = Some(mtp(&index.model, tensors)?);
+    }
     index.tokenizer = w.json(&spec)?;
     index.source = source;
     finish(w, index, draft, progress)
@@ -137,6 +151,9 @@ pub fn outline<B: AsRef<[u8]>>(g: &Gguf<B>, draft: Option<&Gguf<B>>) -> Result<I
     TokenizerSpec::from_meta(&g.meta)?;
     let list = |v: Vec<Piece>| v.iter().map(Piece::outline).collect::<Result<Vec<_>>>();
     index.tensors = list(pieces(g, &index.model, Quant::default())?)?;
+    if let Some(p) = mtp_pieces(g, &index.model)? {
+        index.mtp = Some(mtp(&index.model, list(p)?)?);
+    }
     if let Some(g) = draft {
         let config = DraftConfig::from_meta(&g.meta)?;
         config.check_target(&index.model)?;
@@ -175,6 +192,7 @@ fn describe<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Index> {
         tensors: Vec::new(),
         tokenizer: nowhere(0),
         draft: None,
+        mtp: None,
         source: None,
     })
 }
@@ -216,6 +234,90 @@ fn finish(
         index.draft = Some(d);
     }
     w.finish(&index)
+}
+
+fn mtp(c: &ModelConfig, tensors: Vec<Entry>) -> Result<Draft> {
+    let config = DraftConfig::mtp(c);
+    let d = Draft { config, tensors };
+    d.check(c)?;
+    Ok(d)
+}
+
+/// 本体の後ろに付いている MTP の層。なければ `None`。
+///
+/// 使わなくても本体は動くので、対応していない作りのものは、ないものとして扱う。
+fn mtp_pieces<'a, B: AsRef<[u8]>>(
+    g: &'a Gguf<B>,
+    c: &ModelConfig,
+) -> Result<Option<Vec<Piece<'a>>>> {
+    let n = c.n_layer();
+    let find = |s: &str| {
+        let name = format!("blk.{n}.{s}");
+        g.tensors.iter().find(|t| t.name == name)
+    };
+    let own = |s: &str| find(&format!("nextn.{s}.weight"));
+    let one = g
+        .meta
+        .u32_opt(&format!("{}.nextn_predict_layers", c.arch))?
+        == Some(1);
+    // 専用の埋め込みや出力ヘッドを持つものは、本体のものを使えない
+    let extra = own("embed_tokens").or(own("shared_head_head")).is_some();
+    if c.arch != QWEN35 || !one || extra || own("eh_proj").is_none() {
+        return Ok(None);
+    }
+    let keep = g.tensors.iter().any(|t| t.encoding.is_quantized());
+    let mut out: Vec<Piece> = Vec::new();
+    for (kind, stem) in DraftKind::ALL
+        .into_iter()
+        .filter(|k| k.0.is_in(Drafter::Mtp))
+    {
+        let all = |t: Option<&'a TensorInfo>| t.map(|t| vec![Rows { t, rows: 0..t.rows }]);
+        let main = TensorKind::ALL
+            .into_iter()
+            .find(|k| *k as u32 == kind as u32);
+        let parts = match kind {
+            DraftKind::OutputNorm => all(own("shared_head_norm")
+                .or_else(|| g.tensors.iter().find(|t| t.name == "output_norm.weight"))),
+            _ if !kind.per_layer() => all(find(stem)),
+            _ => match main {
+                Some(kind) => Some(sources(
+                    g,
+                    c,
+                    TensorRole {
+                        kind,
+                        layer: Some(n),
+                    },
+                )?),
+                None => None,
+            },
+        };
+        let Some(parts) = parts else { return Ok(None) };
+        let mut first_row = 0;
+        for p in parts {
+            let from = p.t.encoding;
+            let to = match main {
+                Some(k) => target(c, k, from, Quant::default(), keep),
+                None if !kind.is_matrix() => Encoding::F32,
+                None if from == Encoding::F32 || !keep => Encoding::Q4K,
+                None => from,
+            };
+            let rows = p.rows.len();
+            match out.last_mut() {
+                Some(o) if first_row > 0 && o.to == to => o.parts.push(p),
+                _ => out.push(Piece {
+                    name: match kind.per_layer() {
+                        true => format!("blk.0.{stem}"),
+                        false => stem.into(),
+                    },
+                    first_row,
+                    parts: vec![p],
+                    to,
+                }),
+            }
+            first_row += rows;
+        }
+    }
+    Ok(Some(out))
 }
 
 fn draft_pieces<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<Piece<'_>>> {
@@ -881,9 +983,11 @@ pub(crate) mod tests {
             rows("token_embd.weight", 32, 512),
             rows("output.weight", 32, 512),
             rows("output_norm.weight", 1, 512),
-            rows("blk.4.nextn.eh_proj.weight", 2, 512),
+            rows("blk.4.nextn.eh_proj.weight", 512, 1024),
+            rows("blk.4.nextn.enorm.weight", 1, 512),
+            rows("blk.4.nextn.hnorm.weight", 1, 512),
         ];
-        for l in 0..4 {
+        for l in 0..5 {
             let mut add = |n: &str, r, c| t.push(rows(&format!("blk.{l}.{n}"), r, c));
             for (n, r, c) in [
                 ("ffn_gate", 512, 512),
@@ -894,7 +998,7 @@ pub(crate) mod tests {
             }
             add("attn_norm.weight", 1, 512);
             add("post_attention_norm.weight", 1, 512);
-            if l == 3 {
+            if l >= 3 {
                 add("attn_q.weight", 1024, 512);
                 add("attn_k.weight", 256, 512);
                 add("attn_v.weight", 256, 512);
@@ -993,6 +1097,31 @@ pub(crate) mod tests {
             Encoding::Q6K
         );
         assert!(d.index.tensor(FfnNorm, Some(0)).is_some());
+        // 本体の後ろの層は、MTP として分けて持つ
+        let mtp = d.index.mtp.as_ref().unwrap();
+        assert_eq!(mtp.config, DraftConfig::mtp(&d.index.model));
+        let row = |name: &str| {
+            let e = mtp.tensors.iter().find(|t| t.name == name).unwrap();
+            let mut x = vec![0f32; (e.rows * e.cols) as usize];
+            quant::decode(&d.read(e).unwrap(), e.encoding, e.cols as usize, &mut x).unwrap();
+            x.into_iter().step_by(e.cols as usize).collect::<Vec<_>>()
+        };
+        near(row("nextn.eh_proj.weight"), &mut (0..512));
+        near(
+            row("blk.0.attn_gate.weight"),
+            &mut (256..512).chain(768..1024),
+        );
+        near(row("blk.0.ffn_down.weight"), &mut (0..512));
+        // 専用の正規化がなければ、本体の最後の正規化を使う
+        near(row("output_norm.weight"), &mut (0..1));
+        let head = Gguf::open(&src).unwrap();
+        let out = outline(&head, None).unwrap().mtp.unwrap();
+        assert_eq!(out.config, mtp.config);
+        let kinds = |d: &Draft| -> Vec<_> {
+            let all = d.tensors.iter();
+            all.map(|t| (t.name.clone(), t.encoding, t.rows)).collect()
+        };
+        assert_eq!(kinds(&out), kinds(mtp));
     }
 
     /// 実物のモデルで、変換後の値が元とビット単位で一致することを確かめる。

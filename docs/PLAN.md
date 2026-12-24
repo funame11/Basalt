@@ -505,6 +505,19 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-16 done.** Conversion and `densil launch` now take the MTP layer from a GGUF and use it for speculative decoding. With GSQ-RCO IQ3_S, one request runs at 18.4 tok/s (6.9 without speculation, 20.4 with DFlash-2), and four reach 26.2 tok/s in total (24.0 with DFlash-2). It advances 3.88 and 3.17 tokens per step, against 2.95 and 2.93 for llama.cpp with the same MTP (`BASELINE.md`).
+
+  - Output was the same in all 12 runs that varied speculation, drafter and number of requests at temperature 0, and in 8 requests at temperature 0.8. Engine tests confirm agreement with a reference implementation, and bit-identical results however the work is split or placed.
+  - Each position needs the features of the one before, so it moves ahead one position at a time. How far it goes is decided every step, by weighing the chance that the top candidates are all right so far against the tokens normally produced in that time.
+  - The features of the last token are kept next to the linear attention state, so saving, restoring and sharing states works for MTP too. As a result, MTP does not work yet for models without linear attention. MTP in a separate file does not load either.
+  - When a model has both, DFlash-2 is used, and MTP only when DFlash-2 does not fit in VRAM. `--drafter` chooses one. MTP is faster with four requests, so P4-22 will make this choice automatic.
+  - A `.dnst` that `densil launch` made from a GGUF with MTP before this change does not contain the MTP. Delete it and set it up again to use it.
+- 2026-12-24 **P4-15 done.** DFlash-2 and n-gram now share one interface (`Guess`). Output is the same as before, and the average speed over three runs each was 19.24 and 19.57 tok/s, a difference of 1.7%.
+- 2026-12-24 **P4-14 done.** The tool-call formats of Qwen3 and Mistral work. With real models (Qwen3 14B and Mistral Small 3.2 24B), parallel calls, continuing after a result, forced calls and streaming were checked, and all arguments fit their definitions. Templates are stopped by a limit on how much they compute.
+
+  - In the Mistral Small 3.2 GGUF, the control tokens for `[ARGS]` and `[CALL_ID]` have no names (they appear as `<SPECIAL_32>` and so on). Densil names them when loading. Otherwise the template's `[ARGS]` is read as plain text and does not match what the model writes.
+  - With reasoning on, Qwen3 14B kept thinking until the 2,000-token limit in one of three cases. At the default temperature, Mistral made up one answer instead of calling a tool. Both are how the models behave, so `tools/api_check.py` gained `--effort` and `--temperature`, and the checks used `none` and the publisher's recommended 0.15.
+- 2026-12-24 **P4-13 done.** Qwen3 14B Q4_K_M was compared with llama.cpp, and all six measures are within tolerance (`QUALITY.md`). It is now shown as "verified". It runs at 14.1 tok/s with one request, without speculation.
 - 2026-12-24 **P4-08 done (gate G3).** The user decided to change `qwen3.8` in the list to GSQ-RCO IQ3_S, with IQ3_XXS available for more speed. `muse` stays on the official INT4.
 
   - Speeds for one request, as used for the decision: IQ3_S 20.9, IQ3_XXS 24.1, the earlier conversion 16.5, Muse INT4 18.1 tok/s. Measured alternately with llama.cpp, IQ3_S reached 20.4 against 4.3 with one request and 9.9 against 2.9 with four (`BASELINE.md`). For quality, see `QUALITY.md`.

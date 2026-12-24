@@ -65,8 +65,8 @@ densil_status densil_step_cancel(densil_engine* e, uint64_t ticket) {
 densil_status densil_step_commit(densil_engine* e, uint64_t ticket, const densil_commit* c, uint32_t n) {
   return guard([&] { ref(e).commit(ticket, c, n); });
 }
-densil_status densil_draft_run(densil_engine* e, const densil_draft* d, uint32_t n, uint32_t* ids, float* scores) {
-  return guard([&] { ref(e).draft(d, n, ids, scores); });
+densil_status densil_draft_run(densil_engine* e, const densil_draft* d, uint32_t n, uint32_t* ids, float* scores, uint32_t* depth) {
+  return guard([&] { ref(e).draft(d, n, ids, scores, depth); });
 }
 densil_status densil_kv_copy(densil_engine* e, const uint32_t* g, uint32_t ng, const uint32_t* l, uint32_t nl) {
   return guard([&] { ref(e).kv_copy(g, ng, l, nl); });

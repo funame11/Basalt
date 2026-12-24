@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::meta::Meta;
-use crate::tensor::{DraftKind, TensorKind};
+use crate::tensor::{DraftKind, Drafter, TensorKind};
 use crate::{pick, tr};
 use serde::{Deserialize, Serialize};
 
@@ -455,12 +455,13 @@ impl ModelConfig {
     }
 }
 
-/// DFlash-2 ドラフターの設定。
+/// ドラフターの設定。MTP では、`rank` から `mask_token` までと `target_layers` を使わない。
 ///
 /// Phase 1 で変換した `.dnst` には一部の値がなく、0 になる。その場合はドラフターを使わずに動く。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DraftConfig {
+    pub kind: Drafter,
     pub n_layer: u32,
     pub d_model: u32,
     pub d_ff: u32,
@@ -510,6 +511,7 @@ impl DraftConfig {
             }
         };
         Ok(Self {
+            kind: Drafter::Dflash2,
             n_layer: n("block_count")?,
             d_model: n("embedding_length")?,
             d_ff: n("feed_forward_length")?,
@@ -530,9 +532,48 @@ impl DraftConfig {
         })
     }
 
+    /// 本体に付属する MTP。大きさは本体の層と同じ。
+    pub fn mtp(c: &ModelConfig) -> Self {
+        Self {
+            kind: Drafter::Mtp,
+            n_layer: 1,
+            d_model: c.d_model,
+            d_ff: c.d_ff,
+            n_head: c.n_head,
+            n_kv_head: c.n_kv_head,
+            head_dim: c.head_dim,
+            vocab: c.vocab,
+            block: 9,
+            top_k: 8,
+            rope_theta: c.layers.iter().find_map(|l| l.rope_theta).unwrap_or(0.0),
+            norm_eps: c.norm_eps,
+            ..Self::default()
+        }
+    }
+
     /// 本体と組み合わせて計算できるかを確かめる。
     pub fn check_target(&self, c: &ModelConfig) -> Result<()> {
         let no = |m: String| Err(Error::Unsupported(m));
+        if self.kind == Drafter::Mtp {
+            // 本体の最後の特徴を、線形 Attention の状態と一緒に系列ごとに持つ
+            let same = Self {
+                block: self.block,
+                top_k: self.top_k,
+                ..Self::mtp(c)
+            };
+            let ok = *self == same
+                && c.linear.is_some()
+                && c.structure.attn_gate
+                && c.structure.qk_norm
+                && !c.structure.post_norm
+                && self.rope_theta > 0.0
+                && (2..=17).contains(&self.block)
+                && (1..=64).contains(&self.top_k);
+            return match ok {
+                true => Ok(()),
+                false => no(pick("MTP for this architecture", "この構造の MTP").into()),
+            };
+        }
         if self.rank == 0 || self.rope_theta <= 0.0 {
             return no(pick(
                 "a drafter converted to an old format. Convert it again with densil convert",
@@ -593,11 +634,12 @@ impl DraftConfig {
         // 前後 2 回の畳み込みの係数
         let taps = 2 * self.conv_kernel;
         match kind {
-            OutputNorm | FeatureNorm | AttnNorm | FfnNorm => (1, d),
+            OutputNorm | FeatureNorm | AttnNorm | FfnNorm | MtpEmbedNorm | MtpHiddenNorm => (1, d),
+            MtpIn => (d, 2 * d),
             FeatureProj => (d, self.target_layers.len() as u32 * d),
             SelectorHidden => (self.rank, d),
             SelectorPrev | SelectorNext => (self.vocab, self.rank),
-            AttnQ => (q, d),
+            AttnQ | AttnGate => (q, d),
             AttnK | AttnV => (kv, d),
             AttnOutput => (d, q),
             AttnQNorm | AttnKNorm => (1, self.head_dim),
@@ -827,6 +869,7 @@ pub(crate) mod tests {
     fn checks_the_drafter() {
         let c = ModelConfig::from_meta(&meta()).unwrap();
         let d = |d_model, layer| DraftConfig {
+            kind: Drafter::Dflash2,
             n_layer: 5,
             d_model,
             d_ff: 19968,

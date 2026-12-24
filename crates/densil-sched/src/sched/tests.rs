@@ -22,6 +22,7 @@ fn limits(context: u32, blocks: u32) -> Limits {
         draft: Some(DraftLimits {
             depth: 15,
             top_k: 4,
+            chain: false,
         }),
     }
 }
