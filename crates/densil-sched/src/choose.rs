@@ -32,7 +32,7 @@ impl Method {
         let ratio = match self {
             Self::None => return 1.0,
             Self::Of(Drafter::Dflash2) => 1.0,
-            Self::Of(Drafter::Mtp) => 0.88,
+            Self::Of(Drafter::Mtp | Drafter::Assistant) => 0.88,
             Self::Small => 0.75,
         };
         let i = TREE.partition_point(|p| p.0 < checked).clamp(1, 7);
@@ -104,7 +104,13 @@ mod tests {
 
     #[test]
     fn progress_grows_slowly() {
-        for m in [DFLASH, Method::Of(Drafter::Mtp), Method::Small] {
+        let of = Method::Of;
+        for m in [
+            DFLASH,
+            of(Drafter::Mtp),
+            of(Drafter::Assistant),
+            Method::Small,
+        ] {
             assert_eq!(m.progress(1.0, 4), 1.0);
             let v: Vec<f64> = (1..=64).map(|t| m.progress(f64::from(t), 1)).collect();
             assert!(v.windows(2).all(|w| w[0] <= w[1]), "{v:?}");

@@ -146,7 +146,7 @@ An unknown architecture is never treated as a similar one. That fails without an
 
 ### 3.4 More architectures
 
-The CPU and the integrated GPU compute only the FFN matrix products and SwiGLU, so apart from Gemma's activation function, new architectures need changes only on the GPU side.
+The CPU and the integrated GPU compute only the FFN matrix products and the activation function, so apart from Gemma's activation function, new architectures need changes only on the GPU side.
 
 | Family (name in GGUF) | Main models | What is missing |
 |---|---|---|
@@ -154,7 +154,7 @@ The CPU and the integrated GPU compute only the FFN matrix products and SwiGLU, 
 | `qwen2` | Qwen2.5, DeepSeek-R1-Distill-Qwen | Biases on Q, K and V |
 | `mistral3` | Devstral 2, Ministral 3 | YaRN, and an attention temperature that depends on position |
 | `granite`, `glm4`, `olmo2`, `seed_oss`, `exaone4` | Granite 4.1, GLM-4 32B, OLMo 3, Seed-OSS 36B, EXAONE 4 | Multipliers, where norms go, per-layer windows and so on |
-| `gemma3`, `gemma4` | Gemma 3, Gemma 4 | GELU (**on both CPU and GPU**), sizes in multiples of 256, a different kind of tokenizer and more |
+| `gemma3`, `gemma4` | Gemma 3, Gemma 4 | GELU (**on both CPU and GPU**), sizes in multiples of 256, a different kind of tokenizer and more. Only Gemma 4 12B and 31B are supported (P4-30) |
 
 **The first row alone covers much of what people want to run.** Other architectures come last.
 
@@ -439,14 +439,18 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 - [ ] **P4-27** Support the stage 2 formats (medium)
   - Depends on: P4-07
   - Done when: they pass the same tests as the stage 1 formats
-- [ ] **P4-28** [Gate G5] Decide on Gemma 3 and Gemma 4
+- [x] **P4-28** [Gate G5] Decide on Gemma 3 and Gemma 4
   - Depends on: P4-25
   - Done when: the owner has seen the changes needed and the drafters available, and decided
+  - Decision: support only the 12B and 31B sizes of Gemma 4. Gemma 3, E2B, E4B and the 26B MoE are out of scope
+- [ ] **P4-30** Support Gemma 4 12B and 31B (large)
+  - Depends on: P4-28
+  - Done when: they match the reference implementation, the real 12B and 31B models pass P4-12, and the official MTP can draft without changing the output
 
 ### 4f. Finishing
 
 - [ ] **P4-29** Update the documentation (medium)
-  - Depends on: P4-11, P4-24, P4-26
+  - Depends on: P4-11, P4-24, P4-26, P4-30
   - Done when: `MODELS.md` in English and Japanese lists verified and unverified models and explains how to choose a quantization, and `DESIGN.md`, `ABI.md` and `FORMAT.md` match the code
 
 P3-16 (the 8-hour test) and P3-18 (final acceptance) wait until after Phase 4. The engine and the planner change here, so doing them first would mean doing them twice.

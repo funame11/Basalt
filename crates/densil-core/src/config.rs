@@ -17,11 +17,39 @@ pub struct LayerConfig {
     /// KV の代わりに、大きさの決まった状態を持つ線形 Attention の層。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linear: bool,
+    /// 層の最後に、残差を足し終えた値へ掛ける値。
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+fn is_one(x: &f32) -> bool {
+    *x == 1.0
+}
+
+impl Default for LayerConfig {
+    fn default() -> Self {
+        Self {
+            window: None,
+            rope_theta: None,
+            linear: false,
+            scale: 1.0,
+        }
+    }
 }
 
 impl LayerConfig {
     /// どの長さの文章よりも広い範囲。
     pub const WHOLE: u32 = 1 << 30;
+}
+
+/// KV のヘッド数と、ヘッドの次元。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heads {
+    pub kv: u32,
+    pub dim: u32,
 }
 
 /// 線形 Attention(Gated DeltaNet)の寸法。ヘッドの次元は 128 で、Q と K のヘッドは、V のヘッドが
@@ -69,6 +97,10 @@ pub struct Structure {
     pub qkv_bias: bool,
     /// RoPE の補正(`rope_factors` と `Factors::rope`)を、グローバル層だけに使う。
     pub global_scaling: bool,
+    /// V も、ヘッドごとに正規化する。重みはない。
+    pub v_norm: bool,
+    /// FFN の活性化関数を、SiLU ではなく GELU(tanh による近似)にする。
+    pub gelu: bool,
 }
 
 impl Default for Structure {
@@ -83,6 +115,8 @@ impl Default for Structure {
             wide_qk_norm: false,
             qkv_bias: false,
             global_scaling: false,
+            v_norm: false,
+            gelu: false,
         }
     }
 }
@@ -99,6 +133,8 @@ impl Structure {
         wide_qk_norm: false,
         qkv_bias: false,
         global_scaling: false,
+        v_norm: false,
+        gelu: false,
     };
 
     fn of(arch: &str) -> Option<Self> {
@@ -133,6 +169,14 @@ impl Structure {
                 post_norm: true,
                 pre_norm: false,
                 global_scaling: true,
+                ..half
+            },
+            GEMMA4 => Self {
+                qk_norm: true,
+                post_norm: true,
+                global_scaling: true,
+                v_norm: true,
+                gelu: true,
                 ..half
             },
             EXAONE4 => Self {
@@ -188,6 +232,9 @@ pub struct ModelConfig {
     pub n_head: u32,
     pub n_kv_head: u32,
     pub head_dim: u32,
+    /// グローバル層(`window` のない層)だけで違う寸法。`None` なら、上の値と同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global: Option<Heads>,
     pub vocab: u32,
     pub context: u32,
     pub norm_eps: f32,
@@ -219,8 +266,12 @@ pub const GLM4: &str = "glm4";
 /// OLMo 2 と OLMo 3。
 pub const OLMO2: &str = "olmo2";
 pub const EXAONE4: &str = "exaone4";
+/// Gemma 4 の 12B と 31B。
+pub const GEMMA4: &str = "gemma4";
+/// Gemma 4 の本体の KV を読む、公式の MTP。
+const GEMMA4_ASSISTANT: &str = "gemma4-assistant";
 /// 形を読める構造の一覧。
-pub const ARCHITECTURES: [&str; 11] = [
+pub const ARCHITECTURES: [&str; 12] = [
     MUSE_GLIMMER,
     "llama",
     "qwen2",
@@ -232,6 +283,7 @@ pub const ARCHITECTURES: [&str; 11] = [
     OLMO2,
     "seed_oss",
     EXAONE4,
+    GEMMA4,
 ];
 
 /// YaRN による RoPE の補正。周波数を割る値と、余弦と正弦に掛ける値。
@@ -273,6 +325,66 @@ fn yarn(m: &Meta, arch: &str, dims: u32, theta: f32, context: u32) -> Result<(Ve
     Ok((list.collect(), scale as f32))
 }
 
+/// Gemma 4 の、ローカル層とグローバル層の KV のヘッド数とヘッドの次元。
+fn gemma4_heads(m: &Meta, arch: &str, n_layer: u32) -> Result<(Heads, Heads)> {
+    let k = |s: &str| format!("{arch}.{s}");
+    // どれも、この構造の別の大きさ(E2B、E4B、26B)だけにある仕組み
+    for (key, what) in [
+        ("expert_count", pick("mixture of experts (MoE)", "MoE")),
+        (
+            "embedding_length_per_layer_input",
+            pick("per-layer embeddings", "層ごとの埋め込み"),
+        ),
+        (
+            "attention.shared_kv_layers",
+            pick("layers that share KV", "KV を共有する層"),
+        ),
+    ] {
+        if arch == GEMMA4 && m.u32_opt(&k(key))?.is_some_and(|n| n > 0) {
+            return Err(Error::unsupported(tr!(
+                "Gemma 4 with {what} (only 12B and 31B can be used)",
+                "{what}のある Gemma 4(対応しているのは 12B と 31B だけです)"
+            )));
+        }
+    }
+    let local = m.bools(&k("attention.sliding_window_pattern"), n_layer as usize)?;
+    let listed = k("attention.head_count_kv");
+    let kv = match m.get(&listed) {
+        Some(crate::Value::Array(_)) => m.u32s(&listed)?,
+        _ => vec![m.u32(&listed)?; n_layer as usize],
+    };
+    let odd = || {
+        Error::unsupported(pick(
+            "KV heads that differ among layers of the same kind",
+            "同じ種類の層で異なる KV のヘッド数",
+        ))
+    };
+    // 層の種類ごとに、どの層も同じ数であること
+    let heads = |kind: bool, dim: &str| {
+        let mut own = kv.iter().zip(&local).filter(|x| *x.1 == kind).map(|x| *x.0);
+        let first = own.next().ok_or_else(odd)?;
+        if kv.len() != local.len() || own.any(|n| n != first) {
+            return Err(odd());
+        }
+        let (key, value) = (
+            m.u32(&k(&format!("attention.key_length{dim}")))?,
+            m.u32(&k(&format!("attention.value_length{dim}")))?,
+        );
+        let turned = m.u32_opt(&k(&format!("rope.dimension_count{dim}")))?;
+        if value != key || turned.is_some_and(|t| t != key) {
+            return Err(Error::unsupported(pick(
+                "a model whose K, V and RoPE have different head dimensions",
+                "K、V、RoPE でヘッドの次元が異なるモデル",
+            )));
+        }
+        Ok(Heads {
+            kv: first,
+            dim: key,
+        })
+    };
+    Ok((heads(true, "_swa")?, heads(false, "")?))
+}
+
 impl ModelConfig {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let arch = m.str("general.architecture")?;
@@ -298,7 +410,12 @@ impl ModelConfig {
             m.u32(&k("embedding_length"))?,
             m.u32(&k("attention.head_count"))?,
         );
+        let gemma = match arch {
+            GEMMA4 => Some(gemma4_heads(m, arch, n_layer)?),
+            _ => None,
+        };
         let head_dim = match m.u32_opt(&k("attention.key_length"))? {
+            _ if let Some((local, _)) = gemma => local.dim,
             Some(d) => d,
             None if n_head > 0 => d_model / n_head,
             None => {
@@ -309,7 +426,7 @@ impl ModelConfig {
             }
         };
         if m.u32_opt(&k("attention.value_length"))?
-            .is_some_and(|d| d != head_dim)
+            .is_some_and(|d| d != head_dim && gemma.is_none())
         {
             return Err(Error::unsupported(pick(
                 "a model whose K and V have different head dimensions",
@@ -317,7 +434,7 @@ impl ModelConfig {
             )));
         }
         let rope_dims = m.u32_opt(&k("rope.dimension_count"))?;
-        let rope_dims = rope_dims.filter(|&d| d != head_dim);
+        let rope_dims = rope_dims.filter(|&d| d != head_dim && gemma.is_none());
         if let Some(d) = rope_dims
             && ![QWEN35, GLM4].contains(&arch)
         {
@@ -359,6 +476,10 @@ impl ModelConfig {
             factors.residual = some("residual_scale")?.unwrap_or(1.0);
             factors.attention = some("attention.scale")?;
         }
+        if gemma.is_some() {
+            factors.embedding = (d_model as f32).sqrt();
+            factors.attention = Some(1.0);
+        }
         // 方式を書かずに倍率だけがあるときは、一様に引き伸ばす方式を表す
         if m.get(&k("rope.scaling.type")).is_none()
             && let Some(f) = m.f32_opt(&k("rope.scaling.factor"))?
@@ -379,7 +500,7 @@ impl ModelConfig {
                 .map(|local| LayerConfig {
                     window: local.then_some(window),
                     rope_theta: local.then_some(theta_local),
-                    linear: false,
+                    ..LayerConfig::default()
                 })
                 .collect()
         } else {
@@ -390,11 +511,11 @@ impl ModelConfig {
             let global = LayerConfig {
                 window: structure.qkv_bias.then_some(LayerConfig::WHOLE),
                 rope_theta: turns.then_some(theta),
-                linear: false,
+                ..LayerConfig::default()
             };
             let mut v = vec![global; n_layer as usize];
             let window = m.u32_opt(&k("attention.sliding_window"))?;
-            if let Some(w) = window.filter(|&w| w > 0 && [OLMO2, EXAONE4].contains(&arch)) {
+            if let Some(w) = window.filter(|&w| w > 0 && [OLMO2, EXAONE4, GEMMA4].contains(&arch)) {
                 let listed = k("attention.sliding_window_pattern");
                 let local = match m.get(&listed) {
                     Some(crate::Value::Array(_)) => m.bools(&listed, (n_layer + extra) as usize)?,
@@ -467,8 +588,12 @@ impl ModelConfig {
             d_model,
             d_ff: m.u32(&k("feed_forward_length"))?,
             n_head,
-            n_kv_head: m.u32_opt(&k("attention.head_count_kv"))?.unwrap_or(n_head),
+            n_kv_head: match gemma {
+                Some((local, _)) => local.kv,
+                None => m.u32_opt(&k("attention.head_count_kv"))?.unwrap_or(n_head),
+            },
             head_dim,
+            global: gemma.map(|g| g.1),
             vocab,
             context,
             norm_eps,
@@ -500,12 +625,6 @@ impl ModelConfig {
         for (name, v, unit) in [
             (pick("embedding size", "埋め込み次元"), self.d_model, 256),
             (pick("FFN size", "FFN の次元"), self.d_ff, 256),
-            (
-                pick("attention size", "Attention の次元"),
-                self.q_dim(),
-                256,
-            ),
-            (pick("KV size", "KV の次元"), self.kv_dim(), 32),
             (pick("vocabulary size", "語彙数"), self.vocab, 1),
         ] {
             if v == 0 || v % unit != 0 {
@@ -515,15 +634,35 @@ impl ModelConfig {
                 ));
             }
         }
-        if !matches!(self.head_dim, 128 | 256) {
-            return no(tr!(
-                "head dimension {} (only 128 and 256 can be used)",
-                "ヘッドの次元 {}(128 と 256 だけに対応)",
-                self.head_dim
-            ));
+        for h in [self.heads(true), self.heads(false)] {
+            if !matches!(h.dim, 128 | 256 | 512) {
+                return no(tr!(
+                    "head dimension {} (only 128, 256 and 512 can be used)",
+                    "ヘッドの次元 {}(128、256、512 だけに対応)",
+                    h.dim
+                ));
+            }
+            let q = self.n_head.saturating_mul(h.dim);
+            if q == 0 || !q.is_multiple_of(256) {
+                return no(tr!(
+                    "attention size {q} (must be a multiple of 256)",
+                    "Attention の次元 {q}(256 の倍数だけに対応)"
+                ));
+            }
+            if h.kv == 0 || !self.n_head.is_multiple_of(h.kv) {
+                return no(tr!(
+                    "a model whose {} heads cannot be divided evenly among {} KV heads",
+                    "ヘッド数 {} が KV ヘッド数 {} で割り切れないモデル",
+                    self.n_head,
+                    h.kv
+                ));
+            }
         }
-        let turned = self.rope_dims.unwrap_or(self.head_dim);
-        if turned == 0 || turned > self.head_dim || !turned.is_multiple_of(2) {
+        // グローバル層だけを補正するなら、個数もその層のヘッドに合わせてある
+        let scaled = self.heads(!self.structure.global_scaling).dim;
+        let least = self.head_dim.min(self.heads(false).dim);
+        let turned = self.rope_dims.unwrap_or(scaled);
+        if turned == 0 || !turned.is_multiple_of(2) || self.rope_dims.is_some_and(|d| d > least) {
             return Err(Error::format(tr!(
                 "the number of elements RoPE rotates is {turned}",
                 "RoPE で回す要素の数 {turned}"
@@ -547,14 +686,6 @@ impl ModelConfig {
                     "線形 Attention の寸法 {l:?}"
                 ));
             }
-        }
-        if self.n_kv_head == 0 || !self.n_head.is_multiple_of(self.n_kv_head) {
-            return no(tr!(
-                "a model whose {} heads cannot be divided evenly among {} KV heads",
-                "ヘッド数 {} が KV ヘッド数 {} で割り切れないモデル",
-                self.n_head,
-                self.n_kv_head
-            ));
         }
         let half = turned as usize / 2;
         if !self.rope_factors.is_empty() && self.rope_factors.len() != half {
@@ -595,6 +726,7 @@ impl ModelConfig {
             .into_iter()
             .chain(self.logit_softcap)
             .chain(bases)
+            .chain(self.layers.iter().map(|l| l.scale))
             .chain(self.rope_factors.iter().copied())
             .any(|x| !(x.is_finite() && x > 0.0))
         {
@@ -609,11 +741,34 @@ impl ModelConfig {
     pub fn n_layer(&self) -> u32 {
         self.layers.len() as u32
     }
-    pub fn q_dim(&self) -> u32 {
-        self.n_head.saturating_mul(self.head_dim)
+    /// ローカル層(`window` のある層)か、グローバル層の寸法。
+    pub fn heads(&self, local: bool) -> Heads {
+        self.global.filter(|_| !local).unwrap_or(Heads {
+            kv: self.n_kv_head,
+            dim: self.head_dim,
+        })
     }
-    pub fn kv_dim(&self) -> u32 {
-        self.n_kv_head.saturating_mul(self.head_dim)
+    /// すべての位置を見る層か。
+    pub fn global_layer(&self, layer: Option<u32>) -> bool {
+        let l = layer.and_then(|l| self.layers.get(l as usize));
+        l.is_some_and(|l| l.window.is_none())
+    }
+    /// その層の寸法。
+    pub fn heads_of(&self, layer: Option<u32>) -> Heads {
+        self.heads(!self.global_layer(layer))
+    }
+    /// その層の、Q の幅と、K と V の幅。
+    pub fn widths(&self, layer: Option<u32>) -> (u32, u32) {
+        let h = self.heads_of(layer);
+        (
+            self.n_head.saturating_mul(h.dim),
+            h.kv.saturating_mul(h.dim),
+        )
+    }
+    /// Q の幅と、K と V の幅の、全層での最大。
+    pub fn widest(&self) -> (u32, u32) {
+        let all = (0..self.n_layer()).map(|l| self.widths(Some(l)));
+        all.fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
     }
 
     /// その層(層によらないものは `None`)に、その役割のテンソルがあるか。
@@ -640,9 +795,10 @@ impl ModelConfig {
     }
 
     /// テンソルの (行数, 列数)。ベクトルは 1 行とする。
-    pub fn shape(&self, kind: TensorKind) -> (u32, u32) {
+    pub fn shape(&self, kind: TensorKind, layer: Option<u32>) -> (u32, u32) {
         use TensorKind::*;
         let (d, ff) = (self.d_model, self.d_ff);
+        let (q, kv) = self.widths(layer);
         let l = self.linear.unwrap_or(LinearConfig {
             heads: 0,
             key_heads: 0,
@@ -657,14 +813,14 @@ impl ModelConfig {
             LinearOut => (d, l.width()),
             TokenEmbd | Output => (self.vocab, d),
             OutputNorm | AttnNorm | AttnPostNorm | FfnNorm | FfnPostNorm => (1, d),
-            AttnQNorm if self.structure.wide_qk_norm => (1, self.q_dim()),
-            AttnKNorm if self.structure.wide_qk_norm => (1, self.kv_dim()),
-            AttnQNorm | AttnKNorm => (1, self.head_dim),
-            AttnQBias => (1, self.q_dim()),
-            AttnKBias | AttnVBias => (1, self.kv_dim()),
-            AttnQ | AttnGate => (self.q_dim(), d),
-            AttnK | AttnV => (self.kv_dim(), d),
-            AttnOutput => (d, self.q_dim()),
+            AttnQNorm if self.structure.wide_qk_norm => (1, q),
+            AttnKNorm if self.structure.wide_qk_norm => (1, kv),
+            AttnQNorm | AttnKNorm => (1, self.heads_of(layer).dim),
+            AttnQBias => (1, q),
+            AttnKBias | AttnVBias => (1, kv),
+            AttnQ | AttnGate => (q, d),
+            AttnK | AttnV => (kv, d),
+            AttnOutput => (d, q),
             FfnGate | FfnUp => (ff, d),
             FfnDown => (d, ff),
         }
@@ -699,11 +855,24 @@ pub struct DraftConfig {
     pub norm_eps: f32,
     /// 中間特徴を受け取る本体の層。
     pub target_layers: Vec<u32>,
+    /// ここから先は、`Drafter::Assistant` だけが使う。グローバル層のヘッドの次元。
+    #[serde(skip_serializing_if = "is_zero")]
+    pub global_head_dim: u32,
+    /// 層ごとの、範囲と RoPE と、最後に掛ける値。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayerConfig>,
+}
+
+fn is_zero(x: &u32) -> bool {
+    *x == 0
 }
 
 impl DraftConfig {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let arch = m.str("general.architecture")?;
+        if arch == GEMMA4_ASSISTANT {
+            return Self::assistant(m);
+        }
         if arch != "dflash" {
             return Err(Error::unsupported(tr!(
                 "drafter structure {arch}",
@@ -745,6 +914,44 @@ impl DraftConfig {
             rope_theta: m.f32("dflash.rope.freq_base")?,
             norm_eps: m.f32("dflash.attention.layer_norm_rms_epsilon")?,
             target_layers: m.u32s("dflash.target_layers")?,
+            ..Self::default()
+        })
+    }
+
+    /// Gemma 4 の、別のファイルで配布される MTP。`layers` の `scale` は、テンソルから別に読む。
+    fn assistant(m: &Meta) -> Result<Self> {
+        let k = |s: &str| format!("{GEMMA4_ASSISTANT}.{s}");
+        let n = |s: &str| m.u32(&k(s));
+        let n_layer = n("block_count")?;
+        let (local, global) = gemma4_heads(m, GEMMA4_ASSISTANT, n_layer)?;
+        let window = n("attention.sliding_window")?;
+        let theta = m.f32(&k("rope.freq_base"))?;
+        let own = m.f32_opt(&k("rope.freq_base_swa"))?.unwrap_or(theta);
+        let layer = |local: bool| LayerConfig {
+            window: local.then_some(window),
+            rope_theta: Some(if local { own } else { theta }),
+            ..LayerConfig::default()
+        };
+        let kinds = m.bools(&k("attention.sliding_window_pattern"), n_layer as usize)?;
+        let vocab = match m.get("tokenizer.ggml.tokens") {
+            Some(crate::Value::Array(a)) => a.len() as u32,
+            _ => 0,
+        };
+        Ok(Self {
+            kind: Drafter::Assistant,
+            n_layer,
+            d_model: n("embedding_length")?,
+            d_ff: n("feed_forward_length")?,
+            n_head: n("attention.head_count")?,
+            n_kv_head: local.kv,
+            head_dim: local.dim,
+            vocab,
+            block: 9,
+            top_k: 8,
+            norm_eps: m.f32(&k("attention.layer_norm_rms_epsilon"))?,
+            global_head_dim: global.dim,
+            layers: kinds.into_iter().map(layer).collect(),
+            ..Self::default()
         })
     }
 
@@ -789,6 +996,49 @@ impl DraftConfig {
                 true => Ok(()),
                 false => no(pick("MTP for this architecture", "この構造の MTP").into()),
             };
+        }
+        if self.kind == Drafter::Assistant {
+            let (l, g) = (c.heads(true), c.heads(false));
+            let last = |local: bool| c.layers.iter().rfind(|l| l.window.is_some() == local);
+            let positive = |x: f32| x.is_finite() && x > 0.0;
+            // 本体の、同じ種類の最後の層の KV を読む
+            let fits = |o: &LayerConfig| {
+                last(o.window.is_some()).is_some_and(|t| t.window == o.window)
+                    && o.rope_theta.is_some_and(positive)
+                    && !o.linear
+                    && positive(o.scale)
+            };
+            let ok = c.arch == GEMMA4
+                && self.vocab == c.vocab
+                && (self.head_dim, self.n_kv_head) == (l.dim, l.kv)
+                && self.global_head_dim == g.dim
+                && (1..=16).contains(&self.n_layer)
+                && self.layers.len() == self.n_layer as usize
+                && self.layers.iter().all(fits)
+                && [self.d_model, self.d_ff]
+                    .iter()
+                    .all(|d| *d > 0 && d.is_multiple_of(256))
+                && self.n_head > 0
+                && self.n_head.is_multiple_of(l.kv)
+                && self.n_head.is_multiple_of(g.kv)
+                && positive(self.norm_eps)
+                && (2..=17).contains(&self.block)
+                && (1..=64).contains(&self.top_k);
+            return match ok {
+                true => Ok(()),
+                false => no(pick(
+                    "this combination of a Gemma 4 model and its MTP file. Use the MTP file made for the same size",
+                    "Gemma 4 の本体と MTP のファイルのこの組み合わせ。同じ大きさのモデル用のものを使ってください",
+                )
+                .into()),
+            };
+        }
+        if c.arch == GEMMA4 {
+            return no(pick(
+                "a DFlash-2 drafter for Gemma 4. Use the MTP file instead",
+                "Gemma 4 用の DFlash-2。代わりに MTP のファイルを使ってください",
+            )
+            .into());
         }
         if self.rank == 0 || self.rope_theta <= 0.0 {
             return no(pick(
@@ -843,22 +1093,32 @@ impl DraftConfig {
     }
 
     /// テンソルの (行数, 列数)。ベクトルは 1 行とする。
-    pub fn shape(&self, kind: DraftKind) -> (u32, u32) {
+    ///
+    /// `target` は、本体の隠れ層の次元。
+    pub fn shape(&self, kind: DraftKind, layer: Option<u32>, target: u32) -> (u32, u32) {
         use DraftKind::*;
         let (d, ff) = (self.d_model, self.d_ff);
-        let (q, kv) = (self.n_head * self.head_dim, self.n_kv_head * self.head_dim);
+        let own = layer.and_then(|l| self.layers.get(l as usize));
+        let head = match own.is_some_and(|l| l.window.is_none()) {
+            true => self.global_head_dim,
+            false => self.head_dim,
+        };
+        let (q, kv) = (self.n_head * head, self.n_kv_head * head);
         // 前後 2 回の畳み込みの係数
         let taps = 2 * self.conv_kernel;
         match kind {
-            OutputNorm | FeatureNorm | AttnNorm | FfnNorm | MtpEmbedNorm | MtpHiddenNorm => (1, d),
-            MtpIn => (d, 2 * d),
+            OutputNorm | FeatureNorm | AttnNorm | AttnPostNorm | FfnNorm | FfnPostNorm
+            | MtpEmbedNorm | MtpHiddenNorm => (1, d),
+            MtpIn => (d, 2 * target),
+            MtpOut => (target, d),
+            Output => (self.vocab, d),
             FeatureProj => (d, self.target_layers.len() as u32 * d),
             SelectorHidden => (self.rank, d),
             SelectorPrev | SelectorNext => (self.vocab, self.rank),
             AttnQ | AttnGate => (q, d),
             AttnK | AttnV => (kv, d),
             AttnOutput => (d, q),
-            AttnQNorm | AttnKNorm => (1, self.head_dim),
+            AttnQNorm | AttnKNorm => (1, head),
             FfnGate | FfnUp => (ff, d),
             FfnDown => (d, ff),
             AttnConvBase | FfnConvBase => (taps, d),
@@ -920,8 +1180,8 @@ pub(crate) mod tests {
         assert_eq!(c.layers[0].rope_theta, Some(5e5));
         assert_eq!((c.layers[3].window, c.layers[3].rope_theta), (None, None));
         assert_eq!(c.logit_softcap, Some(20.0));
-        assert_eq!(c.shape(TensorKind::FfnDown), (6656, 19968));
-        assert_eq!((c.q_dim(), c.kv_dim()), (4096, 256));
+        assert_eq!(c.shape(TensorKind::FfnDown, Some(0)), (6656, 19968));
+        assert_eq!((c.widths(None).0, c.widths(None).1), (4096, 256));
     }
 
     /// GGUF の、Llama 系と Qwen3 の設定。語彙数やヘッドの次元は書かれていないことがある。
@@ -1027,13 +1287,87 @@ pub(crate) mod tests {
         let c = other(OLMO2, &w).unwrap();
         use TensorKind::*;
         assert!(!c.has(AttnNorm, Some(0)) && c.has(AttnPostNorm, Some(0)));
-        assert_eq!(c.shape(AttnQNorm), (1, 4096));
-        assert_eq!(c.shape(AttnKNorm), (1, 1024));
+        assert_eq!(c.shape(AttnQNorm, Some(0)), (1, 4096));
+        assert_eq!(c.shape(AttnKNorm, Some(0)), (1, 1024));
         let q = other("qwen2", &[]).unwrap();
         assert!(q.has(AttnVBias, Some(0)) && !c.has(AttnVBias, Some(0)));
-        assert_eq!(q.shape(AttnVBias), (1, 1024));
+        assert_eq!(q.shape(AttnVBias, Some(0)), (1, 1024));
         assert_eq!(q.layers[0].window, Some(LayerConfig::WHOLE));
         assert_eq!(q.layers[0].rope_theta, Some(1e6));
+    }
+
+    /// Gemma 4 12B の GGUF と同じ設定。ローカル層とグローバル層で、ヘッドの次元も KV のヘッド数も違う。
+    fn gemma4(more: &[(&str, Value)]) -> Result<ModelConfig> {
+        let n = Value::U64;
+        let every = |local: Value, all: Value| {
+            let at = |i: usize| if i % 6 == 5 { &all } else { &local };
+            Value::Array((0..12).map(|i| at(i).clone()).collect())
+        };
+        let mut all = vec![
+            ("block_count", n(12)),
+            ("embedding_length", n(3840)),
+            ("feed_forward_length", n(15360)),
+            ("attention.head_count", n(16)),
+            ("attention.head_count_kv", every(n(8), n(1))),
+            ("attention.key_length", n(512)),
+            ("attention.value_length", n(512)),
+            ("attention.key_length_swa", n(256)),
+            ("attention.value_length_swa", n(256)),
+            ("rope.dimension_count", n(512)),
+            ("rope.dimension_count_swa", n(256)),
+            ("rope.freq_base_swa", Value::F64(1e4)),
+            ("attention.sliding_window", n(1024)),
+            (
+                "attention.sliding_window_pattern",
+                every(Value::Bool(true), Value::Bool(false)),
+            ),
+            ("final_logit_softcapping", Value::F64(30.0)),
+        ];
+        all.extend_from_slice(more);
+        other(GEMMA4, &all)
+    }
+
+    #[test]
+    fn reads_the_two_kinds_of_layers_of_gemma4() {
+        use TensorKind::*;
+        let c = gemma4(&[]).unwrap();
+        assert_eq!((c.n_kv_head, c.head_dim), (8, 256));
+        assert_eq!(c.global, Some(Heads { kv: 1, dim: 512 }));
+        assert_eq!(c.shape(AttnQ, Some(4)), (4096, 3840));
+        assert_eq!(c.shape(AttnQ, Some(5)), (8192, 3840));
+        assert_eq!(c.shape(AttnK, Some(4)), (2048, 3840));
+        assert_eq!(c.shape(AttnK, Some(5)), (512, 3840));
+        assert_eq!(c.shape(AttnQNorm, Some(5)), (1, 512));
+        assert_eq!(c.widest(), (8192, 2048));
+        let l = |i: usize| (c.layers[i].window, c.layers[i].rope_theta);
+        assert_eq!((l(4), l(5)), ((Some(1024), Some(1e4)), (None, Some(1e6))));
+        assert_eq!(c.factors.embedding, 3840f32.sqrt());
+        assert_eq!(
+            (c.factors.attention, c.logit_softcap),
+            (Some(1.0), Some(30.0))
+        );
+        // 設定を保存して読み戻しても変わらない
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<ModelConfig>(&text).unwrap(), c);
+        // 補正の個数は、グローバル層のヘッドに合わせる
+        let with = |n: usize| ModelConfig {
+            rope_factors: vec![1.0; n],
+            ..c.clone()
+        };
+        assert!(with(256).validate().is_ok() && with(128).validate().is_err());
+    }
+
+    /// 小さい型と MoE の型は、別の仕組みが要る。
+    #[test]
+    fn refuses_the_other_kinds_of_gemma4() {
+        for key in [
+            "expert_count",
+            "embedding_length_per_layer_input",
+            "attention.shared_kv_layers",
+        ] {
+            let e = gemma4(&[(key, Value::U64(8))]);
+            assert!(matches!(e, Err(Error::Unsupported(_))), "{key}");
+        }
     }
 
     /// Qwen3.8-27B の GGUF と同じ設定。
@@ -1065,12 +1399,12 @@ pub(crate) mod tests {
             (None, Some(1e6))
         );
         assert_eq!(
-            (c.head_dim, c.rope_dims, c.q_dim(), c.kv_dim()),
+            (c.head_dim, c.rope_dims, c.widths(None).0, c.widths(None).1),
             (256, Some(64), 6144, 1024)
         );
-        assert_eq!(c.shape(TensorKind::LinearIn), (16384, 5120));
-        assert_eq!(c.shape(TensorKind::LinearCtl), (96, 5120));
-        assert_eq!(c.shape(TensorKind::LinearConv), (10240, 4));
+        assert_eq!(c.shape(TensorKind::LinearIn, Some(0)), (16384, 5120));
+        assert_eq!(c.shape(TensorKind::LinearCtl, Some(0)), (96, 5120));
+        assert_eq!(c.shape(TensorKind::LinearConv, Some(0)), (10240, 4));
         use TensorKind::*;
         assert!(c.has(LinearIn, Some(0)) && !c.has(LinearIn, Some(3)) && !c.has(LinearIn, None));
         assert!(c.has(AttnGate, Some(3)) && !c.has(AttnGate, Some(0)) && !c.has(AttnGate, Some(8)));
@@ -1161,12 +1495,16 @@ pub(crate) mod tests {
             rope_theta: 5e5,
             norm_eps: 1e-5,
             target_layers: vec![1, layer],
+            ..DraftConfig::default()
         };
         assert!(d(6656, 3).check_target(&c).is_ok());
         assert!(d(6656, 4).check_target(&c).is_err());
         assert!(d(4096, 3).check_target(&c).is_err());
         assert!(d(6656, 1).check_target(&c).is_err());
-        assert_eq!(d(6656, 3).shape(DraftKind::AttnConvProj), (1664, 6656));
+        assert_eq!(
+            d(6656, 3).shape(DraftKind::AttnConvProj, Some(0), 6656),
+            (1664, 6656)
+        );
         // Phase 1 の形式は、読めるがドラフターとしては使えない
         let old = r#"{"n_layer":5,"d_model":6656,"block":16,"top_k":16,"target_layers":[2]}"#;
         let old: DraftConfig = serde_json::from_str(old).unwrap();

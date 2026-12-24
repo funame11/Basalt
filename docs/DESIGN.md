@@ -256,7 +256,7 @@ As a result, **the output stays bit-for-bit the same even if roles and shares ch
 - DFlash-2 produces 16 candidates for each of 15 positions at once. Using scores for how well neighboring candidates fit together, branches grow from the most likely ones to form a tree.
 - The number of tokens to check, T, is chosen at each step to maximize expected tokens ÷ expected time. In the engine the time jumps after T = 8, so most steps use about 8.
 - Candidate probabilities are higher than the actual accuracy (80% on average against 71%). Correcting them with a temperature of about 1.7 improved the tree slightly. The correction is updated from acceptance results while running.
-- Instead of DFlash-2, the MTP layer that comes with a model or a small model with the same vocabulary can draft. Both work one position at a time, so they continue only while the expected gain is worth the time (`PHASE4.md` 5).
+- Instead of DFlash-2, MTP (the layer that comes with a model, or the separate file of Gemma 4) or a small model with the same vocabulary can draft. Both work one position at a time, so they continue only while the expected gain is worth the time (`PHASE4.md` 5).
 - When the same text keeps recurring in a conversation, n-gram candidates from earlier text are used as well.
 - To check, the engine first samples from the main model's distribution and advances if a candidate matches. The output distribution is the same as without speculation.
 

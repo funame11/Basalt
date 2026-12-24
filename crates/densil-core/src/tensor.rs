@@ -367,6 +367,15 @@ pub enum Drafter {
     Dflash2 = 0,
     /// 本体に付属する 1 層。続きを 1 つずつ出す。
     Mtp = 1,
+    /// 本体の KV を読む小さな数層。本体とは別のファイルで配布される、Gemma 4 の MTP。
+    Assistant = 2,
+}
+
+impl Drafter {
+    /// 続きを 1 つずつ出すか。
+    pub fn chain(self) -> bool {
+        self != Self::Dflash2
+    }
 }
 
 /// ドラフターのテンソルの役割。値は C ABI と共有し、本体と同じ役割には同じ値を使う。
@@ -374,19 +383,22 @@ pub enum Drafter {
 #[repr(u32)]
 pub enum DraftKind {
     OutputNorm = 1,
+    /// 自分の出力ヘッド。`Drafter::Assistant` だけにある。
+    Output = 2,
     AttnNorm = 3,
     AttnQ = 4,
     AttnK = 5,
     AttnV = 6,
-    /// ここと 36 からは、MTP だけにある。
     AttnGate = 7,
     AttnOutput = 8,
     AttnQNorm = 9,
     AttnKNorm = 10,
+    AttnPostNorm = 11,
     FfnNorm = 12,
     FfnGate = 13,
     FfnUp = 14,
     FfnDown = 15,
+    FfnPostNorm = 16,
     /// 本体の中間特徴をまとめる行列。
     FeatureProj = 17,
     FeatureNorm = 18,
@@ -401,11 +413,13 @@ pub enum DraftKind {
     MtpIn = 36,
     MtpEmbedNorm = 37,
     MtpHiddenNorm = 38,
+    /// 次の候補に渡す特徴を、本体の幅に戻す行列。
+    MtpOut = 39,
 }
 
 impl DraftKind {
     /// 役割と、GGUF での名前。`blk.` で始まる層番号は含まない。
-    pub const ALL: [(Self, &str); 25] = [
+    pub const ALL: [(Self, &str); 29] = [
         (Self::OutputNorm, "output_norm.weight"),
         (Self::FeatureProj, "fc.weight"),
         (Self::FeatureNorm, "enc.output_norm.weight"),
@@ -431,15 +445,22 @@ impl DraftKind {
         (Self::MtpIn, "nextn.eh_proj.weight"),
         (Self::MtpEmbedNorm, "nextn.enorm.weight"),
         (Self::MtpHiddenNorm, "nextn.hnorm.weight"),
+        (Self::MtpOut, "nextn.post_projection.weight"),
+        (Self::Output, "output.weight"),
+        (Self::AttnPostNorm, "post_attention_norm.weight"),
+        (Self::FfnPostNorm, "post_ffw_norm.weight"),
     ];
 
     /// `d` にあるテンソルか。
     pub fn is_in(self, d: Drafter) -> bool {
         use DraftKind::*;
         match self {
-            OutputNorm | AttnNorm | AttnQ | AttnK | AttnV | AttnOutput | AttnQNorm | AttnKNorm
-            | FfnNorm | FfnGate | FfnUp | FfnDown => true,
-            AttnGate | MtpIn | MtpEmbedNorm | MtpHiddenNorm => d == Drafter::Mtp,
+            OutputNorm | AttnNorm | AttnQ | AttnOutput | AttnQNorm | FfnNorm | FfnGate | FfnUp
+            | FfnDown => true,
+            AttnK | AttnV | AttnKNorm => d != Drafter::Assistant,
+            MtpIn => d.chain(),
+            AttnGate | MtpEmbedNorm | MtpHiddenNorm => d == Drafter::Mtp,
+            Output | AttnPostNorm | FfnPostNorm | MtpOut => d == Drafter::Assistant,
             _ => d == Drafter::Dflash2,
         }
     }
@@ -449,6 +470,7 @@ impl DraftKind {
         !matches!(
             self,
             OutputNorm
+                | Output
                 | FeatureProj
                 | FeatureNorm
                 | SelectorHidden
@@ -457,6 +479,7 @@ impl DraftKind {
                 | MtpIn
                 | MtpEmbedNorm
                 | MtpHiddenNorm
+                | MtpOut
         )
     }
 
@@ -471,7 +494,9 @@ impl DraftKind {
         matches!(
             self,
             FeatureProj
+                | Output
                 | MtpIn
+                | MtpOut
                 | AttnQ
                 | AttnK
                 | AttnV
@@ -542,7 +567,8 @@ mod tests {
                 .into_iter()
                 .find(|t| name.strip_suffix(".weight") == Some(t.stem()));
             assert!(same.is_none_or(|t| t as u32 == k as u32), "{name}");
-            assert!(k.is_in(Drafter::Dflash2) || k.is_in(Drafter::Mtp), "{name}");
+            let all = [Drafter::Dflash2, Drafter::Mtp, Drafter::Assistant];
+            assert!(all.into_iter().any(|d| k.is_in(d)), "{name}");
         }
     }
 

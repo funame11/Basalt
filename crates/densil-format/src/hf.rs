@@ -246,7 +246,7 @@ impl HfModel {
                     )));
                 }
                 let known = role.layer.is_none_or(|l| l < model.n_layer());
-                let want = model.shape(role.kind);
+                let want = model.shape(role.kind, role.layer);
                 if !known || (rows, cols) != (want.0 as usize, want.1 as usize) {
                     return Err(Error::format(tr!(
                         "the size of {name}, {rows}x{cols}, does not match config.json",
@@ -342,7 +342,7 @@ impl HfModel {
         asked: Option<Encoding>,
         matrix: Encoding,
     ) -> Encoding {
-        match (self.model.shape(role.kind).0, role.kind) {
+        match (self.model.shape(role.kind, role.layer).0, role.kind) {
             (1, _) => Encoding::F32,
             (_, TensorKind::Output) => asked.unwrap_or(Encoding::Q6K),
             _ => asked.unwrap_or(matrix),
@@ -380,7 +380,7 @@ pub(crate) mod tests {
             ("norm", TensorKind::OutputNorm),
         ];
         let mut add = |i: usize, name: String, kind| {
-            let (r, c) = model.shape(kind);
+            let (r, c) = model.shape(kind, None);
             let shape = if r == 1 {
                 vec![c as usize]
             } else {

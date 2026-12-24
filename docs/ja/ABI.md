@@ -29,15 +29,19 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 |---|---|---|
 | `EMBED_NORM` | 入力埋め込みの正規化 | Muse Glimmer |
 | `ATTN_GATE` | Attention の出力のゲート | Muse Glimmer、Qwen3.5〜3.8 |
-| `QK_NORM` | Q と K の正規化 | Muse Glimmer、Qwen3、Qwen3.5〜3.8、OLMo 2・3、EXAONE 4 |
-| `POST_NORM` | 残差に足す前の正規化 | Muse Glimmer、GLM-4、OLMo 2・3、EXAONE 4 |
-| `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | Qwen2.5、Qwen3、Qwen3.5〜3.8、OLMo 2・3、Seed-OSS、EXAONE 4 |
+| `QK_NORM` | Q と K の正規化 | Muse Glimmer、Qwen3、Qwen3.5〜3.8、OLMo 2・3、EXAONE 4、Gemma 4 |
+| `POST_NORM` | 残差に足す前の正規化 | Muse Glimmer、GLM-4、OLMo 2・3、EXAONE 4、Gemma 4 |
+| `HALF_ROPE` | RoPE で、前半と後半の要素を組にする | Qwen2.5、Qwen3、Qwen3.5〜3.8、OLMo 2・3、Seed-OSS、EXAONE 4、Gemma 4 |
 | `NO_PRE_NORM` | Attention と FFN の前で正規化しない。`POST_NORM` と組み合わせる | OLMo 2・3、EXAONE 4 |
 | `WIDE_QK_NORM` | `QK_NORM` を、ヘッドごとではなく全ヘッドまとめて行う | OLMo 2・3 |
-| `GLOBAL_SCALING` | `rope_factors` と `rope_scale` を、`window` が 0 の層だけに使う | OLMo 3 |
+| `GLOBAL_SCALING` | `rope_factors` と `rope_scale` を、`window` が 0 の層だけに使う | OLMo 3、Gemma 4 |
+| `V_NORM` | V も、ヘッドごとに正規化する。重みはない | Gemma 4 |
+| `GELU` | FFN の活性化関数を、SiLU ではなく GELU(tanh による近似)にする | Gemma 4 |
 
 - 構造にないテンソルを渡すと `DENSIL_INVALID` を返す。
 - `rope_dims` は、ヘッドの先頭から何要素を RoPE で回すか。0 ならすべて。
+- `global_kv_heads` と `global_head_dim` は、`window` が 0 の層の、KV のヘッド数とヘッドの次元。0 なら `n_kv_head` と `head_dim` と同じ。Gemma 4 が使う。
+- `densil_layer.out_scale` は、層の最後に隠れ状態へ掛ける。Gemma 4 のほかは 1。
 - `rope_factors` は、RoPE の周波数を割る値(Llama 3.1 以降)。
 - `embed_scale`、`residual_scale`、`attn_scale` は Granite の係数、`rope_scale` は YaRN の係数、`temp_beta` と `temp_origin` は Ministral 3 の、位置で変わる Q の倍率。式は [NUMERICS.md](NUMERICS.md#nvidia-gpu-だけで行う計算) にある。使わないときは 1、1、0、1、0、0。
 - Q、K、V のバイアス(`ATTN_Q_BIAS` など)は、3 つともあるか、1 つもないかのどちらか。Qwen2.5 と Seed-OSS が使う。
@@ -74,7 +78,7 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 
 エンジンはブロックの中身だけを持ち、どの系列がどのブロックを使うかは知らない。割り当て、共有、解放は Rust が行う。
 
-- 1 ブロックは 256 位置。グローバル層とローカル層は、別の番号のブロックを使う。ドラフターの KV は、DFlash-2 ではローカル層、MTP ではグローバル層のブロックに含まれる。
+- 1 ブロックは 256 位置。グローバル層とローカル層は、別の番号のブロックを使う。ドラフターの KV は、DFlash-2 ではローカル層、MTP ではグローバル層のブロックに含まれる。`ASSISTANT` は自分の KV を持たない。
 - 系列の表の `i` 番目は、位置 `256i` 〜 `256i + 255` を持つブロックの番号。
 - ローカル層の範囲から完全に外れた位置は `DENSIL_NONE` でよい。範囲は、本体とドラフターの `window` の大きいほうで決まる。
 - 複数の系列が同じブロックを読んでよい。書き込む先が共有されていないことは、呼び出し側が保証する。
@@ -106,6 +110,7 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 
 - `DENSIL_DRAFT_DFLASH2`: 先の候補を一度に出す。点数は、前の候補と次の候補の組ごとに返す。
 - `DENSIL_DRAFT_MTP`: 本体に付属する 1 層で、1 つずつ先へ進む。次の位置へは、1 番目の候補だけを渡す。1 番目が当たり続ける見込みが `densil_draft.least` を下回ったところでやめ、求めた位置の数を `depth` に返す。最後のトークンの特徴を線形 Attention の状態と一緒に持つので、線形 Attention のあるモデルだけで使える。
+- `DENSIL_DRAFT_ASSISTANT`: 本体とは別に配布される小さな数層(Gemma 4 の MTP)。隠れ層の次元(`d_model`)、`layers`、出力ヘッドは自分のものを持つが、K と V は持たない。どの層も、本体の同じ種類(グローバルかローカル)の最後の層の KV を読む。`MTP` と同じく 1 つずつ先へ進むが、Attention の位置は、いつも確定した列の次のままにする。最後のトークンの特徴は、グローバル層の KV のブロックごとに持つので、系列を途中から再開するときも保存や復元は要らない。確定したトークンが 1 つ以上必要。
 
 ## 担当の変更
 

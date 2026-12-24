@@ -55,7 +55,7 @@ pub struct Settings {
     /// Don't load the drafter; use the VRAM for FFN layers instead
     #[arg(long)]
     no_draft: bool,
-    /// Which drafter to use: the separate DFlash-2 one, or the MTP layer that comes with the model. Automatic if left out
+    /// Which drafter to use: the separate DFlash-2 one, or MTP (the layer that comes with the model, or Gemma 4's separate file). Automatic if left out
     #[arg(long, value_enum, conflicts_with = "no_draft")]
     drafter: Option<Kind>,
     /// Small .dnst model from the same family that drafts for this one, instead of the drafter that comes with it

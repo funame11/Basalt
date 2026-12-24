@@ -27,7 +27,7 @@ enum Kind : uint32_t {
   // あるモデルだけが持つもの
   AttnQBias = DENSIL_KIND_ATTN_Q_BIAS, AttnKBias, AttnVBias, AllKinds,
   // MTP だけにあるもの
-  MtpIn = DENSIL_KIND_MTP_IN, MtpEmbedNorm, MtpHiddenNorm
+  MtpIn = DENSIL_KIND_MTP_IN, MtpEmbedNorm, MtpHiddenNorm, MtpOut
 };
 
 // 同じ入力を使う行列を、縦につないだもの。GPU 用の並びで置く。形式が同じ隣どうしは、1 つの行列にまとめて計算する。
@@ -85,6 +85,8 @@ class Engine {
     int rope = -1;  // 余弦と正弦の表の番号。-1 は RoPE なし
     float* qkv_bias = nullptr;  // Q、K、V に足す値を続けたもの
     int window = 0;
+    int hd = 0, qd = 0, kd = 0;  // ヘッドの次元と、Q、K の幅
+    float out_scale = 1;
     bool linear = false;
     int kv = 0;     // 同じ種類の層の中での番号。線形なら states_、window があれば local_、なければ global_
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *attn_post = nullptr, *ffn_norm = nullptr, *ffn_post = nullptr;
@@ -107,6 +109,12 @@ class Engine {
     Block attn, ffn;
     uint8_t *attn_at = nullptr, *ffn_at = nullptr, *attn_conv = nullptr, *ffn_conv = nullptr;
     float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *ffn_norm = nullptr, *attn_base = nullptr, *ffn_base = nullptr;
+    // 本体の KV を読むドラフターだけにあるもの
+    float *attn_post = nullptr, *ffn_post = nullptr, out_scale = 1;
+    double theta = 0;
+    int hd = 0;
+    size_t stride = 0;  // draft_rope_ の 1 トークン分
+    bool local = false;
   };
   using Id = std::array<uint32_t, 3>;  // {draft, layer, kind}
   struct Job {
@@ -145,14 +153,19 @@ class Engine {
   void commit_draft(const Refs& r, const uint32_t* src, int n);
   void draft_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
   bool mtp() const { return !draft_.empty() && dc_.kind == DENSIL_DRAFT_MTP; }
-  // ドラフターの Q、K と V の幅
-  int draft_q() const { return int(dc_.n_head) * (mtp() ? HD_ : HEAD_DIM); }
-  int draft_kv() const { return int(dc_.n_kv_head) * (mtp() ? HD_ : HEAD_DIM); }
+  bool assistant() const { return !draft_.empty() && dc_.kind == DENSIL_DRAFT_ASSISTANT; }
+  // ドラフターの Q、K と V の幅。本体の KV を読むなら、K と V はない
+  int draft_q() const { return int(dc_.n_head) * (assistant() ? std::max(HD_, global_.dim) : mtp() ? HD_ : HEAD_DIM); }
+  int draft_kv() const { return assistant() ? 0 : int(dc_.n_kv_head) * (mtp() ? HD_ : HEAD_DIM); }
   void reserve_mtp(const densil_config& c);
   void gather_mtp(const densil_commit* commits, uint32_t n);
   void commit_mtp(const Refs& r, int n);
   // [n] 個の系列を進め、求めた位置の数を返す
   int mtp_some(const densil_draft* d, int n, uint32_t* ids, float* scores);
+  // draft_h0_ の埋め込みと tmp_ の特徴から 1 つ進め、出力ヘッドの入力を x_ に、次の特徴を tmp_ に置く
+  void mtp_step(const Refs& r, int n, int depth);
+  void assist_step(const Refs& r, int n);
+  void reserve_assistant(const densil_config& c);
   // cat_ から、埋め込みと特徴をまとめた T 個を h_ に作り、Attention の入力を x_ に置く
   void enter_mtp(int T);
   void start_stream();
@@ -187,6 +200,9 @@ class Engine {
   Mat embed_mat_{};
   std::vector<float> rope_factors_;
   Stack head_, feat_in_;  // feat_in_ は、中間特徴をまとめる行列
+  Stack draft_head_, feat_out_;
+  uint8_t *draft_head_at_ = nullptr, *feat_out_at_ = nullptr;
+  StatePool feats_;  // 本体の最後の特徴。グローバル層の KV のブロックごとに、最後に書いたトークンの分を持つ
   KvPool global_, local_, draft_kv_;
   StatePool states_;
   std::vector<HostMem> saved_;  // RAM に置く状態。使い始めるまで空
@@ -201,14 +217,21 @@ class Engine {
   Shared<float> h0_, y_, sum1_, scale1_, temp_;
   Shared<int8_t> q1_;
   Shared<int> sub1_;
-  // 余弦と正弦の表の種類。基数と、rope_factors と rope_scale を使うか
-  std::vector<std::pair<double, bool>> turns_;
+  // 余弦と正弦の表の種類
+  struct Turn {
+    double theta;
+    bool scaled;  // rope_factors と rope_scale を使うか
+    int dims;     // 回す要素の数
+    bool operator==(const Turn&) const = default;
+  };
+  std::vector<Turn> turns_;
   std::vector<Shared<float>> rope_;
   Shared<uint32_t> map_, mask_;
   Shared<Draw> draws_;
   Shared<densil_output> out_;
   RefBuf step_refs_, commit_refs_, draft_refs_;
   int stride_ = 0;  // 表の 1 系列分の長さ
+  int local_window_ = 0;  // 最後のローカル層の範囲
   Shared<uint32_t> commit_src_, commit_order_, commit_from_, draft_from_, cand_ids_;
   Shared<float> commit_rope_, draft_rope_, draft_h0_, cand_values_, gate_;
   HostMem selector_prev_, selector_next_;

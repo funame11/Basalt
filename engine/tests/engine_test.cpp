@@ -234,7 +234,7 @@ struct Handle {
     std::vector<densil_layer> ls;
     for (int l = 0; l < LAYERS; ++l) {
       const uint32_t p = place(places[l]);
-      ls.push_back({p, 1u << p | (o.movable ? 6u : 0u), places[l] >= 'a', global(l) ? 0u : WINDOW, global(l) ? 0.f : 5e5f});
+      ls.push_back({p, 1u << p | (o.movable ? 6u : 0u), places[l] >= 'a', global(l) ? 0u : WINDOW, global(l) ? 0.f : 5e5f, 0, 1});
     }
     const densil_draft_config d{DL, DFF, DHEADS, DKV, BLOCK, TOP, RANK, TAPS, CONV, DWINDOW, MASK, FEATURES, 5e5f, 1e-5f, TARGETS, DENSIL_DRAFT_DFLASH2, 0};
     densil_config c{};

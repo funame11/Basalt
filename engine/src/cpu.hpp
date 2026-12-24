@@ -11,7 +11,7 @@ bool cpu_has_vnni();
 // m は RAM 用の並び。uses_sum と uses_sub の形式では、x.sum と x.sub も使う。x.sum と x.scale の後ろには、8 個分の読める領域が要る。
 void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, bool vnni);
 // n は 8 の倍数。
-void cpu_swiglu(size_t n, const float* g, const float* u, float* p);
+void cpu_activate(size_t n, const float* g, const float* u, float* p, bool gelu);
 // p は [要素][T]。群 [g0, g1) を INT8 にする。
 void cpu_quantize(int g0, int g1, int T, const float* p, const Act& x);
 // ファイルの並びの 1 行を単精度へ戻して、間隔 stride で書く。eps があれば、二乗平均が 1 になるよう正規化する。

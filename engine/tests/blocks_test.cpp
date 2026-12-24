@@ -116,7 +116,7 @@ densil_status create(const Model& m, const ref::Weights& w, uint64_t vram, densi
   std::vector<densil_layer> ls;
   for (char c : places) {
     const uint32_t p = c == 'G' ? 0 : c == 'S' ? 1 : 2;
-    ls.push_back({p, 1u << p | (backed ? 4u : 0u), DENSIL_PLACE_RESIDENT, 0, 1e6f, 0});
+    ls.push_back({p, 1u << p | (backed ? 4u : 0u), DENSIL_PLACE_RESIDENT, 0, 1e6f, 0, 1});
   }
   densil_config c{};
   c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = uint32_t(m.s.kv_heads), c.head_dim = HEAD_DIM, c.vocab = V;

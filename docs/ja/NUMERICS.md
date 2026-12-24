@@ -35,10 +35,17 @@ acc = fma(float(s) * xs, scale, acc)
 acc = fma(-xsum, min, acc)
 ```
 
-### SwiGLU
+### 活性化関数
 
 ```
-p = (g / (1 + e(-g))) * u
+p = (g / (1 + e(-g))) * u           SwiGLU
+```
+
+Gemma 4(`GELU`)では、tanh で近似した GELU を同じ形に直して計算する。
+
+```
+y = g * fma(g * g, 0.071354816272, 1.5957691216)
+p = (g / (1 + e(-y))) * u
 ```
 
 `e(x)` は次の多項式で求める。
@@ -61,9 +68,9 @@ e = p * 2^n
 - RMSNorm: `v * rsqrt(Σv²/n + eps) * w`。`Σ` は、添字を 512 で割った余りごとの部分和を、決まった木の形で足す。
 - RoPE: 角度の余弦と正弦は、CPU が倍精度で求めて単精度に丸めた表を使う。
 - Attention: 見える範囲の先頭から 256 位置ずつ進める。softmax は、そこまでの最大値を引いた指数で求め、最大値が変わるたびに途中の和を補正する。
-- 構造によって加わる計算: 入力埋め込みは、読んだ後に `embed_scale` を掛ける。残差に足す値は、正規化の後に `residual_scale` を掛ける。Q、K、V のバイアスは、正規化の前に足す。`rope_scale` は、余弦と正弦の両方に掛ける。全ヘッドをまとめた正規化(`WIDE_QK_NORM`)では、`Σv²` をヘッドをまたいで足す。Q と K の内積に掛ける数は `attn_scale`(0 なら `1 / √head_dim`)。Q には、位置 `p` ごとに `1 + temp_beta * ln(1 + floor(p / temp_origin))` を掛ける。
+- 構造によって加わる計算: 入力埋め込みは、読んだ後に `embed_scale` を掛ける。残差に足す値は、正規化の後に `residual_scale` を掛ける。Q、K、V のバイアスは、正規化の前に足す。`rope_scale` は、余弦と正弦の両方に掛ける。全ヘッドをまとめた正規化(`WIDE_QK_NORM`)では、`Σv²` をヘッドをまたいで足す。Q と K の内積に掛ける数は `attn_scale`(0 なら `1 / √head_dim`)。Q には、位置 `p` ごとに `1 + temp_beta * ln(1 + floor(p / temp_origin))` を掛ける。`V_NORM` では V もヘッドごとに正規化する(重みも RoPE もない)。FFN の出力を残差に足した後の値には、層の `out_scale` を掛ける。
 - 線形 Attention: 下の節のとおり。
-- KV キャッシュ: ローカル層と、Q、K、V のバイアスを持つ構造(Qwen2.5、Seed-OSS)の全層は、K、V とも f16。ほかのグローバル層は、1 ヘッド 1 位置の要素(128 か 256)ごとに `m = max(1e-20, max |v|)`、`q = rint(v * (127 / m))`、係数 `m / 127` を持つ INT8。
+- KV キャッシュ: ローカル層と、Q、K、V のバイアスを持つ構造(Qwen2.5、Seed-OSS)の全層は、K、V とも f16。ほかのグローバル層は、1 ヘッド 1 位置の要素(128、256、512 のどれか)ごとに `m = max(1e-20, max |v|)`、`q = rint(v * (127 / m))`、係数 `m / 127` を持つ INT8。
 - ロジット: `v = logit * logit_scale`、上限があれば `cap * tanh(v / cap)`。
 
 ### ggml の形式の行列積

@@ -3,8 +3,8 @@
 //! 応答は推論や途中経過を含む複数のメッセージからなる(`channel.rs`)。制約は本文だけでなく、
 //! 見出しも含めた全体にかける。区切りの制御トークンは、文法で書いた場所にしか出ない。
 
-use crate::calls::{CALL_ID, Json, Syntax, Tags};
-use crate::channel::{CALL, END_THINK, Style, THINK};
+use crate::calls::{CALL_ID, Json, QUOTE, Syntax, Tags};
+use crate::channel::{CALL, CHANNEL, Style, THINK};
 use crate::tokenizer::Tokenizer;
 use densil_core::{Error, Result, pick, tr};
 use llguidance::api::TopLevelGrammar;
@@ -35,7 +35,7 @@ impl TokenizerEnv for Env {
 pub struct Grammars {
     factory: ParserFactory,
     words: usize,
-    /// `</think>` と、推論の間に出してよいトークン。`</think>` が 1 トークンでないモデルでは `None`。
+    /// `</think>` のような推論の終わりと、推論の間に出してよいトークン。終わりが 1 トークンでないモデルでは `None`。
     thought: Option<(u32, Arc<[u32]>)>,
 }
 
@@ -49,7 +49,8 @@ impl Grammars {
             )));
         };
         let info = TokRxInfo::new(vocab, eos);
-        let trie = TokTrie::from(&info, &t.pieces(vocab as usize)).with_eos_tokens(t.stops());
+        let pieces = t.pieces(vocab as usize);
+        let trie = TokTrie::from(&info, &pieces).with_eos_tokens(t.stops());
         let env: TokEnv = Arc::new(Env { trie });
         let mut factory =
             ParserFactory::new_simple(&env).map_err(|e| Error::format(format!("{e:#}")))?;
@@ -60,10 +61,14 @@ impl Grammars {
             words: vocab.div_ceil(32) as usize,
             thought: None,
         };
-        if let Some(end) = t.id(END_THINK) {
+        if let Some(end) = [&THINK, &CHANNEL].iter().find_map(|m| t.id(m.end)) {
+            // 文字の途中から始まるトークンも含める。1 文字がいくつかのトークンに分かれるとき、2 つ目以降に要る
             let mut mask = vec![0; g.words];
-            let mut any = g.start("start: /(?s:.+)/".into(), false)?;
-            any.mask(&mut mask)?;
+            for (i, p) in pieces.iter().enumerate() {
+                if !matches!(p.first(), None | Some(0xFF)) && !t.stops().contains(&(i as u32)) {
+                    mask[i / 32] |= 1 << (i % 32);
+                }
+            }
             g.thought = Some((end, mask.into()));
         }
         Ok(g)
@@ -352,7 +357,15 @@ fn schema(s: &Value, defs: Option<&Value>) -> Result<String> {
 
 /// 正規表現の中に、そのままの文字列として書く。
 fn literal(s: &str) -> String {
-    s.replace('/', "\\/").replace('\n', "\\n")
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            c if r"/|\()[]{}.*+?^$&~#-".contains(c) => out.extend(['\\', c]),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 属性の値の書き方。モデルのテンプレートと同じ順に置き換える。
@@ -403,8 +416,8 @@ impl Rules {
             None if self.functions.is_empty() => None,
             None => {
                 return Err(Error::unsupported(pick(
-                    "tool calls for this model (only the formats of Muse Glimmer, Qwen3 or later and Mistral work)",
-                    "このモデルのツール呼び出し(対応しているのは、Muse Glimmer、Qwen3 以降、Mistral の書式です)",
+                    "tool calls for this model (only the formats of Muse Glimmer, Qwen3 or later, Mistral and Gemma 4 work)",
+                    "このモデルのツール呼び出し(対応しているのは、Muse Glimmer、Qwen3 以降、Mistral、Gemma 4 の書式です)",
                 )));
             }
         };
@@ -419,14 +432,14 @@ impl Rules {
         };
         line(format!("answer: {body}"));
         if self.style != Style::Messages {
-            let close = END_THINK.replace('/', "\\/");
-            line(format!("thought[lazy]: /(?s:.*){close}/"));
+            let marks = self.style.marks();
+            line(format!("thought[lazy]: /(?s:.*){}/", literal(marks.end)));
             line("gap: /\\n{0,4}/".into());
             line(match self.style {
                 Style::Think { open: true, .. } => "start: thought gap body".into(),
                 // 閉じた推論をもう一度始めさせない。始められると、JSON を書きたくないモデルが逃げ込む
                 Style::Think { done: false, .. } => {
-                    format!("start: ({} thought gap)? body", quoted(THINK))
+                    format!("start: ({} thought gap)? body", quoted(marks.open))
                 }
                 Style::Think { .. } => "start: gap body".into(),
                 _ => "start: body".into(),
@@ -436,6 +449,10 @@ impl Rules {
                 return Ok(g);
             };
             // 呼び出しの前に説明を書いてよいのは、本文の形が決まっていないときだけ
+            let shown = match syntax {
+                Syntax::Json(j) => j.mark,
+                Syntax::Tags(_) => CALL,
+            };
             let (mark, between, apart) = match syntax {
                 Syntax::Json(j) if j.special => (special(j.mark, id)?, j.between, true),
                 Syntax::Json(j) => (quoted(j.mark), j.between, false),
@@ -455,8 +472,9 @@ impl Rules {
                 // 制御トークンは、本文には出ない
                 _ if apart => format!("body: TEXT | TEXT {mark} {list}"),
                 _ => {
-                    line(format!("into[lazy]: /(?s:.*){CALL}/"));
-                    line(format!("PLAIN: /(?s:.*)/ & ~/(?s:.*){CALL}(?s:.*)/"));
+                    let mark = literal(shown);
+                    line(format!("into[lazy]: /(?s:.*){mark}/"));
+                    line(format!("PLAIN: /(?s:.*)/ & ~/(?s:.*){mark}(?s:.*)/"));
                     format!("body: PLAIN | into {list}")
                 }
             };
@@ -487,6 +505,9 @@ impl Rules {
     fn calls(&self, calls: &[usize], syntax: Syntax, id: Ids, g: &mut String) -> Result<()> {
         let names: Vec<_> = calls.iter().map(|i| format!("call{i}")).collect();
         g.push_str(&format!("call: {}\n", names.join(" | ")));
+        if matches!(syntax, Syntax::Json(j) if j.gemma) {
+            g.push_str(&gemma_values());
+        }
         for &i in calls {
             let f = &self.functions[i];
             // 宛先のあるモデルでは、メッセージの見出しも書く
@@ -496,6 +517,7 @@ impl Rules {
             };
             f.check()?;
             match syntax {
+                Syntax::Json(j) if j.gemma => f.gemma(i, j, g)?,
                 Syntax::Tags(t) => f.tags(i, &head, t, g)?,
                 Syntax::Json(j) => f.json(i, j, id, g)?,
             }
@@ -553,6 +575,23 @@ impl Function {
             s => quoted(s),
         };
         g.push_str(&format!("call{i}: {head} val{i} {end}\nval{i}: {value}\n"));
+        Ok(())
+    }
+
+    /// 引数の全体を Gemma の書き方で書く呼び出しの規則。
+    fn gemma(&self, i: usize, j: &Json, g: &mut String) -> Result<()> {
+        let mut v = GemmaValues {
+            function: self,
+            prefix: format!("val{i}"),
+            rules: String::new(),
+            count: 0,
+            known: Vec::new(),
+        };
+        let empty = Map::new();
+        let args = v.object(self.parameters.as_object().unwrap_or(&empty), false)?;
+        let head = quoted(&format!("{}{}", j.open, self.name));
+        g.push_str(&format!("call{i}: {head} {args} {}\n", quoted(j.end)));
+        g.push_str(&v.rules);
         Ok(())
     }
 
@@ -651,10 +690,200 @@ impl Function {
     }
 }
 
+/// Gemma の書き方での、どんな形でもよい値。
+fn gemma_values() -> String {
+    let (q, end) = (quoted(QUOTE), literal(QUOTE));
+    format!(
+        r#"gemma_str: {q} gemma_rest
+gemma_rest[lazy]: /(?s:.*){end}/
+gemma_key: /[^\s:,<>\[\]{{}}"]+/
+gemma_num: /-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+\-]?[0-9]+)?/
+gemma_any: gemma_str | gemma_num | "true" | "false" | "null" | gemma_list | gemma_map
+gemma_list: "[" (gemma_any ("," gemma_any)*)? "]"
+gemma_map: "{{" (gemma_key ":" gemma_any ("," gemma_key ":" gemma_any)*)? "}}"
+"#
+    )
+}
+
+/// JSON の値を、Gemma の書き方にする。
+fn gemma_text(v: &Value) -> String {
+    let list = |v: Vec<String>| v.join(",");
+    match v {
+        Value::String(s) => format!("{QUOTE}{s}{QUOTE}"),
+        Value::Array(a) => format!("[{}]", list(a.iter().map(gemma_text).collect())),
+        Value::Object(m) => {
+            let each = m.iter().map(|(k, v)| format!("{k}:{}", gemma_text(v)));
+            format!("{{{}}}", list(each.collect()))
+        }
+        v => v.to_string(),
+    }
+}
+
+/// JSON Schema から、Gemma の書き方の値の規則を作る。
+///
+/// 型、選択肢、オブジェクトのキーと必須の指定、配列の要素を守らせる。文字列の長さや形、配列の長さは見ない。
+struct GemmaValues<'a> {
+    function: &'a Function,
+    prefix: String,
+    rules: String,
+    count: usize,
+    /// すでに規則にした `$ref` と、その規則の名前。自分自身を参照する定義でも止まる。
+    known: Vec<(String, String)>,
+}
+
+impl GemmaValues<'_> {
+    fn name(&mut self) -> String {
+        self.count += 1;
+        format!("{}_{}", self.prefix, self.count)
+    }
+
+    fn rule(&mut self, body: &str) -> String {
+        let name = self.name();
+        self.rules.push_str(&format!("{name}: {body}\n"));
+        name
+    }
+
+    fn any_of(&mut self, all: &[Value]) -> Result<String> {
+        let each: Result<Vec<_>> = all.iter().map(|s| self.value(s)).collect();
+        Ok(format!("({})", each?.join(" | ")))
+    }
+
+    /// 値の規則か、その名前。
+    fn value(&mut self, schema: &Value) -> Result<String> {
+        let any = || Ok("gemma_any".to_owned());
+        let Value::Object(m) = schema else {
+            return any();
+        };
+        if let Some(r) = m.get("$ref").and_then(Value::as_str) {
+            if let Some((_, name)) = self.known.iter().find(|k| k.0 == r) {
+                return Ok(name.clone());
+            }
+            let to = r.strip_prefix('#');
+            let to = to.and_then(|p| self.function.parameters.pointer(p));
+            let Some(to) = to.cloned() else {
+                return self.function.bad(&tr!(
+                    "reference {r} cannot be found",
+                    "参照 {r} が見つかりません"
+                ));
+            };
+            let name = self.name();
+            self.known.push((r.to_owned(), name.clone()));
+            let body = self.value(&to)?;
+            self.rules.push_str(&format!("{name}: {body}\n"));
+            return Ok(name);
+        }
+        if let Some(c) = m.get("const") {
+            return Ok(quoted(&gemma_text(c)));
+        }
+        if let Some(Value::Array(a)) = m.get("enum").filter(|e| **e != json!([])) {
+            let all: Vec<_> = a.iter().map(|v| quoted(&gemma_text(v))).collect();
+            return Ok(format!("({})", all.join(" | ")));
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(Value::Array(a)) = m.get(key).filter(|e| **e != json!([])) {
+                return self.any_of(a);
+            }
+        }
+        if let Some([one]) = m.get("allOf").and_then(Value::as_array).map(Vec::as_slice) {
+            return self.value(one);
+        }
+        let of = |t: &str| m.get("type").and_then(Value::as_str) == Some(t);
+        match m.get("type") {
+            Some(Value::Array(a)) if !a.is_empty() => {
+                let each = a.iter().map(|t| {
+                    let mut m = m.clone();
+                    m.insert("type".into(), t.clone());
+                    Value::from(m)
+                });
+                self.any_of(&each.collect::<Vec<_>>())
+            }
+            _ if of("string") => Ok("gemma_str".into()),
+            _ if ["integer", "number", "boolean", "null"].into_iter().any(of) => {
+                let body = self::schema(schema, None)?;
+                Ok(self.rule(&body))
+            }
+            _ if of("array") => {
+                let one = self.value(m.get("items").unwrap_or(&Value::Null))?;
+                Ok(self.rule(&format!("\"[\" ({one} (\",\" {one})*)? \"]\"")))
+            }
+            _ if of("object") || m.contains_key("properties") => self.object(m, true),
+            _ => any(),
+        }
+    }
+
+    /// 決まったキーを、どの順でも、1 度ずつ。`free` なら、キーの定義がないときは何を書いてもよい。
+    fn object(&mut self, m: &Map<String, Value>, free: bool) -> Result<String> {
+        let bad = |m: &str| self.function.bad(m);
+        let empty = Map::new();
+        let props = m.get("properties").and_then(Value::as_object);
+        let props = props.unwrap_or(&empty);
+        let must = m.get("required").and_then(Value::as_array);
+        let must: Vec<&str> = must
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if props.len() > 64 {
+            return bad(pick("more than 64 arguments", "引数が 64 個を超えています"));
+        }
+        if let Some(m) = must.iter().find(|m| !props.contains_key(**m)) {
+            return bad(&tr!(
+                "the required argument {m} is not in properties",
+                "必須の引数 {m} が properties にありません"
+            ));
+        }
+        // キーは引用符で囲まないので、区切りの記号を含むと読み取れない
+        let odd = |c: char| c.is_whitespace() || ":,<>[]{}\"".contains(c);
+        if let Some(p) = props.keys().find(|p| p.is_empty() || p.contains(odd)) {
+            return bad(&tr!(
+                "the argument name {p:?} contains characters this model cannot use",
+                "引数の名前 {p:?} には、このモデルでは使えない文字があります"
+            ));
+        }
+        if props.is_empty() {
+            return match m.get("additionalProperties") {
+                Some(v) if free && *v != Value::Bool(false) => {
+                    let v = self.value(v)?;
+                    let one = format!("gemma_key \":\" {v}");
+                    Ok(self.rule(&format!("\"{{\" ({one} (\",\" {one})*)? \"}}\"")))
+                }
+                None if free => Ok("gemma_map".into()),
+                _ => Ok("\"{}\"".into()),
+            };
+        }
+        let mut each = Vec::new();
+        for (k, s) in props {
+            let v = self.value(s)?;
+            each.push(format!("{} {v}", quoted(&format!("{k}:"))));
+        }
+        let rest = self.name();
+        let done = must
+            .iter()
+            .filter_map(|m| props.keys().position(|k| k == m))
+            .map(|k| format!("bit_set({k})"))
+            .reduce(|a, b| format!("and({a}, {b})"));
+        let done = done.map_or(String::new(), |d| format!(" %if {d}"));
+        let mut rule = format!("{rest}::_: \"}}\"{done}");
+        for (k, e) in each.iter().enumerate() {
+            rule += &format!("\n  | \",\" {e} {rest}::set_bit({k}) %if bit_clear({k})");
+        }
+        self.rules.push_str(&(rule + "\n"));
+        let mut first: Vec<_> = each
+            .iter()
+            .enumerate()
+            .map(|(k, e)| format!("{e} {rest}::{:#x}", 1u64 << k))
+            .collect();
+        if must.is_empty() {
+            first.push("\"}\"".into());
+        }
+        Ok(self.rule(&format!("\"{{\" ({})", first.join(" | "))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calls::{MISTRAL, QWEN, QWEN3};
+    use crate::calls::{GEMMA, MISTRAL, QWEN, QWEN3};
     use crate::tokenizer::tests::tiny;
 
     /// 1 バイト = 1 トークンの語彙に、応答の区切りを加えたもの。
@@ -683,6 +912,7 @@ mod tests {
         let open = Rules {
             format: Format::JsonSchema(person()),
             style: Style::Think {
+                marks: &THINK,
                 open: true,
                 done: false,
                 calls: None,
@@ -690,7 +920,8 @@ mod tests {
             ..Rules::default()
         };
         let ok = "{\"name\": \"a\", \"age\": 3}";
-        check(&s, &open, &format!("a <think> {ok}\n</think>\n\n{ok}")).unwrap();
+        // 語彙は 1 バイト = 1 トークンなので、日本語の 1 文字は 3 つに分かれる
+        check(&s, &open, &format!("考え <think> {ok}\n</think>\n\n{ok}")).unwrap();
         assert_eq!(check(&s, &open, &format!("a</think>{ok}{ok}")), Err(25));
         assert_eq!(check(&s, &open, "ab<|x|>"), Err(1));
         assert_eq!(check(&s, &open, "a"), Err(1));
@@ -747,6 +978,7 @@ mod tests {
             ..Rules::default()
         };
         let closed = rules(Style::Think {
+            marks: &THINK,
             open: false,
             done: false,
             calls: None,
@@ -756,6 +988,7 @@ mod tests {
         check(&s, &closed, ok).unwrap();
         assert!(check(&s, &closed, "<think>\n</think>\n\nはい").is_err());
         let open = rules(Style::Think {
+            marks: &THINK,
             open: true,
             done: false,
             calls: None,
@@ -763,6 +996,7 @@ mod tests {
         check(&s, &open, &format!("{think}{ok}")).unwrap();
         assert!(check(&s, &open, ok).is_err());
         let done = rules(Style::Think {
+            marks: &THINK,
             open: false,
             done: true,
             calls: None,
@@ -891,6 +1125,7 @@ mod tests {
         let s = setup();
         let rules = |choice, parallel| Rules {
             style: Style::Think {
+                marks: &THINK,
                 open: true,
                 done: false,
                 calls: Some(Syntax::Tags(&QWEN)),
@@ -1016,6 +1251,80 @@ mod tests {
         assert!(check(&s, &r, "[TOOL_CALLS]now[CALL_ID]abc[ARGS]{}").is_err());
         // 制御トークンのない語彙では使えない
         assert!(matches!(setup().1.compile(&r), Err(Error::Unsupported(_))));
+    }
+
+    /// Gemma の書き方でも、定義に合う呼び出しだけを書かせる。
+    #[test]
+    fn calls_can_be_written_in_the_way_of_gemma() {
+        let mut spec = tiny();
+        for t in [
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            QUOTE,
+        ] {
+            spec.tokens.push(t.into());
+            spec.types.push(4);
+        }
+        let t = Tokenizer::new(&spec).unwrap();
+        let s = (t.clone(), Grammars::new(&t, 320).unwrap());
+        let mut r = tools(Choice::Auto, true);
+        r.functions.push(Function {
+            name: "tree".into(),
+            parameters: json!({"$defs": {"t": {"type": "object", "required": ["v"], "properties": {
+                "v": {"type": ["integer", "null"]}, "next": {"$ref": "#/$defs/t"}}}},
+                "properties": {"root": {"$ref": "#/$defs/t"}, "free": {}, "map": {"type": "object"}}}),
+        });
+        let call = |s: &str| {
+            let s = s.replace('\'', QUOTE);
+            format!("<|tool_call>call:{s}<tool_call|>")
+        };
+        let good = [
+            "now{}",
+            "get_weather{city:'}\" 東京'}",
+            "get_weather{unit:'f',days:3,city:'x',tags:['a','b']}",
+            "get_weather{city:'x',tags:[]}",
+            "tree{}",
+            "tree{root:{v:1,next:{next:{v:null},v:-2}}}",
+            "tree{map:{a:1,b:{c:['d',true]}},free:[{},'x',2.5e3]}",
+        ];
+        let bad = [
+            "missing{}",
+            "now{city:'x'}",
+            "get_weather{}",
+            "get_weather{city:3}",
+            "get_weather{city:'x',city:'y'}",
+            "get_weather{city:'x',days:0}",
+            "get_weather{city:'x',unit:'k'}",
+            "get_weather{city:'x',}",
+            "tree{root:{next:{v:1}}}",
+        ];
+        let marks = &CHANNEL;
+        for (open, done, before) in [
+            (false, true, ""),
+            (false, false, "<|channel>thought\n考え\n<channel|>"),
+            (true, false, "考え\n<channel|>"),
+        ] {
+            let calls = Some(Syntax::Json(&GEMMA));
+            r.style = Style::Think {
+                marks,
+                open,
+                done,
+                calls,
+            };
+            for t in good.map(call) {
+                for t in [format!("{before}{t}"), format!("{before}調べます。{t}{t}")] {
+                    check(&s, &r, &t).unwrap_or_else(|i| panic!("{i}: {t}"));
+                }
+            }
+            check(&s, &r, &format!("{before}はい {{}}")).unwrap();
+            for t in bad.map(call) {
+                assert!(check(&s, &r, &format!("{before}{t}")).is_err(), "{t}");
+            }
+        }
+        r.functions[0].parameters = json!({"properties": {"a:b": {}}});
+        assert!(matches!(s.1.compile(&r), Err(Error::Invalid(_))));
     }
 
     #[test]

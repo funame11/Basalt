@@ -150,12 +150,12 @@ TEST(Activation, CpuAndGpuMatchTheReference) {
       for (int i = 0; i < n; ++i) p[t][i] = ref::swiglu(g[t][i], u[t][i]);
     const auto want = interleave(p), gi = interleave(g), ui = interleave(u);
     ref::Vec cpu(want.size());
-    cpu_swiglu(want.size(), gi.data(), ui.data(), cpu.data());
+    cpu_activate(want.size(), gi.data(), ui.data(), cpu.data(), false);
     EXPECT_TRUE(same(cpu.data(), want.data(), want.size())) << "CPU T=" << T;
     const auto in = gpu().share<float>(want.size() * 2), out = gpu().share<float>(want.size());
     std::copy(gi.begin(), gi.end(), in.host);
     std::copy(ui.begin(), ui.end(), in.host + gi.size());
-    gpu().swiglu(in.dev, out.dev, n, T);
+    gpu().activate(in.dev, out.dev, n, T, false);
 
     const Input x(p);
     const auto q = gpu().share<int8_t>(n * T);
@@ -174,6 +174,25 @@ TEST(Activation, CpuAndGpuMatchTheReference) {
     cpu_quantize(1, n / GROUP, T, want.data(), {q.host, sum.host, scale.host});
     check("CPU");
   }
+}
+
+// GELU は、CPU と GPU がビット単位で一致し、定義どおりの式とも単精度の範囲で合う。
+TEST(Activation, GeluMatchesItsDefinitionAndIsTheSameOnBothSides) {
+  const int n = 1 << 14;
+  const auto in = gpu().share<float>(2 * n), out = gpu().share<float>(n);
+  for (int i = 0; i < n; ++i) in.host[i] = float(i - n / 2) / (n / 2) * 12, in.host[n + i] = 1;
+  in.host[0] = -1e20f, in.host[1] = 1e20f, in.host[2] = -500, in.host[3] = 500, in.host[4] = 1e-41f;
+  ref::Vec cpu(n);
+  cpu_activate(n, in.host, in.host + n, cpu.data(), true);
+  gpu().activate(in.dev, out.dev, n, 1, true);
+  gpu().sync();
+  EXPECT_TRUE(same(out.host, cpu.data(), n));
+  double worst = 0;
+  for (int i = 0; i < n; ++i) {
+    const double x = in.host[i], d = std::fabs(cpu[size_t(i)] - ref::gelu(x));
+    worst = std::max(worst, d / std::max(std::fabs(x), 1e-6));
+  }
+  EXPECT_LT(worst, 3e-7);
 }
 
 TEST(Embedding, RowIsDecodedAndNormalized) {

@@ -1,6 +1,6 @@
 """GGUF を 1 つ渡すと、同じ GGUF を使う llama.cpp と比べ、判定と、QUALITY.md に載せる表を出す。
 
-  uv run --no-project --python 3.12 --with numpy tools/quality/check.py <モデル.gguf> [--draft ドラフター.gguf] [--like 同じモデルの Q4_K_M.gguf] [--keep]
+  uv run --no-project --python 3.12 --with numpy tools/quality/check.py <モデル.gguf> [--draft ドラフター.gguf] [--like 同じモデルの Q4_K_M.gguf] [--chat] [--stride 4] [--keep]
 
 順に、文字の分割、モデル自身の答え、位置ごとの確率を確かめる。すべて合格したら終了コード 0。
 27B で約 10 分かかり、ほとんどは llama.cpp の CPU 版。途中の結果は bench/raw/check/<モデル>/ に残し、
@@ -86,6 +86,8 @@ def main():
     ap.add_argument("model", type=Path)
     ap.add_argument("--draft", type=Path)
     ap.add_argument("--like", type=Path, help="許容差を決めるための、同じモデルの Q4_K_M。Q4_0 や NVFP4 など、32 個か 64 個ごとの形式で使う")
+    ap.add_argument("--chat", action="store_true", help="文章を、会話の書式で書いたモデルの答えとして渡す。生の文章では、基準の llama.cpp も答えが定まらないモデルで使う")
+    ap.add_argument("--stride", type=int, default=STRIDE, help="何トークンごとに比べるか。1 なら全部の位置を比べる(ロジットは約 4 倍の大きさになる)")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     a.model = a.model.resolve()
@@ -100,19 +102,19 @@ def main():
     path = prepare(a.model, a.draft)
     at = a.model.stat()
     key = hashlib.sha256(f"{a.model}{at.st_size}{at.st_mtime_ns}".encode()).hexdigest()[:8]
-    work = bench.RAW / "check" / f"{a.model.stem}-{key}"
+    work = bench.RAW / "check" / f"{a.model.stem}-{key}{'-chat' if a.chat else ''}{f'-{a.stride}' if a.stride != STRIDE else ''}"
     work.mkdir(parents=True, exist_ok=True)
     inputs = work / "inputs.txt"
     if not inputs.exists():
         texts = [f"{HERE / 'texts' / n}={most}" for n, most in TEXTS]
         part = work / "inputs.partial"
-        run([EXAMPLES / "inputs.exe", path, part, ROOT / "bench" / "prompts.json", QUESTIONS, ANSWER, *texts], work / "inputs.log")
+        run([EXAMPLES / "inputs.exe", *(["--chat"] if a.chat else []), path, part, ROOT / "bench" / "prompts.json", QUESTIONS, ANSWER, *texts], work / "inputs.log")
         part.replace(inputs)
     print((work / "inputs.log").read_text(encoding="utf-8").strip().replace("\n", "、"))
 
     print("\n3/4 ロジット")
-    env = {**os.environ, "STRIDE": str(STRIDE), "PATH": f"{bench.LLAMA / 'bin'};{os.environ['PATH']}"}
-    os.environ["STRIDE"] = str(STRIDE)
+    env = {**os.environ, "STRIDE": str(a.stride), "PATH": f"{bench.LLAMA / 'bin'};{os.environ['PATH']}"}
+    os.environ["STRIDE"] = str(a.stride)
     llama = lambda kind, model=a.model, name=None: [PROBE, bench.LLAMA / "bin", model, inputs, work / f"{name or kind}.partial", kind]
     tools = [("densil", [EXAMPLES / "logits.exe", path, inputs, work / "densil.partial"]), ("cuda", llama("cuda")), ("cpu", llama("cpu"))]
     if a.like:

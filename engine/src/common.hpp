@@ -21,6 +21,8 @@ struct Error {
 
 // HEAD_DIM はドラフターと線形 Attention のヘッドの次元。本体の Attention は 128 か 256
 constexpr int GROUP = 256, HEAD_DIM = 128, KV_BLOCK = DENSIL_KV_BLOCK, MAX_BATCH = 64;
+// GELU(tanh による近似)の 2z = √(8 / π) * (x + 0.044715 x³) の係数
+constexpr float GELU_LINEAR = 1.5957691216f, GELU_CUBIC = 0.071354816272f;
 constexpr size_t PAGE = 4096;
 constexpr size_t pages(size_t n) { return (n + PAGE - 1) / PAGE * PAGE; }
 

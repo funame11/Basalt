@@ -106,7 +106,8 @@ impl Work {
     pub fn attention(i: &Index, l: u32) -> Self {
         let m = &i.model;
         let linear = m.linear.filter(|_| m.layers[l as usize].linear);
-        let inner = linear.map_or(3 * m.q_dim() + 2 * m.kv_dim(), |c| 3 * c.width());
+        let (q, kv) = m.widths(Some(l));
+        let inner = linear.map_or(3 * q + 2 * kv, |c| 3 * c.width());
         let mut w = Self {
             weights: Vec::new(),
             elements: f64::from(3 * m.d_model + inner),
@@ -187,7 +188,7 @@ impl Speeds {
         let c = &d.config;
         let (t, out) = match c.kind {
             Drafter::Dflash2 => (c.block, c.block - 1),
-            Drafter::Mtp => (1, 1),
+            Drafter::Mtp | Drafter::Assistant => (1, 1),
         };
         let mut w = Work {
             elements: f64::from(c.n_layer * 3 * (2 * c.d_model + c.d_ff)),
@@ -197,7 +198,12 @@ impl Speeds {
         w.add(d.tensors.iter().filter(|t| !table(t)));
         let p = self.at(t);
         let layers = f64::from(c.n_layer) * p.layer_s;
-        self.step_s + p.gpu_s(&w) + layers + self.at(out).gpu_s(&Work::head(i))
+        // 自分の出力ヘッドを持つものは、重みの中にもう入っている
+        let head = match c.kind {
+            Drafter::Assistant => 0.0,
+            _ => self.at(out).gpu_s(&Work::head(i)),
+        };
+        self.step_s + p.gpu_s(&w) + layers + head
     }
 
     /// このモデルの、T ごとの係数。`ram` は、RAM 側で計算するときの FFN の全層の大きさ。

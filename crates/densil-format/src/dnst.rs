@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub const MAGIC: [u8; 8] = *b"DNSLDNST";
 /// 書く版。1 も読める。
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// 先頭のヘッダーの大きさで、データを置く境界でもある。
 pub const ALIGN: u64 = 4096;
 const FIXED: usize = 72;
@@ -92,7 +92,7 @@ impl Draft {
                 .ok_or_else(|| {
                     Error::unsupported(tr!("drafter tensor {}", "ドラフターのテンソル {}", t.name))
                 })?;
-            let (rows, cols) = self.config.shape(role.0);
+            let (rows, cols) = self.config.shape(role.0, role.1, c.d_model);
             // 行の途中で形式が変わる行列は、続きの行を別の項目で持つ
             let next = seen.entry(role).or_insert(0);
             let fits = t.first_row == *next && t.rows <= rows - *next && t.cols == cols;
@@ -109,7 +109,9 @@ impl Draft {
         let own = DraftKind::ALL.map(|k| k.0).into_iter();
         let own = own.filter(|k| k.is_in(self.config.kind));
         let need: usize = own.map(|k| if k.per_layer() { layers } else { 1 }).sum();
-        let whole = |(&(k, _), &n): (&(DraftKind, _), &u32)| n == self.config.shape(k).0;
+        let whole = |(&(k, l), &n): (&(DraftKind, Option<u32>), &u32)| {
+            n == self.config.shape(k, l, c.d_model).0
+        };
         if seen.len() != need || !seen.iter().all(whole) {
             return Err(Error::format(pick(
                 "the drafter is missing tensors",
@@ -179,7 +181,7 @@ impl Index {
             let layers = layers.map(|l| kind.per_layer().then_some(l));
             for layer in layers.filter(|&l| self.model.has(kind, l)) {
                 let name = TensorRole { kind, layer }.name();
-                let (rows, cols) = self.model.shape(kind);
+                let (rows, cols) = self.model.shape(kind, layer);
                 let mut next = 0u32;
                 let fits = self.pieces(kind, layer).all(|t| {
                     let ok = t.first_row == next && t.cols == cols && t.rows <= rows - next;

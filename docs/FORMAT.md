@@ -19,7 +19,7 @@ All numbers are little-endian. Every section starts on a 4,096-byte boundary, an
 | Offset | Type | Contents |
 |---|---|---|
 | 0 | 8 bytes | `DNSLDNST` |
-| 8 | u32 | Version: 2 |
+| 8 | u32 | Version: 4 |
 | 12 | u32 | Header size: 4096 |
 | 16 | u64 | Size of the whole file |
 | 24 | u64 | Offset of the index |
@@ -27,7 +27,7 @@ All numbers are little-endian. Every section starts on a 4,096-byte boundary, an
 | 40 | 32 bytes | BLAKE3 of the index |
 | 72 | 32 bytes | BLAKE3 of bytes 0–71 |
 
-Versions 1 to 3 are read. An incompatible change increments the version. Version 2 added `first_row`, `from` and `source` to the index. Version 3 added `model.factors` and new entries in `model.structure`.
+Versions 1 to 4 are read. An incompatible change increments the version. Version 2 added `first_row`, `from` and `source` to the index. Version 3 added `model.factors` and new entries in `model.structure`. Version 4 added `model.layers[].scale`, `model.global`, more entries in `model.structure`, and `kind`, `layers` and `global_head_dim` for the drafter of Gemma 4.
 
 ### Index
 
@@ -36,11 +36,11 @@ Versions 1 to 3 are read. An incompatible change increments the version. Version
 | `name`, `model`, `sampling` | Model name, structure (`densil_core::ModelConfig`), and recommended sampling settings |
 | `tensors` | Tensors of the main model: name, format, `first_row`, rows, columns, `factor`, offset, size, BLAKE3, `from`. `factor` multiplies the result of the matrix product; without it, the factor is 1 |
 | `tokenizer` | Offset, size and BLAKE3 of the tokenizer definition (JSON) |
-| `draft` | The separate drafter (DFlash-2): its configuration and list of tensors. `null` if there is none |
+| `draft` | The separate drafter (DFlash-2, or the MTP file of Gemma 4): its configuration and list of tensors. `null` if there is none |
 | `mtp` | The MTP layer that comes with the model, in the same form as `draft`. Left out if there is none |
 | `source` | Path and size of the original GGUF, if some tensors are read from it |
 
-`model.structure` describes how a model family computes. Older files without it are read as Muse Glimmer. `model.layers[].linear` marks linear attention layers, whose dimensions are in `model.linear`. `model.rope_factors` comes from `rope_freqs.weight` in the GGUF. If the GGUF has no output head, `token_embd` is also stored as `output`.
+`model.structure` describes how a model family computes. Older files without it are read as Muse Glimmer. `model.layers[].linear` marks linear attention layers, whose dimensions are in `model.linear`. `model.global` holds the number of KV heads and the head size of global layers when they differ from local layers. `model.layers[].scale` comes from `layer_output_scale.weight` in the GGUF. `model.rope_factors` comes from `rope_freqs.weight` in the GGUF. If the GGUF has no output head, `token_embd` is also stored as `output`.
 
 Tensor names are the same as in GGUF. A vector is treated as a matrix with one row.
 
@@ -83,6 +83,8 @@ The minimum is stored as the product `min_base × min_mul` because it needs up t
 
 - **`densil launch <model.gguf>` does not copy the weights.** Tensors used as they are point into the GGUF through `from`. Only the tensors that change format and the drafter are written to this file. Nothing moves to `int4_group`.
 - `attn_q` in Qwen3.5–3.8 holds Q and the gate side by side for each head, so it is split into `attn_q` and `attn_gate`. `post_attention_norm` in the GGUF is the normalization before the FFN, so it is stored as `ffn_norm`.
+- In Gemma 4, some files leave out V in global layers because it is the same matrix as K. In that case `attn_v` points to the data of `attn_k`.
+- The MTP file of Gemma 4 is stored in `draft` in its original formats. `nextn.pre_projection` becomes `nextn.eh_proj`, and its `token_embd` becomes `output`. `rope_freqs` must be the same as in the main model.
 - If a Qwen3.5–3.8 GGUF includes an MTP layer, it is stored in `mtp` without changing its formats.
 - Image input is not stored.
 

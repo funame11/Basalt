@@ -204,7 +204,8 @@ impl Forecast {
             sources.push(Source::Small(s));
         }
         // 使えないドラフターは外して、投機なしで続ける
-        let wanted = |d: &&Draft| o.draft && o.drafter.is_none_or(|k| k == d.config.kind);
+        let wanted =
+            |d: &&Draft| o.draft && o.drafter.is_none_or(|k| k.chain() == d.config.kind.chain());
         for d in index.drafters().filter(wanted) {
             match d.check(model) {
                 Ok(()) => sources.push(Source::Drafter(d)),

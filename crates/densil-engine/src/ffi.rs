@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -14,6 +14,8 @@ pub const MODEL_HALF_ROPE: u32 = 16;
 pub const MODEL_NO_PRE_NORM: u32 = 32;
 pub const MODEL_WIDE_QK_NORM: u32 = 64;
 pub const MODEL_GLOBAL_SCALING: u32 = 128;
+pub const MODEL_V_NORM: u32 = 256;
+pub const MODEL_GELU: u32 = 512;
 
 pub const STEP_LOGITS: u32 = 1;
 
@@ -36,6 +38,8 @@ pub struct Layer {
     pub rope_theta: f32,
     /// 1 なら線形 Attention。
     pub linear: u32,
+    /// 層の最後に掛ける値。
+    pub out_scale: f32,
 }
 
 #[repr(C)]
@@ -58,7 +62,9 @@ pub struct DraftConfig {
     pub targets: *const u32,
     /// `Drafter` と同じ。
     pub kind: u32,
-    pub reserved: u32,
+    /// ここから先は、本体の KV を読むドラフターだけが使う。
+    pub d_model: u32,
+    pub layers: *const Layer,
 }
 
 #[repr(C)]
@@ -111,6 +117,9 @@ pub struct Config {
     pub rope_scale: f32,
     pub temp_beta: f32,
     pub temp_origin: f32,
+    /// グローバル層だけの寸法。0 なら `n_kv_head` と `head_dim` と同じ。
+    pub global_kv_heads: u32,
+    pub global_head_dim: u32,
 }
 
 #[repr(C)]

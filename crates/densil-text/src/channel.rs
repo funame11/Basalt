@@ -2,9 +2,9 @@
 //!
 //! Muse Glimmer は `assistant to=self<|message|>…<|eom|><|start|>assistant to=user<|message|>…<|eot|>`
 //! のように、1 回の応答に複数のメッセージを並べる。ほかのモデルは `<think>…</think>` の後に本文を書き、
-//! ツールの呼び出しは、その本文の最後に `<tool_call>…</tool_call>` で並べる。
+//! ツールの呼び出しは、その本文の最後に `<tool_call>…</tool_call>` で並べる。Gemma 4 は同じ並びで、記号だけが違う。
 
-use crate::calls::{Json, MISTRAL, MUSE, Object, QWEN, QWEN3, Syntax, partial};
+use crate::calls::{GEMMA, Json, MISTRAL, MUSE, Object, QWEN, QWEN3, Syntax, partial};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,15 +23,37 @@ pub enum Piece {
     Text(String),
 }
 
+/// 推論を囲む記号。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Marks {
+    pub(crate) open: &'static str,
+    /// `open` に続けて必ず書く見出し。
+    pub(crate) title: &'static str,
+    pub(crate) end: &'static str,
+}
+
+pub static THINK: Marks = Marks {
+    open: "<think>",
+    title: "",
+    end: "</think>",
+};
+
+pub static CHANNEL: Marks = Marks {
+    open: "<|channel>",
+    title: "thought\n",
+    end: "<channel|>",
+};
+
 /// 応答の書き方。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Style {
     /// Muse Glimmer の、宛先の付いた複数のメッセージ。
     #[default]
     Messages,
-    /// `<think>…</think>` の推論と、それに続く本文。`open` なら、推論の中から始まる。`done` なら、
+    /// `marks` で囲んだ推論と、それに続く本文。`open` なら、推論の中から始まる。`done` なら、
     /// 推論は入力の中で終わっている。`calls` があれば、本文に続けてツールを呼び出せる。
     Think {
+        marks: &'static Marks,
         open: bool,
         done: bool,
         calls: Option<Syntax>,
@@ -55,14 +77,20 @@ impl Style {
             {
                 Some(Syntax::Json(&MISTRAL))
             }
+            _ if t.id(GEMMA.mark).is_some() && prompt.contains("<|tool>declaration:") => {
+                Some(Syntax::Json(&GEMMA))
+            }
             _ => None,
         };
+        let known = |m: &&Marks| t.id(m.open).is_some() && t.id(m.end).is_some();
         if t.id("<|message|>").is_some() {
             Self::Messages
-        } else if t.id(THINK).is_some() {
+        } else if let Some(marks) = [&THINK, &CHANNEL].into_iter().find(known) {
+            let (end, open) = (prompt.trim_end(), format!("{}{}", marks.open, marks.title));
             Self::Think {
-                open: prompt.trim_end().ends_with(THINK),
-                done: prompt.trim_end().ends_with(END_THINK),
+                marks,
+                open: end.ends_with(open.trim_end()),
+                done: end.ends_with(marks.end),
                 calls,
             }
         } else {
@@ -77,10 +105,15 @@ impl Style {
             Self::Think { calls, .. } | Self::Plain { calls } => calls,
         }
     }
+
+    pub(crate) fn marks(self) -> &'static Marks {
+        match self {
+            Self::Think { marks, .. } => marks,
+            _ => &THINK,
+        }
+    }
 }
 
-pub(crate) const THINK: &str = "<think>";
-pub(crate) const END_THINK: &str = "</think>";
 pub(crate) const CALL: &str = "<tool_call>";
 const END_CALL: &str = "</tool_call>";
 
@@ -107,6 +140,8 @@ pub struct Channels {
     header: Option<String>,
     /// `Messages` 以外での、いまの宛先。始まる前は `None`。
     now: Option<Channel>,
+    /// 推論の見出しのうち、まだ届いていない部分。
+    title: &'static str,
     /// 区切りの直後の改行を捨てる。
     trim: bool,
     /// 本文に続く呼び出しを探すための、位置と、まだ返していない文字列。
@@ -136,6 +171,7 @@ impl Channels {
             // テンプレートは `<|start|>assistant` で終わるので、見出しの途中から始まる
             header: Some(String::new()),
             now: None,
+            title: "",
             trim: matches!(style, Style::Think { open: true, .. }),
             at: At::Answer,
             held: String::new(),
@@ -174,11 +210,15 @@ impl Channels {
         } else {
             Channel::Answer
         };
+        let marks = self.style.marks();
         let to = match (text, &self.now) {
             ("", _) => return Vec::new(),
-            (THINK, None) if !matches!(self.style, Style::Plain { .. }) => Some(Channel::Reasoning),
-            (END_THINK, Some(Channel::Reasoning)) => Some(Channel::Answer),
-            (END_THINK, None) if open => Some(Channel::Answer),
+            (t, None) if t == marks.open && !matches!(self.style, Style::Plain { .. }) => {
+                self.title = marks.title;
+                Some(Channel::Reasoning)
+            }
+            (t, Some(Channel::Reasoning)) if t == marks.end => Some(Channel::Answer),
+            (t, None) if t == marks.end && open => Some(Channel::Answer),
             _ => None,
         };
         if let Some(c) = to {
@@ -191,10 +231,18 @@ impl Channels {
             self.now = Some(first.clone());
             out.push(Piece::Start(first));
         }
-        let t = match self.trim {
-            true => text.trim_start_matches('\n'),
-            false => text,
-        };
+        let mut t = text;
+        if !self.title.is_empty() && self.now == Some(Channel::Reasoning) {
+            if let Some(rest) = self.title.strip_prefix(t) {
+                self.title = rest;
+                return out;
+            }
+            t = t.strip_prefix(self.title).unwrap_or(t);
+            self.title = "";
+        }
+        if self.trim {
+            t = t.trim_start_matches('\n');
+        }
         if !t.is_empty() {
             self.trim = false;
             match self.style.syntax() {
@@ -242,9 +290,9 @@ impl Channels {
                     // 名前には使えない文字なので、番号が続いていても、その手前で切れる
                     let name = held[..n].strip_prefix(j.open).unwrap_or(&held[..n]);
                     let name = name.split('[').next().unwrap_or_default().to_owned();
-                    held.drain(..n + j.named.len());
+                    held.drain(..if j.gemma { n } else { n + j.named.len() });
                     out.push(Piece::Start(Channel::Tool(name)));
-                    self.object = Object::default();
+                    self.object = Object::new(j.gemma);
                     At::Value
                 }
                 At::Value if json.is_some() => {
@@ -377,6 +425,7 @@ mod tests {
             t("\n\n"),
         ];
         let closed = Style::Think {
+            marks: &THINK,
             open: false,
             done: false,
             calls: None,
@@ -384,6 +433,7 @@ mod tests {
         let rest = ["\n", "考え", "\n", "</think>", "\n\n", "はい", "\n\n"];
         assert_eq!(run(closed, &[&["<think>"], &rest[..]].concat()), all);
         let open = Style::Think {
+            marks: &THINK,
             open: true,
             done: false,
             calls: None,
@@ -399,6 +449,7 @@ mod tests {
     #[test]
     fn separates_calls_from_the_answer() {
         let style = Style::Think {
+            marks: &THINK,
             open: true,
             done: false,
             calls: Some(Syntax::Tags(&QWEN)),
@@ -467,6 +518,44 @@ mod tests {
                 ];
                 assert_eq!(got, want, "{size} 文字ずつ");
             }
+        }
+    }
+
+    /// Gemma 4 の応答。推論の見出しは、返す文字列に入れない。
+    #[test]
+    fn separates_the_channels_of_gemma() {
+        let style = Style::Think {
+            marks: &CHANNEL,
+            open: false,
+            done: false,
+            calls: Some(Syntax::Json(&GEMMA)),
+        };
+        let (one, two) = ("{a:<|\"|>}<tool_call|>\"<|\"|>,b:[{}]}", "{}");
+        let rest = format!(
+            "調べます<|tool_call>call:f{one}<tool_call|><|tool_call>call:g{two}<tool_call|>"
+        );
+        let chars: Vec<char> = rest.chars().collect();
+        for size in [1, 2, 3, 7, 50, 1000] {
+            let mut c = Channels::new(style);
+            let start = ["<|channel>", "thought", "\n", "考え", "<channel|>"];
+            let parts = chars.chunks(size).map(|p| p.iter().collect::<String>());
+            let mut got: Vec<(Channel, String)> = Vec::new();
+            for part in start.map(String::from).into_iter().chain(parts) {
+                for p in c.push(&part) {
+                    match p {
+                        Piece::Start(c) => got.push((c, String::new())),
+                        Piece::Text(t) => got.last_mut().unwrap().1.push_str(&t),
+                    }
+                }
+            }
+            let tool = |s: &str| Channel::Tool(s.into());
+            let want = [
+                (Channel::Reasoning, "考え"),
+                (Channel::Answer, "調べます"),
+                (tool("f"), one),
+                (tool("g"), two),
+            ];
+            assert_eq!(got, want.map(|(c, t)| (c, t.to_owned())), "{size} 文字ずつ");
         }
     }
 }

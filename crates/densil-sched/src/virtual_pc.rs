@@ -93,7 +93,7 @@ fn draft(i: &Index, config: DraftConfig) -> Draft {
     for (k, stem) in own {
         let layers = if k.per_layer() { config.n_layer } else { 1 };
         for l in 0..layers {
-            let (rows, cols) = config.shape(k);
+            let (rows, cols) = config.shape(k, Some(l), i.model.d_model);
             let encoding = match k.is_matrix() {
                 true => Encoding::Q4K,
                 false => Encoding::F32,
@@ -154,6 +154,7 @@ fn model(d: u32, ff: u32, layers: u32, formats: &[Encoding]) -> Index {
         rope_theta: 1e6,
         norm_eps: 1e-6,
         target_layers: vec![layers / 4, layers / 2, layers - 2],
+        ..DraftConfig::default()
     };
     i.draft = Some(draft(&i, config));
     i

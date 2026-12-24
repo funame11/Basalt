@@ -1,7 +1,7 @@
 //! BPE トークナイザ。分割規則は llama.cpp a902b6a89 の `llama-vocab.cpp` に合わせる。
 
 use densil_core::{Error, Result, tr};
-use densil_format::tokenizer::{LLAMA3, TEKKEN, TokenizerSpec};
+use densil_format::tokenizer::{GEMMA4, LLAMA3, TEKKEN, TokenizerSpec};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -50,6 +50,8 @@ fn pre_tokenizer(name: &str) -> Result<(String, bool)> {
         )),
         "inkling2" => Ok((cased(SHORT, r"\p{N}{1,3}"), true)),
         "gpt-4o" | "llama4" => Ok((cased(SHORT, r"\p{N}{1,3}"), false)),
+        // 改行の並びと、それ以外を分けるだけ
+        GEMMA4 => Ok((r"[^\n]+|\n+".into(), false)),
         n if TEKKEN.contains(&n) => Ok((cased("", r"\p{N}"), true)),
         n => Err(Error::unsupported(tr!("tokenizer splitting rules {n}", "トークナイザの分割規則 {n}"))),
     }
@@ -60,6 +62,14 @@ pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
     bos: Option<u32>,
     stops: Vec<u32>,
+    /// 語彙の 1 文字が 1 バイトではなく、そのままの文字を表す(Gemma 4)。
+    plain: bool,
+}
+
+/// `<0xE3>` のようなトークンが表すバイト。
+fn byte_token(t: &str) -> Option<u8> {
+    let hex = t.strip_prefix("<0x")?.strip_suffix('>')?;
+    u8::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 2)
 }
 
 fn bad(e: impl std::fmt::Display) -> Error {
@@ -88,6 +98,7 @@ impl Tokenizer {
             inner,
             bos: spec.bos,
             stops: spec.stops.clone(),
+            plain: spec.pre == GEMMA4,
         })
     }
 
@@ -143,6 +154,11 @@ impl Tokenizer {
         };
         let bytes = byte_values();
         for (token, id) in self.inner.get_vocab(false) {
+            if self.plain {
+                let text = || token.replace('▁', " ").into_bytes();
+                set(id, byte_token(&token).map_or_else(text, |b| vec![b]));
+                continue;
+            }
             // ByteLevel の語彙では、1 文字が 1 バイトを表す
             if let Some(b) = token.chars().map(|c| bytes.get(&c).copied()).collect() {
                 set(id, b);
@@ -233,6 +249,7 @@ fn byte_values() -> HashMap<char, u8> {
 
 /// GGUF の語彙から、`tokenizer.json`(1.0 形式)と同じ内容を作る。
 fn to_json(spec: &TokenizerSpec) -> Result<String> {
+    let plain = spec.pre == GEMMA4;
     let (pattern, ignore_merges) = pre_tokenizer(&spec.pre)?;
     let mut vocab = Map::with_capacity(spec.tokens.len());
     let mut added = Vec::new();
@@ -273,19 +290,28 @@ fn to_json(spec: &TokenizerSpec) -> Result<String> {
             merges.push(json!([a, b]));
         }
     }
-    let normalizer = spec.nfc.then(|| json!({"type": "NFC"}));
+    let replace = |from: &str, to: &str| json!({"type": "Replace", "pattern": {"String": from}, "content": to});
+    let normalizer = match plain {
+        true => Some(replace(" ", "▁")),
+        false => spec.nfc.then(|| json!({"type": "NFC"})),
+    };
+    let split = json!({"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false});
     let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false});
+    let (splits, decoder) = match plain {
+        true => (
+            vec![split],
+            json!({"type": "Sequence", "decoders": [replace("▁", " "), {"type": "ByteFallback"}, {"type": "Fuse"}]}),
+        ),
+        false => (vec![split, byte_level.clone()], byte_level),
+    };
     Ok(json!({
         "version": "1.0", "truncation": null, "padding": null,
         "added_tokens": added, "normalizer": normalizer,
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false},
-            byte_level,
-        ]},
-        "post_processor": null, "decoder": byte_level,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": splits},
+        "post_processor": null, "decoder": decoder,
         "model": {
             "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
-            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
+            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": plain,
             "ignore_merges": ignore_merges, "vocab": vocab, "merges": merges,
         },
     })
@@ -460,6 +486,36 @@ pub(crate) mod tests {
         assert_ne!(ids(&s, one), ids(&s, two));
         s.nfc = true;
         assert_eq!(ids(&s, one), ids(&s, two));
+    }
+
+    /// Gemma 4 の語彙は、空白を「▁」で書き、語彙にない文字だけをバイトのトークンで書く。
+    #[test]
+    fn plain_vocabularies_fall_back_to_bytes() {
+        let mut tokens: Vec<String> = (0..=255u8).map(|b| format!("<0x{b:02X}>")).collect();
+        tokens.extend(["a", "b", "▁", "▁a", "日", "\n", "\n\n", "<turn|>"].map(String::from));
+        let mut types = vec![6; 256];
+        types.extend([1, 1, 1, 1, 1, 1, 1, CONTROL]);
+        let t = Tokenizer::new(&TokenizerSpec {
+            pre: GEMMA4.into(),
+            tokens,
+            types,
+            merges: vec!["▁ a".into(), "\n \n".into()],
+            stops: vec![263],
+            ..Default::default()
+        })
+        .unwrap();
+        let text = " a  b\n\n\n日本<turn|>";
+        let ids = t.encode(text).unwrap();
+        let want = [259, 258, 258, 257, 262, 261, 260, 0xE6, 0x9C, 0xAC, 263];
+        assert_eq!(ids, want);
+        assert_eq!(t.decode(&ids).unwrap(), text);
+        let mut d = t.decoder();
+        let parts: Vec<_> = ids.iter().map(|&i| d.push(i).unwrap()).collect();
+        assert_eq!(parts[7..10], ["", "", "本"]);
+        assert_eq!(parts.concat(), text);
+        let p = t.pieces(300);
+        assert_eq!((&p[0xE6][..], &p[259][..]), (&b"\xE6"[..], &b" a"[..]));
+        assert_eq!(p[263], b"\xFF<turn|>");
     }
 
     #[test]
