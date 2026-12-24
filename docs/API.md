@@ -47,12 +47,13 @@ print(r.choices[0].message.content)
 | `chat_template_kwargs` | Extra variables for the chat template |
 | `mode` | Densil only: `strict` or `fast` |
 
-| `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 |
-|---|---|---|
-| `none` | Passed to the template | No reasoning |
-| `minimal` | Passed to the template | Same as `low` |
-| `low`, `medium`, `xhigh` | Supported | Supported |
-| `high` | Supported | Same as `xhigh` |
+| `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 | Gemma 4 |
+|---|---|---|---|
+| Not set | The model's default | The model's default | No reasoning |
+| `none` | Passed to the template | No reasoning | No reasoning |
+| `minimal` | Passed to the template | Same as `low` | Reasons |
+| `low`, `medium`, `xhigh` | Supported | Supported | Reasons (all the same) |
+| `high` | Supported | Same as `xhigh` | Reasons |
 
 If an option would change the result and is not supported, the server returns error 400 instead of ignoring it. This covers `n` above 1, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, and image or audio input.
 
