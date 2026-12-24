@@ -198,10 +198,17 @@ impl ChatTemplate {
         if self.short_ids {
             shorten_ids(&mut messages);
         }
-        // 推論を省く指定は、テンプレートが知っている変数に読み替える
-        if self.thinking && ctx.get("reasoning_effort").is_some_and(|e| e == "none") {
-            ctx.remove("reasoning_effort");
-            ctx.insert("enable_thinking".into(), false.into());
+        // 推論の指定は、テンプレートが知っている変数に読み替える。指定がないと推論しないモデル(Gemma 4)もある
+        if self.thinking
+            && let Some(e) = ctx.get("reasoning_effort")
+        {
+            let think = e != "none";
+            if think {
+                ctx.entry("enable_thinking").or_insert(true.into());
+            } else {
+                ctx.remove("reasoning_effort");
+                ctx.insert("enable_thinking".into(), false.into());
+            }
         }
         if self.xhigh {
             // OpenAI の API の値を、テンプレートが受け付ける値に読み替える
@@ -342,6 +349,13 @@ mod tests {
         assert_eq!(c.render(&json!([]), None, &extra).unwrap(), "");
         extra.insert("reasoning_effort".into(), "none".into());
         assert_eq!(c.render(&json!([]), None, &extra).unwrap(), "off");
+        // 指定がないと推論しないテンプレートでは、強さの指定が推論を始める
+        let t = "{{ enable_thinking | default(false) }}";
+        let c = ChatTemplate::new(t, String::new(), String::new()).unwrap();
+        for (effort, want) in [("none", "False"), ("low", "True"), ("high", "True")] {
+            extra.insert("reasoning_effort".into(), effort.into());
+            assert_eq!(c.render(&json!([]), None, &extra).unwrap(), want);
+        }
     }
 
     /// 知らない配布元のテンプレートが、いつまでも終わらなくても止まる。

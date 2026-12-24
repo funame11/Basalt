@@ -71,7 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (s, t) in seqs.iter().enumerate() {
         let stride = every.unwrap_or(if t.len() > 1024 { 16 } else { 8 });
         let mut track = kv.open(t, [].into_iter(), &mut r.engine)?;
-        for chunk in t.chunks(batch) {
+        // 1 ステップで書き出せる位置の数を超えないように分ける
+        let most = stride * r.engine.limits().max_picks as usize;
+        for chunk in t.chunks(batch.min(most)) {
             let at = track.len();
             let tokens: Vec<_> = (0..chunk.len() as u32)
                 .map(|i| Token {

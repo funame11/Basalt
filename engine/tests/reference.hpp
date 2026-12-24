@@ -148,6 +148,8 @@ inline float exp_poly(float x) {
   return p * std::ldexp(1.f, int(n));
 }
 inline float swiglu(float g, float u) { return g / (1.f + exp_poly(-g)) * u; }
+// 定義どおりの式を、倍精度で
+inline double gelu(double x) { return x * .5 * (1 + std::tanh(std::sqrt(2 / 3.14159265358979323846) * (x + .044715 * x * x * x))); }
 inline Vec ffn(const Matrix& gate, const Matrix& up, const Matrix& down, const Vec& x) {
   const auto q = quantize(x);
   Vec g = matmul(gate, q), u = matmul(up, q);

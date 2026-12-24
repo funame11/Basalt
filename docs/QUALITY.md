@@ -195,6 +195,46 @@ On 2026-12-24, `check.py` was run on the IQ2_M file from `bartowski/THUDM_GLM-4-
 | Difference in negative log-likelihood | 0.0043 | 0.0012 | 0.0200 or less | Pass |
 | KL divergence from position 2,112 on, mean | 0.0030 | 0.0024 | 0.0035 or less | Pass |
 
+## Gemma 4 12B Q4_K_M
+
+On 2026-12-24, `check.py --chat --stride 1` was run on the Q4_K_M file from `unsloth/gemma-4-12b-it-GGUF`. It covers 7 sequences and 4,870 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All of the roughly 40,300 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0150 | 0.0160 | 0.0240 or less | Pass |
+| KL divergence, median | 0.0011 | 0.0009 | 0.0013 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.129 | 0.120 | 0.180 or less | Pass |
+| Most likely token matches | 96.3% | 96.7% | 94.7% or more | Pass |
+| Difference in negative log-likelihood | 0.0027 | 0.0004 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0132 | 0.0294 | 0.0441 or less | Pass |
+
+**The way of measuring changed three times before it passed.** The tolerances did not change. The mean and median KL divergence were within tolerance every time.
+
+| Method | Out of tolerance | What it showed |
+|---|---|---|
+| Same as other models | Negative log-likelihood (0.049; llama.cpp's CPU version also 0.064) | The input lacked the start token that Gemma always uses |
+| With the start token | Negative log-likelihood (0.040; CPU version also 0.028) and KL from position 2,112 on (0.153 against 0.151) | Without the chat format, even the CUDA reference cannot predict plain text (negative log-likelihood of 5.7 on the English text) |
+| Text passed in the chat format as the model's answer (`--chat`) | KL from position 2,112 on (0.021 against 0.008) | Every 4th token gives only 112 positions there, and a single one (1.5) decided the mean |
+| The same, at every position (`--stride 1`) | None | The table above |
+
+- The INT8 KV cache was ruled out as a cause along the way. Keeping the global layers' KV in f16 only moved the mean KL from 0.0150 to 0.0145, so it stays INT8.
+- All 8 outputs were identical with and without the official MTP, with different numbers of requests at once, while moving layers, and when sharing a prefix (`check`). Constrained output (`grammar`) and the API checks (`api_check.py`) also passed.
+
+## Gemma 4 31B Q4_K_M
+
+On 2026-12-25, the Q4_K_M file from `unsloth/gemma-4-31B-it-GGUF` was checked in the same way as 12B (`--chat --stride 1`). It covers 7 sequences and 4,870 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 40,862 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0078 | 0.0062 | 0.0093 or less | Pass |
+| KL divergence, median | 0.0001 | 0.0001 | 0.0002 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.093 | 0.087 | 0.130 or less | Pass |
+| Most likely token matches | 97.7% | 98.0% | 96.0% or more | Pass |
+| Difference in negative log-likelihood | 0.0040 | 0.0022 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0030 | 0.0060 | 0.0090 or less | Pass |
+
+All 8 outputs were identical with and without the official MTP, with n-gram candidates, when sharing a prefix and after cancelling (`check`). The attention weights of 22 layers were in RAM and sent to the GPU at every step. VRAM is short for this model, so this was checked with one request at a time only.
+
 ## Q4_0, MXFP4 and NVFP4
 
 Measured on 2026-12-24. These formats store one weight coefficient per 32 or 64 elements. **Only Q4_0 stayed within the tolerance; MXFP4 and NVFP4 did not.**
@@ -307,7 +347,7 @@ These samples are too few to prove 100% compliance by measurement alone. The gua
 Given a GGUF, one command compares it with llama.cpp, judges the result and prints a table like the ones above.
 
 ```powershell
-uv run --no-project --python 3.12 --with numpy tools\quality\check.py <model.gguf> [--draft <drafter.gguf>] [--like <same model in Q4_K_M.gguf>]
+uv run --no-project --python 3.12 --with numpy tools\quality\check.py <model.gguf> [--draft <drafter.gguf>] [--like <same model in Q4_K_M.gguf>] [--chat] [--stride 1]
 ```
 
 1. It checks that about 30,000 tokens of documents, code, many languages and randomly mixed characters match llama.cpp. If they differ, it stops here.
@@ -318,6 +358,8 @@ uv run --no-project --python 3.12 --with numpy tools\quality\check.py <model.ggu
 A 27B model takes about 10 minutes, mostly for the CPU version. The CUDA and CPU results are kept if you stop partway. The llama.cpp folder is set by `LLAMA` in `tools/bench.py`.
 
 For files in Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 or NVFP4, pass the same model in Q4_K_M to `--like`; the tolerance is then taken from it.
+
+Some chat models, such as Gemma 4, are tuned so strongly that even the CUDA reference cannot predict plain text. For these, `--chat` passes the texts as the model's own answers. `--stride 1` compares every position instead of every 4th token.
 
 When a file passes, add its SHA-256 to `VERIFIED` in `crates/densil-cli/src/hub.rs`. `densil launch hf:` then shows it as "verified".
 

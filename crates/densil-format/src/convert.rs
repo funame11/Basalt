@@ -5,7 +5,7 @@ use crate::gguf::{Gguf, TensorInfo};
 use crate::hf::HfModel;
 use crate::tokenizer::TokenizerSpec;
 use crate::{int4, quant};
-use densil_core::config::{GLM4, MUSE_GLIMMER, QWEN35};
+use densil_core::config::{GEMMA4, GLM4, MUSE_GLIMMER, QWEN35};
 use densil_core::{
     DraftConfig, DraftKind, Drafter, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole,
     Value, pick, tr,
@@ -74,7 +74,9 @@ pub fn convert(
     // 組み合わせの誤りには、書き始める前に気付く
     let draft = draft.map(open_draft).transpose()?;
     let m = HfModel::open(model)?;
-    check_draft(&draft, &m.model)?;
+    if let Some((g, d)) = &draft {
+        check_draft(g, d, &m.model)?;
+    }
     let mut w = Writer::create(out)?;
     let tensors = from_hf(&m, q, &mut w, progress)?;
     let tokenizer = w.json(&m.tokenizer)?;
@@ -114,7 +116,9 @@ fn from_file(
     let g = Gguf::open(model)?;
     let mut index = describe(&g)?;
     let draft = draft.map(open_draft).transpose()?;
-    check_draft(&draft, &index.model)?;
+    if let Some((g, d)) = &draft {
+        check_draft(g, d, &index.model)?;
+    }
     let spec = TokenizerSpec::from_meta(&g.meta)?;
     let pieces = pieces(&g, &index.model, q)?;
     let mut w = Writer::create(out)?;
@@ -155,8 +159,8 @@ pub fn outline<B: AsRef<[u8]>>(g: &Gguf<B>, draft: Option<&Gguf<B>>) -> Result<I
         index.mtp = Some(mtp(&index.model, list(p)?)?);
     }
     if let Some(g) = draft {
-        let config = DraftConfig::from_meta(&g.meta)?;
-        config.check_target(&index.model)?;
+        let config = draft_config(g)?;
+        check_draft(g, &config, &index.model)?;
         let tensors = list(draft_pieces(g)?)?;
         let d = Draft { config, tensors };
         d.check(&index.model)?;
@@ -183,6 +187,12 @@ fn describe<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Index> {
             )));
         }
         model.rope_factors = factors;
+    }
+    for (l, layer) in model.layers.iter_mut().enumerate() {
+        layer.scale = match g.tensor(&format!("blk.{l}.{LAYER_SCALE}")) {
+            Some(t) if model.arch == GEMMA4 => number(g, t)?.unwrap_or(1.0),
+            _ => 1.0,
+        };
     }
     model.structure.qkv_bias |= g.tensor("blk.0.attn_q.bias").is_some();
     model.validate()?;
@@ -218,12 +228,35 @@ fn nowhere(len: u64) -> Blob {
 
 fn open_draft(path: &Path) -> Result<(Gguf, DraftConfig)> {
     let g = Gguf::open(path)?;
-    let c = DraftConfig::from_meta(&g.meta)?;
+    let c = draft_config(&g)?;
     Ok((g, c))
 }
 
-fn check_draft(d: &Option<(Gguf, DraftConfig)>, c: &ModelConfig) -> Result<()> {
-    d.as_ref().map_or(Ok(()), |d| d.1.check_target(c))
+/// ドラフターの設定。層ごとの倍率は、テンソルから読む。
+fn draft_config<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<DraftConfig> {
+    let mut c = DraftConfig::from_meta(&g.meta)?;
+    for (l, layer) in c.layers.iter_mut().enumerate() {
+        if let Some(t) = g.tensor(&format!("blk.{l}.{LAYER_SCALE}")) {
+            layer.scale = number(g, t)?.unwrap_or(1.0);
+        }
+    }
+    Ok(c)
+}
+
+fn check_draft<B: AsRef<[u8]>>(g: &Gguf<B>, d: &DraftConfig, c: &ModelConfig) -> Result<()> {
+    d.check_target(c)?;
+    // RoPE の補正は、本体の値を使う。目次だけを読んだときは、値を比べられない
+    let own = rope_factors(g)?;
+    let known = g
+        .tensor(ROPE_FACTORS)
+        .is_some_and(|t| g.loaded(t).is_some());
+    if d.kind == Drafter::Assistant && known && own != c.rope_factors {
+        return Err(Error::unsupported(pick(
+            "a drafter whose RoPE scaling differs from the model's",
+            "RoPE のスケーリングが本体と異なるドラフター",
+        )));
+    }
+    Ok(())
 }
 
 fn finish(
@@ -333,19 +366,28 @@ fn mtp_pieces<'a, B: AsRef<[u8]>>(
 
 fn draft_pieces<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<Piece<'_>>> {
     let mut out = Vec::new();
-    for t in &g.tensors {
-        let name = &t.name;
+    // Gemma 4 の MTP。設定として読むものは除き、ほかのドラフターと同じ役割には同じ名前を使う
+    let apart = g.tensor(PRE_PROJECTION).is_some();
+    let setting = |n: &str| apart && (n == ROPE_FACTORS || n.ends_with(LAYER_SCALE));
+    for t in g.tensors.iter().filter(|t| !setting(&t.name)) {
+        let name = match &t.name[..] {
+            PRE_PROJECTION => "nextn.eh_proj.weight",
+            "token_embd.weight" if apart => "output.weight",
+            name => name,
+        };
         let (kind, _) = DraftKind::parse(name).ok_or_else(|| {
             Error::unsupported(tr!("drafter tensor {name}", "ドラフターのテンソル {name}"))
         })?;
         let to = match t.encoding {
+            // 配布元が選んだ精度のまま使う
+            e if apart && kind.is_matrix() && e.is_quantized() => e,
             Encoding::Q80 | Encoding::F16 | Encoding::Bf16 if kind.is_matrix() => Encoding::Q4K,
             // 行列積に使わない重みは、BF16 か F32 で置く
             e if !kind.is_matrix() && e != Encoding::F32 => Encoding::Bf16,
             e => e,
         };
         out.push(Piece {
-            name: name.clone(),
+            name: name.into(),
             first_row: 0,
             parts: vec![Rows { t, rows: 0..t.rows }],
             to,
@@ -492,6 +534,9 @@ impl Piece<'_> {
 }
 
 const ROPE_FACTORS: &str = "rope_freqs.weight";
+/// 層の最後に掛ける値。これも設定として扱う。
+const LAYER_SCALE: &str = "layer_output_scale.weight";
+const PRE_PROJECTION: &str = "nextn.pre_projection.weight";
 
 /// RoPE の周波数を割る値(Llama 3.1 以降)。重みではなく設定として扱う。
 fn rope_factors<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<f32>> {
@@ -528,6 +573,11 @@ fn factor<B: AsRef<[u8]>>(g: &Gguf<B>, t: &TensorInfo) -> Result<Option<f32>> {
             _ => Ok(None),
         };
     };
+    Ok(number(g, s)?.filter(|&v| v != 1.0))
+}
+
+/// 1 つの数だけのテンソル。目次だけを読んだときは中身がないので、`None` を返す(配置の計画には使わない)。
+fn number<B: AsRef<[u8]>>(g: &Gguf<B>, s: &TensorInfo) -> Result<Option<f32>> {
     if s.encoding != Encoding::F32 || s.rows * s.cols != 1 {
         return Err(Error::unsupported(tr!(
             "tensor {} holding more than one number",
@@ -535,13 +585,12 @@ fn factor<B: AsRef<[u8]>>(g: &Gguf<B>, t: &TensorInfo) -> Result<Option<f32>> {
             s.name
         )));
     }
-    // 目次だけを読んだときは中身がない。配置の計画には使わない
     let Some(b) = g.loaded(s) else {
         return Ok(None);
     };
     let v = f32::from_le_bytes(b.try_into().expect("one F32"));
     match v.is_finite() && v != 0.0 {
-        true => Ok(Some(v).filter(|&v| v != 1.0)),
+        true => Ok(Some(v)),
         false => Err(Error::format(tr!(
             "tensor {} is {v}",
             "テンソル {} の値が {v} です",
@@ -631,6 +680,10 @@ fn sources<'a, B: AsRef<[u8]>>(
                 rows: from..from + ff,
             }]
         }
+        // Gemma 4 のグローバル層は、K と V を同じ行列で求める(正規化だけが違う)
+        AttnV if c.arch == GEMMA4 && c.global_layer(role.layer) => {
+            vec![all(find(&own).or_else(|_| find("attn_k.weight"))?)]
+        }
         // 出力ヘッドのないモデルは、入力埋め込みを出力にも使う
         Output if c.arch != MUSE_GLIMMER => {
             vec![all(find(&own).or_else(|_| find("token_embd.weight"))?)]
@@ -638,7 +691,7 @@ fn sources<'a, B: AsRef<[u8]>>(
         _ => vec![all(find(&own)?)],
     };
     let rows: usize = v.iter().map(|p| p.rows.len()).sum();
-    let (r, cols) = c.shape(role.kind);
+    let (r, cols) = c.shape(role.kind, role.layer);
     if rows != r as usize || v.iter().any(|p| p.t.cols != cols as usize) {
         return Err(Error::format(tr!(
             "tensor {} has the wrong size",
@@ -655,7 +708,7 @@ fn target(c: &ModelConfig, kind: TensorKind, from: Encoding, q: Quant, keep: boo
     let half = matches!(from, Encoding::F16 | Encoding::Bf16);
     let size = |e: Encoding| e.bytes(1, 256);
     match kind {
-        _ if c.shape(kind).0 == 1 || kind == LinearConv => Encoding::F32,
+        _ if c.shape(kind, None).0 == 1 || kind == LinearConv => Encoding::F32,
         // 名指しされた行列だけは落とす。すでに小さい形式は、値を失うだけなので変えない
         _ if let Some(e) = q.asked(kind)
             && size(e) < size(from) =>
@@ -693,10 +746,11 @@ fn pieces<'a, B: AsRef<[u8]>>(g: &'a Gguf<B>, c: &ModelConfig, q: Quant) -> Resu
         let stem = stem.iter().find_map(|s| name.strip_suffix(s));
         stem.is_some_and(|s| used.contains(format!("{s}.weight").as_str()))
     };
+    let setting = |name: &str| c.arch == GEMMA4 && name.ends_with(LAYER_SCALE);
     if let Some(t) = g
         .tensors
         .iter()
-        .filter(|t| t.name != ROPE_FACTORS && !used.contains(t.name.as_str()))
+        .filter(|t| t.name != ROPE_FACTORS && !setting(&t.name) && !used.contains(t.name.as_str()))
         .find(|t| !extra(&t.name) && !scale(&t.name))
     {
         return Err(Error::unsupported(tr!("tensor {}", "テンソル {}", t.name)));
@@ -731,7 +785,7 @@ fn pieces<'a, B: AsRef<[u8]>>(g: &'a Gguf<B>, c: &ModelConfig, q: Quant) -> Resu
 fn from_hf(m: &HfModel, q: Quant, w: &mut Writer, progress: Progress) -> Result<Vec<Entry>> {
     let mut out = Vec::new();
     for role in roles(&m.model) {
-        let (rows, cols) = m.model.shape(role.kind);
+        let (rows, cols) = m.model.shape(role.kind, role.layer);
         let encoding = m.encoding(role, q.asked(role.kind), q.matrix);
         const STEP: usize = 2048;
         let blob = w.blob(|put| {
@@ -827,7 +881,7 @@ pub(crate) mod tests {
         let c = ModelConfig::from_meta(&head.meta).unwrap();
         let mut owned = Vec::new();
         for r in roles(&c) {
-            let (rows, cols) = c.shape(r.kind);
+            let (rows, cols) = c.shape(r.kind, r.layer);
             let (dims, ty, data) = if rows == 1 {
                 (vec![cols.into()], 0, vec![0u8; cols as usize * 4])
             } else if half(r.kind) {
@@ -1228,6 +1282,209 @@ pub(crate) mod tests {
             all.map(|t| (t.name.clone(), t.encoding, t.rows)).collect()
         };
         assert_eq!(kinds(&out), kinds(mtp));
+    }
+
+    /// 層の最後に掛ける値は設定になり、グローバル層の V は K と同じ行列になる。
+    #[test]
+    fn reads_the_layers_of_gemma4() {
+        let n = Value::U64;
+        let each = |a: Value, b: Value| Value::Array(vec![a.clone(), b, a]);
+        let mut m = meta();
+        m.retain(|(k, _)| k.starts_with("tokenizer."));
+        m.extend([
+            ("general.architecture", Value::Str("gemma4".into())),
+            ("gemma4.block_count", n(3)),
+            ("gemma4.context_length", n(4096)),
+            ("gemma4.embedding_length", n(512)),
+            ("gemma4.feed_forward_length", n(512)),
+            ("gemma4.attention.head_count", n(2)),
+            ("gemma4.attention.head_count_kv", each(n(2), n(1))),
+            ("gemma4.attention.key_length", n(512)),
+            ("gemma4.attention.value_length", n(512)),
+            ("gemma4.attention.key_length_swa", n(256)),
+            ("gemma4.attention.value_length_swa", n(256)),
+            ("gemma4.attention.sliding_window", n(1024)),
+            (
+                "gemma4.attention.sliding_window_pattern",
+                each(Value::Bool(true), Value::Bool(false)),
+            ),
+            ("gemma4.attention.layer_norm_rms_epsilon", Value::F64(1e-6)),
+            ("gemma4.rope.freq_base", Value::F64(1e6)),
+            ("gemma4.rope.freq_base_swa", Value::F64(1e4)),
+        ]);
+        let fill = |x: f32, len: usize| x.to_le_bytes().repeat(len);
+        let file = |v: bool, scale: f32| {
+            let mut t = Vec::new();
+            let mut add = |name: String, rows: usize, cols: usize, x: f32| {
+                let dims = match rows {
+                    1 => vec![cols as u64],
+                    _ => vec![cols as u64, rows as u64],
+                };
+                t.push((name, dims, 0u32, fill(x, rows * cols)));
+            };
+            add("token_embd.weight".into(), 32, 512, 1.0);
+            add("output_norm.weight".into(), 1, 512, 1.0);
+            add("rope_freqs.weight".into(), 1, 256, 1.0);
+            for l in 0..3 {
+                let (hd, kv) = if l == 1 { (512, 512) } else { (256, 512) };
+                for (stem, rows, cols, x) in [
+                    ("attn_norm", 1, 512, 1.0),
+                    ("post_attention_norm", 1, 512, 1.0),
+                    ("ffn_norm", 1, 512, 1.0),
+                    ("post_ffw_norm", 1, 512, 1.0),
+                    ("attn_q_norm", 1, hd, 1.0),
+                    ("attn_k_norm", 1, hd, 1.0),
+                    ("attn_q", 2 * hd, 512, 1.0),
+                    ("attn_k", kv, 512, 3.0),
+                    ("attn_v", kv, 512, 5.0),
+                    ("attn_output", 512, 2 * hd, 1.0),
+                    ("ffn_gate", 512, 512, 1.0),
+                    ("ffn_up", 512, 512, 1.0),
+                    ("ffn_down", 512, 512, 1.0),
+                    ("layer_output_scale", 1, 1, scale + l as f32),
+                ] {
+                    if stem != "attn_v" || v || l != 1 {
+                        add(format!("blk.{l}.{stem}.weight"), rows, cols, x);
+                    }
+                }
+            }
+            let refs = t
+                .iter()
+                .map(|(n, d, t, b)| (n.as_str(), &d[..], *t, &b[..]));
+            build(&m, &refs.collect::<Vec<_>>())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("g.gguf"), dir.path().join("g.dnst"));
+        std::fs::write(&src, file(false, 0.5)).unwrap();
+        convert(&src, None, &out, Quant::default(), &mut |_, _| {}).unwrap();
+        let d = Dnst::open(&out).unwrap();
+        let c = &d.index.model;
+        assert_eq!(
+            c.layers.iter().map(|l| l.scale).collect::<Vec<_>>(),
+            [0.5, 1.5, 2.5]
+        );
+        assert_eq!(c.rope_factors.len(), 256);
+        let first = |l| {
+            let e = d.index.tensor(TensorKind::AttnV, Some(l)).unwrap();
+            let mut x = vec![0f32; (e.rows * e.cols) as usize];
+            quant::decode(&d.read(e).unwrap(), e.encoding, e.cols as usize, &mut x).unwrap();
+            x[0].round()
+        };
+        assert_eq!([first(0), first(1), first(2)], [5.0, 3.0, 5.0]);
+        // 別のファイルの MTP。隠れ層も FFN も本体と違い、K と V はない
+        let with = |vocab: usize, heads: u64, freq: f32| {
+            let mut m = meta();
+            m.retain(|(k, _)| k.starts_with("tokenizer."));
+            let words = vec![Value::Str("a".into()); vocab];
+            m.iter_mut()
+                .filter(|(k, _)| *k == "tokenizer.ggml.tokens")
+                .for_each(|x| x.1 = Value::Array(words.clone()));
+            let own = "gemma4-assistant.";
+            let mut all = vec![(
+                "general.architecture".into(),
+                Value::Str("gemma4-assistant".into()),
+            )];
+            for (k, v) in [
+                ("block_count", n(2)),
+                ("embedding_length", n(256)),
+                ("feed_forward_length", n(768)),
+                ("attention.head_count", n(heads)),
+                ("attention.head_count_kv", Value::Array(vec![n(2), n(1)])),
+                ("attention.key_length", n(512)),
+                ("attention.value_length", n(512)),
+                ("attention.key_length_swa", n(256)),
+                ("attention.value_length_swa", n(256)),
+                ("attention.sliding_window", n(1024)),
+                (
+                    "attention.sliding_window_pattern",
+                    Value::Array(vec![Value::Bool(true), Value::Bool(false)]),
+                ),
+                ("attention.shared_kv_layers", n(2)),
+                ("attention.layer_norm_rms_epsilon", Value::F64(1e-6)),
+                ("rope.freq_base", Value::F64(1e6)),
+                ("rope.freq_base_swa", Value::F64(1e4)),
+            ] {
+                all.push((format!("{own}{k}"), v));
+            }
+            let mut m: Vec<_> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            m.extend(all);
+            let mut t = Vec::new();
+            let mut add = |name: String, rows: usize, cols: usize, x: f32| {
+                let dims = match rows {
+                    1 => vec![cols as u64],
+                    _ => vec![cols as u64, rows as u64],
+                };
+                t.push((name, dims, 0u32, fill(x, rows * cols)));
+            };
+            add("token_embd.weight".into(), vocab, 256, 1.0);
+            add("output_norm.weight".into(), 1, 256, 1.0);
+            add("rope_freqs.weight".into(), 1, 256, freq);
+            add("nextn.pre_projection.weight".into(), 256, 1024, 1.0);
+            add("nextn.post_projection.weight".into(), 512, 256, 1.0);
+            for l in 0..2 {
+                let q = heads as usize * if l == 1 { 512 } else { 256 };
+                for (stem, rows, cols, x) in [
+                    ("attn_norm", 1, 256, 1.0),
+                    ("post_attention_norm", 1, 256, 1.0),
+                    ("ffn_norm", 1, 256, 1.0),
+                    ("post_ffw_norm", 1, 256, 1.0),
+                    ("attn_q_norm", 1, q / heads as usize, 1.0),
+                    ("attn_q", q, 256, 1.0),
+                    ("attn_output", 256, q, 1.0),
+                    ("ffn_gate", 768, 256, 1.0),
+                    ("ffn_up", 768, 256, 1.0),
+                    ("ffn_down", 256, 768, 1.0),
+                    ("layer_output_scale", 1, 1, 0.25 + l as f32),
+                ] {
+                    add(format!("blk.{l}.{stem}.weight"), rows, cols, x);
+                }
+            }
+            let m: Vec<_> = m.iter().map(|(k, v)| (&k[..], v.clone())).collect();
+            let refs = t
+                .iter()
+                .map(|(n, d, t, b)| (n.as_str(), &d[..], *t, &b[..]));
+            build(&m, &refs.collect::<Vec<_>>())
+        };
+        let mtp = dir.path().join("mtp.gguf");
+        let join = |vocab, heads, freq| {
+            std::fs::write(&mtp, with(vocab, heads, freq)).unwrap();
+            let _ = std::fs::remove_file(&out);
+            convert(&src, Some(&mtp), &out, Quant::default(), &mut |_, _| {})
+        };
+        // 語彙、ヘッド数、RoPE の補正のどれかが違えば、書き始める前に断る
+        for (vocab, heads, freq) in [(31, 4, 1.0), (32, 3, 1.0), (32, 4, 2.0)] {
+            let e = join(vocab, heads, freq);
+            assert!(matches!(e, Err(Error::Unsupported(_))), "{e:?}");
+        }
+        join(32, 4, 1.0).unwrap();
+        let d = Dnst::open(&out).unwrap();
+        let own = d.index.draft.as_ref().unwrap();
+        own.check(&d.index.model).unwrap();
+        assert_eq!(own.config.kind, Drafter::Assistant);
+        assert_eq!(
+            own.config
+                .layers
+                .iter()
+                .map(|l| l.scale)
+                .collect::<Vec<_>>(),
+            [0.25, 1.25]
+        );
+        assert!(own.tensors.iter().any(|t| t.name == "output.weight"));
+        // V のある配布物なら、それを使う。0 を掛ける値は壊れている
+        let read = |b| pieces_of(&Gguf::parse(b).unwrap());
+        assert_eq!(read(file(true, 0.5)).unwrap(), "blk.1.attn_v.weight");
+        assert_eq!(read(file(false, 0.5)).unwrap(), "blk.1.attn_k.weight");
+        assert!(matches!(read(file(false, 0.0)), Err(Error::Format(_))));
+    }
+
+    /// 1 番目の層の V に使うテンソル。
+    fn pieces_of(g: &Gguf<Vec<u8>>) -> Result<String> {
+        let c = describe(g)?.model;
+        let role = TensorRole {
+            kind: TensorKind::AttnV,
+            layer: Some(1),
+        };
+        Ok(sources(g, &c, role)?[0].t.name.clone())
     }
 
     /// 実物のモデルで、変換後の値が元とビット単位で一致することを確かめる。

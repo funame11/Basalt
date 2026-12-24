@@ -20,7 +20,7 @@ struct Shared {
 struct KvPool {
   int layers = 0, heads = 0, blocks = 0;
   bool q8 = false;     // INT8 と 1 位置ごとの係数。偽なら f16
-  int dim = HEAD_DIM;  // ヘッドの次元。128 か 256
+  int dim = HEAD_DIM;  // ヘッドの次元。128、256、512
   // [層][ブロック][KV ヘッド][256][dim]。scratch は [層][KV ヘッド][MAX_BATCH][dim]
   uint8_t *k = nullptr, *v = nullptr, *tk = nullptr, *tv = nullptr;
   float *ks = nullptr, *vs = nullptr, *tks = nullptr, *tvs = nullptr;
@@ -119,6 +119,7 @@ class Gpu {
     const float* add = nullptr;   // 正規化して h に足すもの
     const float* post = nullptr;  // その重み。なければ、正規化せずに足す
     float post_eps = 0, scale = 1;  // scale は、足す前に掛ける値
+    float after = 1;                // 足した後の h に掛ける値
     float* h = nullptr;
     const float* norm = nullptr;  // INT8 にする前の正規化の重み。なければ正規化しない
     float eps = 0;
@@ -127,7 +128,8 @@ class Gpu {
     int outputs = 0;
   };
   void vec(const Vec& v, const Act& out, float* tmp);
-  void swiglu(const float* gate_up, float* p, int ff, int T);
+  // gate の活性化関数と up の積。gelu なら GELU、でなければ SiLU
+  void activate(const float* gate_up, float* p, int ff, int T, bool gelu);
   // in は Q、K、V を縦につないだもの(heads = 0 なら K、V だけ)。K と V は scratch に書く。
   // rope は [T][rope_dims / 2] の余弦と正弦。ヘッドの先頭の rope_dims 要素だけを回す。halves なら、その前半と後半の要素を組にする
   struct Attn {
@@ -144,6 +146,8 @@ class Gpu {
     const float* squares = nullptr;  // [Q と K][T]。全ヘッドの二乗平均。あれば、q_norm と k_norm は全ヘッドの幅を持つ
     const float* temp = nullptr;   // [T]。Q に掛ける値
     float scale = 0;               // 内積に掛ける値。0 なら 1 / √dim
+    bool v_norm = false;           // V も、ヘッドごとに正規化する
+    bool only_q = false;           // K と V を作らない。in には Q だけがある
   };
   void qkv(const Attn& a, const float* in, int T, float* q);
   // Attn::squares を求める。in の先頭の q 行と、続く k 行について

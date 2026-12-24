@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 8u
+#define DENSIL_ABI_VERSION 9u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -48,14 +48,20 @@ typedef struct densil_layer {
   uint32_t window;      // 直近何トークンまで見るか。0 はグローバル層
   float rope_theta;     // 0 は RoPE なし
   uint32_t linear;      // 1 なら、KV の代わりに系列ごとの状態を持つ線形 Attention(Gated DeltaNet)
+  float out_scale;      // 層の最後に、残差を足し終えた値へ掛ける。標準は 1
 } densil_layer;
 
 // 続きの候補を出すモデルの種類
 #define DENSIL_DRAFT_DFLASH2 0u  // 本体とは別の、専用のドラフター。続きを一度に出す
 #define DENSIL_DRAFT_MTP 1u      // 本体に付属する 1 層。続きを 1 つずつ出す。線形 Attention のあるモデルだけ
 
+// 本体とは別の小さな数層。自分の K と V は持たず、本体の、同じ種類の最後の層の KV を読む(Gemma 4)。
+// 続きは MTP と同じく 1 つずつ出すが、位置はどれも確定した列の次のまま進めない
+#define DENSIL_DRAFT_ASSISTANT 2u
+
 // ドラフター。行列の形式は densil_config.tensors で渡す。
-// MTP では、層の大きさは本体と同じにする。rank から n_targets までと targets は使わない
+// MTP では、層の大きさは本体と同じにする。rank から n_targets までと targets は使わない。
+// ASSISTANT では、さらに n_kv_head と rope_theta も使わず、d_model と layers を使う
 typedef struct densil_draft_config {
   uint32_t n_layer, d_ff, n_head, n_kv_head;
   uint32_t block, top_k;  // 1 回に扱う位置の数(先頭は確定済みのトークン)と、位置ごとの候補数
@@ -64,7 +70,9 @@ typedef struct densil_draft_config {
   uint32_t window, mask_token, n_targets;
   float rope_theta, norm_eps;
   const uint32_t* targets;  // 入力を受け取る本体の層。n_targets 個
-  uint32_t kind, reserved;
+  uint32_t kind;
+  uint32_t d_model;            // ASSISTANT だけ。隠れ層の大きさ
+  const densil_layer* layers;  // ASSISTANT だけ。n_layer 個。window(0 か、それ以外か)、rope_theta、out_scale を使う
 } densil_draft_config;
 
 // モデルの構造の違い
@@ -76,6 +84,8 @@ typedef struct densil_draft_config {
 #define DENSIL_MODEL_NO_PRE_NORM 32u  // Attention と FFN の前で正規化しない(POST_NORM と組み合わせる)
 #define DENSIL_MODEL_WIDE_QK_NORM 64u  // QK_NORM を、ヘッドごとではなく全ヘッドをまとめて行う。重みの幅は Q と K の全体
 #define DENSIL_MODEL_GLOBAL_SCALING 128u  // rope_factors と rope_scale を、window が 0 の層だけに使う
+#define DENSIL_MODEL_V_NORM 256u  // V も、ヘッドごとに正規化する。重みはない
+#define DENSIL_MODEL_GELU 512u    // FFN の活性化関数を、SiLU ではなく GELU(tanh による近似)にする
 
 // 行列の形式。並びは docs/FORMAT.md にある。INT4_GROUP のほかは ggml と同じ
 #define DENSIL_ENC_F32 0u
@@ -121,6 +131,8 @@ typedef struct densil_draft_config {
 #define DENSIL_KIND_MTP_IN 36u           // [d_model][2 * d_model] 埋め込みと、本体の最後の特徴
 #define DENSIL_KIND_MTP_EMBED_NORM 37u   // [1][d_model] F32
 #define DENSIL_KIND_MTP_HIDDEN_NORM 38u  // [1][d_model] F32
+// ASSISTANT では、MTP_IN は [隠れ層][2 * d_model]。語彙の行列 OUTPUT も自分のものを持つ
+#define DENSIL_KIND_MTP_OUT 39u          // [d_model][隠れ層] 次の候補に渡す特徴
 
 // 1 つのテンソル。kind は densil_core::TensorKind。
 // 行の途中で形式が変わる行列は、行の範囲ごとに分けて渡す。
@@ -151,7 +163,7 @@ typedef struct densil_config {
   const densil_layer* layers;        // n_layer 個。呼び出しの間だけ有効ならよい
   const densil_draft_config* draft;  // NULL ならドラフターなし
   const densil_tensor* tensors;      // これから渡すすべてのテンソル。n_tensors 個。呼び出しの間だけ有効ならよい
-  const float* rope_factors;  // RoPE の周波数を割る値(head_dim / 2 個)。NULL ならそのまま。呼び出しの間だけ有効ならよい
+  const float* rope_factors;  // RoPE の周波数を割る値(回す要素の数の半分の個数)。NULL ならそのまま。呼び出しの間だけ有効ならよい
   uint32_t rope_dims;     // ヘッドの先頭から、RoPE で回す要素の数。0 は全部
   // 線形 Attention。ヘッドの次元は 128。Q と K のヘッドは、V のヘッドが番号の余りで分け合う。なければ 0
   uint32_t linear_heads, linear_key_heads, linear_kernel;
@@ -162,6 +174,8 @@ typedef struct densil_config {
   float attn_scale;       // Q と K の内積に掛ける。0 なら 1 / √head_dim
   float rope_scale;       // 余弦と正弦に掛ける(YaRN)。標準は 1
   float temp_beta, temp_origin;  // Q に 1 + temp_beta * ln(1 + ⌊位置 / temp_origin⌋) を掛ける。0 なら掛けない
+  // window が 0 の層の、KV のヘッド数とヘッドの次元。0 なら n_kv_head と head_dim と同じ
+  uint32_t global_kv_heads, global_head_dim;
 } densil_config;
 
 // 1 つの系列の、確定した KV。表の i 番目は、位置 256i〜256i+255 を持つブロックの番号。
@@ -258,9 +272,9 @@ typedef struct densil_layer_time {
   uint64_t begin, cpu_done, igpu_done, end;
 } densil_layer_time;
 
-static_assert(sizeof(densil_layer) == 24, "densil_layer");
-static_assert(sizeof(densil_draft_config) == 72, "densil_draft_config");
-static_assert(sizeof(densil_config) == 184, "densil_config");
+static_assert(sizeof(densil_layer) == 28, "densil_layer");
+static_assert(sizeof(densil_draft_config) == 80, "densil_draft_config");
+static_assert(sizeof(densil_config) == 192, "densil_config");
 static_assert(sizeof(densil_tensor) == 40, "densil_tensor");
 static_assert(sizeof(densil_seq) == 32, "densil_seq");
 static_assert(sizeof(densil_token) == 12, "densil_token");
@@ -304,7 +318,7 @@ DENSIL_API densil_status densil_step_commit(densil_engine* e, uint64_t ticket, c
 
 // 続きの候補を求める。ids は [n][block - 1][top_k]、scores は [n][block - 1][前の候補][候補]。
 // 先頭の位置では、前の候補によらず同じ値になる。
-// MTP では、どの位置の点数も前の位置の 1 番目に続くものだけで、scores は [n][block - 1][候補]。
+// MTP と ASSISTANT では、どの位置の点数も前の位置の 1 番目に続くものだけで、scores は [n][block - 1][候補]。
 // depth(NULL 可)には、求めた位置の数を返す。その先の ids と scores は書かない。
 DENSIL_API densil_status densil_draft_run(densil_engine* e, const densil_draft* d, uint32_t n, uint32_t* ids, float* scores, uint32_t* depth);
 

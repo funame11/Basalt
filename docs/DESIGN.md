@@ -256,7 +256,7 @@ As a result, **the output stays bit-for-bit the same even if roles and shares ch
 - DFlash-2 produces 16 candidates for each of 15 positions at once. Using scores for how well neighboring candidates fit together, branches grow from the most likely ones to form a tree.
 - The number of tokens to check, T, is chosen at each step to maximize expected tokens ÷ expected time. In the engine the time jumps after T = 8, so most steps use about 8.
 - Candidate probabilities are higher than the actual accuracy (80% on average against 71%). Correcting them with a temperature of about 1.7 improved the tree slightly. The correction is updated from acceptance results while running.
-- Instead of DFlash-2, the MTP layer that comes with a model or a small model with the same vocabulary can draft. Both work one position at a time, so they continue only while the expected gain is worth the time (`PHASE4.md` 5).
+- Instead of DFlash-2, MTP (the layer that comes with a model, or the separate file of Gemma 4) or a small model with the same vocabulary can draft. Both work one position at a time, so they continue only while the expected gain is worth the time (`PHASE4.md` 5).
 - When the same text keeps recurring in a conversation, n-gram candidates from earlier text are used as well.
 - To check, the engine first samples from the main model's distribution and advances if a candidate matches. The output distribution is the same as without speculation.
 
@@ -305,6 +305,15 @@ In Qwen3.8 27B, 48 of the 64 layers use linear attention (Gated DeltaNet) and 16
 - **A prefix can be reused only from a saved length.** Up to 8 copies of about 157 MB each are kept in RAM: 8 tokens before the end of an input, where it diverges from other inputs, and at the full length when a request ends.
 - **Each sequence needs a lot of VRAM.** On 8 GB, more simultaneous requests leave too little room for the drafter or for streaming. The server's default is the highest number that loses nothing compared with one request.
 - **The built-in model uses GSQ-RCO, whose attention is small too.** The widely used Q4_K_M keeps attention and the output head in 8-bit, so the part on the GPU alone is 8.6 GB. Densil reduces attention only when asked, with `densil convert --quant-attention`. [QUALITY.md](QUALITY.md) compares the options.
+
+### 6.11 Gemma 4
+
+The 12B and 31B sizes are supported. The other sizes (E2B, E4B and the 26B MoE) use different mechanisms, such as sharing KV between layers, and are refused before loading.
+
+- **Attention sizes depend on the kind of layer.** One layer in six is global, with heads twice the size of those in local layers and fewer KV heads. Each kind already has its own area of KV blocks, so allocation works as before.
+- **The activation function is GELU.** To get the same result on the CPU and the GPU, it is computed from the same approximation of the exponential as SwiGLU (`NUMERICS.md`).
+- **The official MTP reads the main model's KV.** It has none of its own, so it needs only about 0.5 GB of VRAM for 12B. Drafting also needs the features of the main model's last token. One set is kept per KV block and written together with the KV. A new request always computes at least one token before drafting, even when it reuses a prefix, so the features are always the right ones.
+- **A drafter can be used even when attention weights are sent at every step.** The attention weights of 31B do not all fit in 8 GB of VRAM. Loading a drafter means sending more, but advancing more tokens per step can outweigh that. The predicted speed decides.
 
 ## 7. Settled decisions
 

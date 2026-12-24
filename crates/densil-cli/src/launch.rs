@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct Launch {
     /// Model name (muse or qwen3.8), a .gguf or .dnst file, or hf:owner/name on Hugging Face. If left out, choose from a list
     model: Option<String>,
-    /// Drafter for a .gguf or hf: model: a DFlash-2 drafter, or a small model from the same family. A GGUF file, or hf:owner/name
+    /// Drafter for a .gguf or hf: model: a DFlash-2 drafter, Gemma 4's MTP file, or a small model from the same family. A GGUF file, or hf:owner/name
     #[arg(long, value_name = "GGUF")]
     draft: Option<PathBuf>,
     /// Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder

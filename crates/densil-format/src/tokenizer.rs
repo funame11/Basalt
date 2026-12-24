@@ -38,20 +38,22 @@ const ENDS: [&str; 7] = [
 ];
 /// Llama 3 の分割規則の名前。
 pub const LLAMA3: [&str; 3] = ["llama-bpe", "llama3", "llama-v3"];
+/// Gemma 4 の語彙。空白を「▁」で表し、語彙にない文字は `<0xE3>` のようなバイトのトークンで書く。
+pub const GEMMA4: &str = "gemma4";
 /// Mistral の分割規則の名前。
 pub const TEKKEN: [&str; 2] = ["tekken", "pixtral"];
 
 impl TokenizerSpec {
     pub fn from_meta(m: &Meta) -> Result<Self> {
         let model = m.str("tokenizer.ggml.model")?;
-        if model != "gpt2" {
+        if !["gpt2", GEMMA4].contains(&model) {
             return Err(Error::unsupported(tr!(
                 "tokenizer {model} (only BPE can be used)",
                 "トークナイザ {model}(BPE だけに対応)"
             )));
         }
         let tokens = m.strings("tokenizer.ggml.tokens")?;
-        let types = m.u32s("tokenizer.ggml.token_type")?;
+        let mut types = m.u32s("tokenizer.ggml.token_type")?;
         if types.len() != tokens.len() {
             return Err(Error::format(pick(
                 "the numbers of tokens and token types do not match",
@@ -78,10 +80,24 @@ impl TokenizerSpec {
                 stops.push(i as u32);
             }
         }
+        let bos = id("bos_token_id")?;
+        // 分割規則の名前はなく、終わりの印にも制御トークンの種別が付いていない
+        let gemma = model == GEMMA4;
+        if gemma {
+            stops.extend(tokens.iter().enumerate().filter_map(|(i, t)| {
+                let end = ["<eos>", "<turn|>", "<|tool_response>"].contains(&t.as_str());
+                end.then_some(i as u32)
+            }));
+            for &s in &stops {
+                types[s as usize] = CONTROL;
+            }
+        }
+        let pre = match gemma {
+            true => GEMMA4,
+            false => m.str("tokenizer.ggml.pre")?,
+        };
         let mut seen = std::collections::HashSet::new();
         stops.retain(|&t| seen.insert(t));
-        let bos = id("bos_token_id")?;
-        let pre = m.str("tokenizer.ggml.pre")?;
         Ok(Self {
             pre: pre.to_owned(),
             merges: m.strings("tokenizer.ggml.merges")?,
@@ -90,7 +106,8 @@ impl TokenizerSpec {
             // 書かれていなければ、llama.cpp と同じく Llama 3 と Mistral の語彙でだけ付ける
             add_bos: m
                 .bool_opt("tokenizer.ggml.add_bos_token")?
-                .unwrap_or_else(|| LLAMA3.contains(&pre) || TEKKEN.contains(&pre)),
+                .unwrap_or_else(|| LLAMA3.contains(&pre) || TEKKEN.contains(&pre))
+                || gemma,
             chat_template: match m.get("tokenizer.chat_template") {
                 Some(Value::Str(s)) => Some(s.clone()),
                 _ => None,

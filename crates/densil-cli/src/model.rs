@@ -188,6 +188,11 @@ pub fn inspect(a: Inspect) -> Result<()> {
                 "Drafter (MTP, comes with the model)",
                 "ドラフター(MTP、本体に付属)"
             ),
+            Drafter::Assistant => say!(
+                "Drafter (Gemma 4 MTP, {} layers that read the model's KV)",
+                "ドラフター(Gemma 4 の MTP、本体の KV を読む {} 層)",
+                dr.config.n_layer
+            ),
         }
         line(
             pick("total", "合計"),

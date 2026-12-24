@@ -19,7 +19,7 @@ const SITE: &str = "https://huggingface.co";
 const HEAD: u64 = 32 << 20;
 
 /// 同じ GGUF の llama.cpp と、`docs/QUALITY.md` の許容差で一致したファイルの SHA-256。
-const VERIFIED: [&str; 11] = [
+const VERIFIED: [&str; 13] = [
     // Muse-Glimmer-1.5-30B-INT4-Q4_K
     "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
     // Qwen3.8-27B-GSQ-RCO-IQ3_S
@@ -42,6 +42,10 @@ const VERIFIED: [&str; 11] = [
     "8e8deaf84e54b420f5bb4ec59938d75319a8ee1c2fe1c3173eb6941e3a55bd07",
     // Qwen2.5-7B-Instruct-Q4_0(bartowski)
     "b878c7e0729b96b9cb0c9f1a8e944a8b20d5d09df811540537f09c85a065b5c2",
+    // gemma-4-12b-it-Q4_K_M(unsloth)
+    "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
+    // gemma-4-31B-it-Q4_K_M(unsloth)
+    "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84",
 ];
 
 /// 取得するファイル。中身が後から変わらないよう、版と SHA-256 まで決めておく。
@@ -217,7 +221,8 @@ fn role(path: &str) -> Role {
     let s = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     let starts = |v: &[&str]| v.iter().any(|p| s.starts_with(p));
     match () {
-        _ if starts(&["dflash"]) => Role::Drafter,
+        // Gemma 4 の MTP は、別のファイルのまま使える
+        _ if starts(&["dflash", "mtp-gemma-4"]) => Role::Drafter,
         _ if starts(&["mtp-", "imatrix"]) || s.contains("mmproj") || s.contains("-of-0") => {
             Role::Other
         }
@@ -271,9 +276,15 @@ impl Repo {
         })
     }
 
-    /// 一緒に配布されている DFlash-2 のドラフター。どれも 4 bit に変換するので、8 bit のもので足りる。
+    /// 一緒に配布されている、DFlash-2 か Gemma 4 の MTP のドラフター。精度は 8 bit で足りる。
     pub fn drafter(&self) -> Option<Source<'_>> {
-        let all = || self.files.iter().filter(|e| role(&e.path) == Role::Drafter);
+        // Gemma 4 の DFlash-2 には、まだ対応していない
+        let gemma = |e: &Entry| e.path.to_ascii_lowercase().contains("gemma-4");
+        let fits = |e: &&Entry| !gemma(e) || !e.path.to_ascii_lowercase().contains("dflash");
+        let all = || {
+            let own = self.files.iter().filter(|e| role(&e.path) == Role::Drafter);
+            own.filter(fits)
+        };
         let best = all().find(|e| e.path.to_ascii_uppercase().contains("Q8_0"));
         best.or_else(|| all().next_back()).map(|e| self.source(e))
     }
@@ -517,6 +528,13 @@ mod tests {
         let at = r.file("sub/big.GGUF").unwrap().place(Path::new("d"));
         assert_eq!(at, Path::new("d/hf/o/n/abababab/big.GGUF"));
         assert!(r.file("../out.gguf").is_err() && files(&Value::Null).is_err());
+        // Gemma 4 では、一緒に置かれた DFlash-2 ではなく MTP を選ぶ
+        let mut g = r;
+        g.files.retain(|e| e.path.contains("dflash"));
+        for (e, name) in g.files.iter_mut().zip(["dflash-gemma-4", "mtp-gemma-4"]) {
+            e.path = format!("{name}-31B-it-Q8_0.gguf");
+        }
+        assert_eq!(g.drafter().unwrap().file, "mtp-gemma-4-31B-it-Q8_0.gguf");
     }
 
     /// 目次が最初に読む分に収まらなければ、もっと読む。

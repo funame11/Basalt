@@ -7,7 +7,8 @@ use crate::{
 };
 use densil_core::lang::{self, Lang};
 use densil_core::{
-    DraftConfig, DraftKind, Drafter, Error, ModelConfig, Result, Structure, TensorRole, pick, tr,
+    DraftConfig, DraftKind, Drafter, Error, LayerConfig, ModelConfig, Result, Structure,
+    TensorRole, pick, tr,
 };
 use densil_format::dnst::{Dnst, Entry, Index};
 use std::ffi::{CStr, c_char, c_void};
@@ -145,6 +146,8 @@ fn features(s: &Structure) -> u32 {
         (!s.pre_norm, ffi::MODEL_NO_PRE_NORM),
         (s.wide_qk_norm, ffi::MODEL_WIDE_QK_NORM),
         (s.global_scaling, ffi::MODEL_GLOBAL_SCALING),
+        (s.v_norm, ffi::MODEL_V_NORM),
+        (s.gelu, ffi::MODEL_GELU),
     ]
     .iter()
     .map(|&(on, bit)| if on { bit } else { 0 })
@@ -272,19 +275,28 @@ impl Native {
             Some(_) => (c.states, c.saved_states),
             None => (0, 0),
         };
+        let layer = |l: &LayerConfig| ffi::Layer {
+            ffn_place: 0,
+            ffn_copies: 1,
+            attn_place: 0,
+            window: l.window.unwrap_or(0),
+            rope_theta: l.rope_theta.unwrap_or(0.0),
+            linear: l.linear.into(),
+            out_scale: l.scale,
+        };
         let layers: Vec<_> = (0..n)
             .map(|i| ffi::Layer {
                 ffn_place: c.places[i],
                 ffn_copies: c.copies[i],
                 attn_place: c.attn_streamed[i].into(),
-                window: m.layers[i].window.unwrap_or(0),
-                rope_theta: m.layers[i].rope_theta.unwrap_or(0.0),
-                linear: m.layers[i].linear.into(),
+                ..layer(&m.layers[i])
             })
             .collect();
+        let own: Vec<_> = d.map_or(&[][..], |d| &d.layers).iter().map(layer).collect();
         let draft = d.map(|d| ffi::DraftConfig {
             kind: d.kind as u32,
-            reserved: 0,
+            d_model: d.d_model,
+            layers: own.as_ptr(),
             n_layer: d.n_layer,
             d_ff: d.d_ff,
             n_head: d.n_head,
@@ -345,6 +357,8 @@ impl Native {
             rope_scale: m.factors.rope,
             temp_beta: m.factors.temperature.map_or(0.0, |t| t.0),
             temp_origin: m.factors.temperature.map_or(0.0, |t| t.1 as f32),
+            global_kv_heads: m.global.map_or(0, |g| g.kv),
+            global_head_dim: m.global.map_or(0, |g| g.dim),
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
         let limits = Limits {
@@ -361,7 +375,7 @@ impl Native {
             draft: d.map(|d| DraftLimits {
                 depth: d.block - 1,
                 top_k: d.top_k,
-                chain: d.kind == Drafter::Mtp,
+                chain: d.kind.chain(),
             }),
         };
         let mut e = std::ptr::null_mut();

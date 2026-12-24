@@ -384,11 +384,12 @@ void cpu_matmul(const Mat& m, int r0, int r1, int T, const Act& x, float* out, b
   }
 }
 
-void cpu_swiglu(size_t n, const float* g, const float* u, float* p) {
+void cpu_activate(size_t n, const float* g, const float* u, float* p, bool gelu) {
   const __m256 one = _mm256_set1_ps(1.f), sign = _mm256_set1_ps(-0.f);
   for (size_t i = 0; i < n; i += 8) {
     const __m256 x = _mm256_loadu_ps(g + i);
-    const __m256 s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_xor_ps(x, sign))));
+    const __m256 y = gelu ? _mm256_mul_ps(x, _mm256_fmadd_ps(_mm256_mul_ps(x, x), _mm256_set1_ps(GELU_CUBIC), _mm256_set1_ps(GELU_LINEAR))) : x;
+    const __m256 s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_xor_ps(y, sign))));
     _mm256_storeu_ps(p + i, _mm256_mul_ps(s, _mm256_loadu_ps(u + i)));
   }
 }

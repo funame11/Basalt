@@ -49,11 +49,11 @@ __device__ float block_sum(float v, float* sh) {
   __syncthreads();
   return v;
 }
-__global__ void k_add(const float* add, const float* post, float eps, float scale, float* tmp, float* h, int n, int T) {
+__global__ void k_add(const float* add, const float* post, float eps, float scale, float after, float* tmp, float* h, int n, int T) {
   __shared__ float sh[VB / 32];
   const int t = blockIdx.x, tid = threadIdx.x;
   if (!post) {
-    for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += add[size_t(i) * T + t] * scale;
+    for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] = (h[size_t(i) * T + t] + add[size_t(i) * T + t] * scale) * after;
     return;
   }
   float s = 0;
@@ -63,7 +63,7 @@ __global__ void k_add(const float* add, const float* post, float eps, float scal
     s += v * v;
   }
   const float r = rsqrtf(block_sum(s, sh) / n + eps);
-  for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += tmp[size_t(i) * T + t] * r * post[i] * scale;
+  for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] = (h[size_t(i) * T + t] + tmp[size_t(i) * T + t] * r * post[i] * scale) * after;
 }
 __global__ void k_quantize(const float* h, const float* w, float eps, int n, int T, const uint32_t* map, int O, int8_t* q, float* xsum, float* xs, int* sub) {
   __shared__ float sh[VB / 32];
@@ -118,8 +118,13 @@ __device__ float exp_poly(float x) {
   p = fmaf(p, r, 1.f);
   return p * __int_as_float((int(n) + 127) << 23);
 }
-__global__ void k_swiglu(const float* g, const float* u, float* p, int n) {
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = g[i] / (1.f + exp_poly(-g[i])) * u[i];
+// どちらも x / (1 + e^-y)。SiLU では y = x、GELU では (1 + tanh(z)) / 2 = 1 / (1 + e^-2z) を使って y を決める
+template <bool GELU>
+__global__ void k_activate(const float* g, const float* u, float* p, int n) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    const float x = g[i], y = GELU ? x * fmaf(x * x, GELU_CUBIC, GELU_LINEAR) : x;
+    p[i] = x / (1.f + exp_poly(-y)) * u[i];
+  }
 }
 __global__ void k_copy(const int* a, int* b, int n) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) b[i] = a[i];
@@ -166,7 +171,19 @@ __global__ void k_squares(const float* in, const float* bias, int qn, int kn, in
 // 構造によって加わる処理。ないものは空
 struct QkvExtra {
   const float *bias, *squares, *temp;
+  bool v_norm;
 };
+// 1 ヘッドの二乗和。1 スレッドが 1 要素を持つ
+template <int HD>
+__device__ float head_sum(float e, float* sh) {
+  for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(~0u, e, o);
+  if (threadIdx.x % 32 == 0) sh[threadIdx.x / 32] = e;
+  __syncthreads();
+  e = sh[0];
+  for (int i = 1; i < HD / 32; ++i) e += sh[i];
+  __syncthreads();
+  return e;
+}
 template <bool Q8, int HD>
 __global__ void k_qkv(const float* in, const float* qn, const float* kn, float eps, const float2* rope, int rope_dims, bool halves, QkvExtra more, KvArgs c, int heads, int T, float* q) {
   __shared__ float s[HD], sh[HD / 32];
@@ -175,13 +192,8 @@ __global__ void k_qkv(const float* in, const float* qn, const float* kn, float e
   // Q、K、V は縦に並ぶので、K のヘッドは Q の続きの番号になる
   float x = in[size_t(h * HD + d) * T + t];
   if (more.bias) x += more.bias[h * HD + d];
-  float e = x * x;
-  for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(~0u, e, o);
-  if (d % 32 == 0) sh[d / 32] = e;
-  __syncthreads();
   if (qn || kn) {
-    e = sh[0];
-    for (int i = 1; i < HD / 32; ++i) e += sh[i];
+    const float e = head_sum<HD>(x * x, sh);
     if (more.squares) x *= rsqrtf(more.squares[(isq ? 0 : T) + t] + eps) * (isq ? qn[h * HD + d] : kn[(h - heads) * HD + d]);
     else x *= rsqrtf(e / HD + eps) * (isq ? qn[d] : kn[d]);
   }
@@ -199,6 +211,7 @@ __global__ void k_qkv(const float* in, const float* qn, const float* kn, float e
   const int kh = h - heads;
   float v = in[size_t((h + c.kv_heads) * HD + d) * T + t];
   if (more.bias) v += more.bias[(h + c.kv_heads) * HD + d];
+  if (more.v_norm) v *= rsqrtf(head_sum<HD>(v * v, sh) / HD + eps);
   const size_t at = size_t(kh) * MAX_BATCH + t;
   if constexpr (Q8) {
     store_q8<HD>(x, reinterpret_cast<int8_t*>(c.tk) + at * HD, c.tks + at, sh);
@@ -370,11 +383,11 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
       }
     __syncthreads();
   }
-  if (tid < HD)
+  for (int d = tid; d < HD; d += 256)
 #pragma unroll
     for (int h = 0; h < NQ; ++h) {
-      const size_t o = size_t((h0 + h) * HD + tid) * T + t;
-      const float v = q[h][tid] / Z[h];
+      const size_t o = size_t((h0 + h) * HD + d) * T + t;
+      const float v = q[h][d] / Z[h];
       out[o] = gate ? v / (1.f + expf(-gate[o])) : v;
     }
 }
@@ -997,13 +1010,14 @@ void Gpu::matmul(const Mat& m, const Act& x, int T, float* out) {
   LAUNCHED();
 }
 void Gpu::vec(const Vec& v, const Act& x, float* tmp) {
-  if (v.add) k_add<<<v.T, VB, 0, d->s>>>(v.add, v.post, v.post_eps, v.scale, tmp, v.h, v.n, v.T);
+  if (v.add) k_add<<<v.T, VB, 0, d->s>>>(v.add, v.post, v.post_eps, v.scale, v.after, tmp, v.h, v.n, v.T);
   const int O = v.map ? v.outputs : v.T;
   if (O) k_quantize<<<O, VB, 0, d->s>>>(v.h, v.norm, v.eps, v.n, v.T, v.map, O, x.q, x.sum, x.scale, x.sub);
   LAUNCHED();
 }
-void Gpu::swiglu(const float* gate_up, float* p, int ff, int T) {
-  k_swiglu<<<64, 256, 0, d->s>>>(gate_up, gate_up + size_t(ff) * T, p, ff * T);
+void Gpu::activate(const float* gate_up, float* p, int ff, int T, bool gelu) {
+  const auto run = [&](auto kernel) { kernel<<<64, 256, 0, d->s>>>(gate_up, gate_up + size_t(ff) * T, p, ff * T); };
+  gelu ? run(k_activate<true>) : run(k_activate<false>);
   LAUNCHED();
 }
 void Gpu::reserve_kv(KvPool& p) {
@@ -1021,7 +1035,8 @@ static KvArgs args(const KvPool& p, int layer, int window, int first = 0) {
 // ヘッドの次元ごとに作ったカーネルを選ぶ
 template <class F>
 static void by_dim(int dim, F&& f) {
-  if (dim == 256) f(std::integral_constant<int, 256>{});
+  if (dim == 512) f(std::integral_constant<int, 512>{});
+  else if (dim == 256) f(std::integral_constant<int, 256>{});
   else f(std::integral_constant<int, 128>{});
 }
 void Gpu::squares(const float* in, const float* bias, int q, int k, int T, float* out) {
@@ -1030,7 +1045,7 @@ void Gpu::squares(const float* in, const float* bias, int q, int k, int T, float
 }
 void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
   const auto run = [&](auto kernel) {
-    kernel<<<(a.heads + a.kv->heads) * T, a.kv->dim, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.rope_dims, a.halves, QkvExtra{a.bias, a.squares, a.temp}, args(*a.kv, a.layer, a.window, a.first), a.heads, T, q);
+    kernel<<<(a.heads + (a.only_q ? 0 : a.kv->heads)) * T, a.kv->dim, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.rope_dims, a.halves, QkvExtra{a.bias, a.squares, a.temp, a.v_norm}, args(*a.kv, a.layer, a.window, a.first), a.heads, T, q);
   };
   by_dim(a.kv->dim, [&](auto dim) {
     if (a.kv->q8) run(k_qkv<true, decltype(dim)::value>);
@@ -1040,7 +1055,7 @@ void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
 }
 void Gpu::attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out) {
   const int per = a.heads / a.kv->heads, nq = !(per % 8) ? 8 : !(per % 4) ? 4 : !(per % 6) ? 6 : 1;
-  const float scale = a.scale > 0 ? a.scale : a.kv->dim == 128 ? 0.08838834764f : 0.0625f;  // 1 / sqrt(dim)
+  const float scale = a.scale > 0 ? a.scale : a.kv->dim == 128 ? 0.08838834764f : a.kv->dim == 256 ? 0.0625f : 0.04419417382f;  // 1 / sqrt(dim)
   const auto run = [&](auto kernel) {
     kernel<<<a.heads / nq * T, 256, 0, d->s>>>(q, args(*a.kv, a.layer, a.window), r.batch, a.kv->q8 ? r.global : r.local, r.stride, gate, scale, a.heads, per, T, out);
   };

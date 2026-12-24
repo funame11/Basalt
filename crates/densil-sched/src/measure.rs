@@ -54,6 +54,7 @@ pub(crate) fn synthetic(d: u32, ff: u32, layers: &[Layer]) -> Index {
         n_head: heads,
         n_kv_head: heads / 4,
         head_dim: 128,
+        global: None,
         vocab: VOCAB,
         context: 256,
         norm_eps: 1e-6,
@@ -66,6 +67,7 @@ pub(crate) fn synthetic(d: u32, ff: u32, layers: &[Layer]) -> Index {
                 window: None,
                 rope_theta: Some(10_000.0),
                 linear: l.linear,
+                ..LayerConfig::default()
             })
             .collect(),
         structure: Structure {
@@ -106,7 +108,7 @@ pub(crate) fn synthetic(d: u32, ff: u32, layers: &[Layer]) -> Index {
     };
     use TensorKind::*;
     let f = Encoding::F32;
-    let (q, kv) = (model.q_dim(), model.kv_dim());
+    let (q, kv) = model.widths(None);
     add(TokenEmbd, None, BASE, VOCAB, d);
     add(OutputNorm, None, f, 1, d);
     add(Output, None, BASE, VOCAB, d);

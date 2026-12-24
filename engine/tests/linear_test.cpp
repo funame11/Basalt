@@ -218,7 +218,7 @@ struct Handle {
     for (uint32_t l = 0; l < LAYERS; ++l) {
       const char c = char(places[l] | 32);
       const uint32_t p = c == 'g' ? 0 : c == 's' ? 1 : 2;
-      ls.push_back({p, 1u << p, places[l] >= 'a', 0, full(l) ? THETA : 0.f, !full(l)});
+      ls.push_back({p, 1u << p, places[l] >= 'a', 0, full(l) ? THETA : 0.f, !full(l), 1});
     }
     densil_config c{};
     c.n_layer = LAYERS, c.d_model = D, c.d_ff = FF, c.n_head = HEADS, c.n_kv_head = 1, c.head_dim = HD, c.vocab = V;

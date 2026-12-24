@@ -1,6 +1,6 @@
 <sub><a href="../FORMAT.md">English</a> · <b>日本語</b></sub>
 
-# `.dnst` v3
+# `.dnst` v4
 
 本体、ドラフター、トークナイザを 1 つにまとめたファイル形式。読み書きは `crates/densil-format/src/dnst.rs` だけが行い、計算エンジンにはメモリ上の位置だけを渡す。
 
@@ -19,7 +19,7 @@
 | 位置 | 型 | 内容 |
 |---|---|---|
 | 0 | 8 バイト | `DNSLDNST` |
-| 8 | u32 | バージョン。2 |
+| 8 | u32 | バージョン。4 |
 | 12 | u32 | ヘッダーの大きさ。4096 |
 | 16 | u64 | ファイル全体の大きさ |
 | 24 | u64 | 目次の位置 |
@@ -27,7 +27,7 @@
 | 40 | 32 バイト | 目次の BLAKE3 |
 | 72 | 32 バイト | 0〜71 バイト目の BLAKE3 |
 
-バージョン 1〜3 を読める。互換性のない変更をしたときは番号を増やす。2 では、目次に `first_row`、`from`、`source` を足した。3 では、`model.factors` と、`model.structure` の項目を足した。
+バージョン 1〜4 を読める。互換性のない変更をしたときは番号を増やす。2 では、目次に `first_row`、`from`、`source` を足した。3 では、`model.factors` と、`model.structure` の項目を足した。4 では、`model.layers[].scale`、`model.global`、`model.structure` の項目と、Gemma 4 のドラフターの `kind`、`layers`、`global_head_dim` を足した。
 
 ### 目次
 
@@ -36,11 +36,11 @@
 | `name`、`model`、`sampling` | モデル名、構造(`densil_core::ModelConfig`)、推奨のサンプリング設定 |
 | `tensors` | 本体のテンソル。名前、形式、`first_row`、行数、列数、`factor`、位置、大きさ、BLAKE3、`from`。`factor` は行列積の結果に掛ける数で、なければ 1 |
 | `tokenizer` | トークナイザの定義(JSON)の位置、大きさ、BLAKE3 |
-| `draft` | 専用のドラフター(DFlash-2)。設定とテンソルの一覧。なければ `null` |
+| `draft` | 本体とは別のドラフター(DFlash-2 か、Gemma 4 の MTP)。設定とテンソルの一覧。なければ `null` |
 | `mtp` | 本体に付属する MTP。`draft` と同じ形。なければ項目ごと省く |
 | `source` | 元の GGUF から読むテンソルがあるときの、そのパスと大きさ |
 
-`model.structure` は系列ごとの計算の違いで、書かれていない古いファイルは Muse Glimmer として読む。`model.layers[].linear` は線形 Attention の層を表し、寸法は `model.linear` にある。`model.rope_factors` は GGUF の `rope_freqs.weight` から移す。出力ヘッドのない GGUF では、`token_embd` を `output` としても格納する。
+`model.structure` は系列ごとの計算の違いで、書かれていない古いファイルは Muse Glimmer として読む。`model.layers[].linear` は線形 Attention の層を表し、寸法は `model.linear` にある。`model.global` は、ローカル層と違うときの、グローバル層の KV のヘッド数とヘッドの次元。`model.layers[].scale` は、GGUF の `layer_output_scale.weight` から移す。`model.rope_factors` は GGUF の `rope_freqs.weight` から移す。出力ヘッドのない GGUF では、`token_embd` を `output` としても格納する。
 
 テンソル名は GGUF と同じ。ベクトルは 1 行の行列として扱う。
 
@@ -54,7 +54,11 @@
 |---|---|---|
 | `f32`、`f16`、`bf16` | 1024、512、512 | そのまま |
 | `int4_group` | 133(4.156 bit) | 下記 |
-| `q4_k`、`q6_k` | 144、210 | ggml と同じブロック |
+| `q2_k`、`q3_k`、`q4_k`、`q5_k`、`q6_k` | 84、110、144、176、210 | ggml と同じブロック |
+| `q2_0`、`q4_0`、`q4_1`、`q5_0`、`q5_1`、`q8_0` | 72、144、160、176、192、272 | ggml と同じブロック |
+| `iq1_s`、`iq1_m`、`iq2_xxs`、`iq2_xs`、`iq2_s` | 50、56、66、74、82 | ggml と同じブロック |
+| `iq3_xxs`、`iq3_s`、`iq4_xs`、`iq4_nl` | 98、110、136、144 | ggml と同じブロック |
+| `mxfp4`、`nvfp4` | 136、144 | ggml と同じブロック |
 
 ### `int4_group`
 
@@ -81,6 +85,8 @@
 
 - **`densil launch <モデル.gguf>` は重みを写さない。** 元のまま使うテンソルは `from` で GGUF の中を指し、形式を変えるものとドラフターだけをこのファイルに書く。`int4_group` には移さない。
 - Qwen3.5〜3.8 の `attn_q` は、ヘッドごとに Q とゲートが並んでいるので、`attn_q` と `attn_gate` に分ける。GGUF の `post_attention_norm` は FFN の前の正規化なので、`ffn_norm` として格納する。
+- Gemma 4 のグローバル層では、V が K と同じ行列なので、V を省いたファイルがある。そのときは、`attn_v` が `attn_k` の中身を指す。
+- Gemma 4 の MTP のファイルは、形式を変えずに `draft` に格納する。`nextn.pre_projection` は `nextn.eh_proj`、`token_embd` は `output` とする。`rope_freqs` は本体と同じでなければならない。
 - Qwen3.5〜3.8 の GGUF に MTP の層があれば、`mtp` に格納する。形式は変えない。
 - 画像の入力は格納しない。
 

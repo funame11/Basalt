@@ -586,6 +586,10 @@ impl Scheduler {
         if !self.drafting() || (self.small.is_none() && self.limits.draft.is_none()) {
             return Ok(None);
         }
+        // 確定したトークンがまだない列では、本体の特徴がなく、候補を出せないものがある
+        if self.small.is_none() && ready.iter().any(|&i| self.active[i].track.is_empty()) {
+            return Ok(None);
+        }
         if self.rest > 0 {
             self.rest -= 1;
             return Ok(None);

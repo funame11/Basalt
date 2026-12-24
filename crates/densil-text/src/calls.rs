@@ -11,7 +11,8 @@
 //! Qwen は同じ内容を `<tool_call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n</function>\n</tool_call>`
 //! と書く。文字列はそのまま、ほかの値は JSON で書かれる。どちらかは、関数の定義で決まる。
 //!
-//! Qwen3 と Mistral は、引数の全体を 1 つの JSON のオブジェクトで書く。
+//! Qwen3 と Mistral は、引数の全体を 1 つの JSON のオブジェクトで書く。Gemma 4 も 1 つのオブジェクトで書くが、
+//! `{city:<|"|>東京<|"|>,days:3}` のように、キーを引用符で囲まず、文字列を専用のトークンで囲む。
 
 use crate::grammar::{Function, Kind, kind};
 use serde_json::Value;
@@ -74,8 +75,11 @@ pub struct Json {
     /// 続けて呼ぶときに、間に書くもの。
     pub(crate) between: &'static str,
     pub(crate) open: &'static str,
+    /// Gemma の書き方では、引数の書き出しと同じ `{`。
     pub(crate) named: &'static str,
     pub(crate) end: &'static str,
+    /// 引数が JSON ではなく、Gemma の書き方か。
+    pub(crate) gemma: bool,
 }
 
 pub static QWEN3: Json = Json {
@@ -85,6 +89,7 @@ pub static QWEN3: Json = Json {
     open: "\n{\"name\": \"",
     named: "\", \"arguments\": ",
     end: "}\n</tool_call>",
+    gemma: false,
 };
 
 /// 名前と `[ARGS]` の間に、`[CALL_ID]` と 9 文字の番号が入ることもある。
@@ -95,26 +100,67 @@ pub static MISTRAL: Json = Json {
     open: "",
     named: "[ARGS]",
     end: "",
+    gemma: false,
 };
+
+pub static GEMMA: Json = Json {
+    mark: "<|tool_call>",
+    special: false,
+    between: "",
+    open: "call:",
+    named: "{",
+    end: "<tool_call|>",
+    gemma: true,
+};
+
+/// Gemma の書き方で、文字列の前後に付くもの。
+pub(crate) const QUOTE: &str = "<|\"|>";
 
 pub(crate) const CALL_ID: &str = "[CALL_ID]";
 
-/// 分かれて届く JSON の、最初の値(オブジェクト)が終わる位置を探す。
+/// 分かれて届く JSON か Gemma の書き方の、最初の値(オブジェクト)が終わる位置を探す。
 #[derive(Default)]
 pub(crate) struct Object {
     depth: usize,
     string: bool,
     escape: bool,
+    /// Gemma の書き方か。`matched` は、`QUOTE` のうち直前まで届いた長さ。
+    gemma: bool,
+    matched: usize,
 }
 
 impl Object {
+    pub(crate) fn new(gemma: bool) -> Self {
+        Self {
+            gemma,
+            ..Self::default()
+        }
+    }
+
+    /// `b` が、文字列の始まりか終わりの最後のバイトか。
+    fn quote(&mut self, b: u8) -> bool {
+        if !self.gemma {
+            return b == b'"';
+        }
+        // 同じバイトは `|` だけで、途中からのやり直しは先頭の `<` だけを見ればよい
+        let next = QUOTE.as_bytes()[self.matched] == b;
+        self.matched = if next {
+            self.matched + 1
+        } else {
+            usize::from(b == b'<')
+        };
+        let whole = self.matched == QUOTE.len();
+        self.matched %= QUOTE.len();
+        whole
+    }
+
     /// `s` の中で終われば、その次の位置を返す。
     pub(crate) fn end(&mut self, s: &str) -> Option<usize> {
         for (i, b) in s.bytes().enumerate() {
             match (self.string, b) {
                 (true, _) if self.escape => self.escape = false,
-                (true, b'\\') => self.escape = true,
-                (_, b'"') => self.string = !self.string,
+                (true, b'\\') if !self.gemma => self.escape = true,
+                (_, b) if self.quote(b) => self.string = !self.string,
                 (false, b'{' | b'[') => self.depth += 1,
                 (false, b'}' | b']') => {
                     self.depth = self.depth.saturating_sub(1);
@@ -129,9 +175,87 @@ impl Object {
     }
 }
 
+/// Gemma の書き方を、届いた分ずつ JSON に変える。
+#[derive(Default)]
+struct Gemma {
+    /// 外側から順に、オブジェクトなら `true`、配列なら `false`。
+    stack: Vec<bool>,
+    string: bool,
+    /// 次に書かれる語がキーか。
+    key: bool,
+}
+
+impl Gemma {
+    /// 変えられる分を `s` から取り除いて `out` に足し、一番外側が閉じたら `true` を返す。
+    fn take(&mut self, s: &mut String, out: &mut String) -> bool {
+        loop {
+            if self.string {
+                let end = s.find(QUOTE);
+                let n = end.unwrap_or(s.len() - partial(s, QUOTE));
+                out.push_str(&escaped(&s[..n]));
+                s.drain(..n);
+                if end.is_none() {
+                    return false;
+                }
+            }
+            if s.starts_with(QUOTE) {
+                s.drain(..QUOTE.len());
+                self.string = !self.string;
+                out.push('"');
+                continue;
+            }
+            let Some(c) = s.chars().next() else {
+                return false;
+            };
+            if QUOTE.starts_with(s.as_str()) {
+                return false;
+            }
+            match c {
+                '{' | '[' => {
+                    self.key = c == '{';
+                    self.stack.push(self.key);
+                    out.push(c);
+                }
+                '}' | ']' => {
+                    // 閉じる記号が食い違っていても、正しい JSON にする
+                    let object = self.stack.pop().unwrap_or(true);
+                    out.push(if object { '}' } else { ']' });
+                    if self.stack.is_empty() {
+                        return true;
+                    }
+                }
+                ',' => {
+                    self.key = self.stack.last() == Some(&true);
+                    out.push_str(", ");
+                }
+                ':' => {
+                    self.key = false;
+                    out.push_str(": ");
+                }
+                c if c.is_whitespace() => {}
+                _ => {
+                    // 語の終わりが届くまで待つ
+                    let ends: &[char] = if self.key { &[':'] } else { &[',', '}', ']'] };
+                    let Some(n) = s.find(ends) else { return false };
+                    let word = s[..n].trim();
+                    let json = serde_json::from_str::<serde::de::IgnoredAny>(word).is_ok();
+                    match json && !self.key {
+                        true => out.push_str(word),
+                        false => out.push_str(&Value::from(word).to_string()),
+                    }
+                    s.drain(..n);
+                    continue;
+                }
+            }
+            s.drain(..c.len_utf8());
+        }
+    }
+}
+
 enum State {
     /// 引数がそのまま JSON で届く。
     Json(Object),
+    Gemma(Gemma),
     /// 関数の名前を待っている。
     Head,
     /// 次の引数か、終わりを待っている。
@@ -183,6 +307,7 @@ impl Arguments {
     pub fn new(function: Option<Function>, syntax: Syntax) -> Self {
         let (syntax, state) = match syntax {
             Syntax::Tags(t) => (t, State::Head),
+            Syntax::Json(j) if j.gemma => (&QWEN, State::Gemma(Gemma::default())),
             Syntax::Json(_) => (&QWEN, State::Json(Object::default())),
         };
         Self {
@@ -229,10 +354,16 @@ impl Arguments {
         }
         self.buffer.push_str(text);
         let mut out = String::new();
+        if let State::Gemma(g) = &mut self.state {
+            if g.take(&mut self.buffer, &mut out) {
+                self.state = State::Done;
+            }
+            return out;
+        }
         let syntax = self.syntax;
         loop {
             match self.state {
-                State::Json(_) => unreachable!("handled above"),
+                State::Json(_) | State::Gemma(_) => unreachable!("handled above"),
                 State::Head => {
                     if self.attribute(syntax.invoke, syntax.named).is_none() {
                         return out;
@@ -347,6 +478,32 @@ mod tests {
             assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), want, "{n}");
             assert!(a.is_complete());
         }
+    }
+
+    /// Gemma の書き方は、入れ子でも、どこで切れて届いても、同じ JSON になる。
+    #[test]
+    fn gemma_arguments_become_json() {
+        let text = "{a:<|\"|>say \"hi\" \\ }<|x|><<|\"|>,b:[1,-2.5,true,{c d:null,e:[]}],f:{},g:bare word,<|\"|>h:<|\"|>:0}";
+        let want = json!({"a": "say \"hi\" \\ }<|x|><", "b": [1, -2.5, true, {"c d": null, "e": []}],
+            "f": {}, "g": "bare word", "h:": 0});
+        let chars: Vec<char> = text.chars().collect();
+        for n in [1, 2, 3, 7, chars.len()] {
+            let mut a = Arguments::new(Some(function()), Syntax::Json(&GEMMA));
+            let (mut o, mut end) = (Object::new(true), None);
+            let mut out = String::new();
+            for (i, c) in chars.chunks(n).enumerate() {
+                let part: String = c.iter().collect();
+                end = end.or(o.end(&part).map(|e| i * n + e));
+                assert!(!a.is_complete());
+                out += &a.push(&part);
+            }
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), want, "{n}");
+            assert!(a.is_complete());
+            assert_eq!(end, Some(chars.len()), "{n}");
+        }
+        let mut a = Arguments::new(None, Syntax::Json(&GEMMA));
+        assert_eq!(a.push("{x:<|\"|>ab<|"), "{\"x\": \"ab");
+        assert_eq!(a.push("c"), "<|c");
     }
 
     #[test]

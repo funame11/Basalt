@@ -231,11 +231,12 @@ fn pool(layers: u64, heads: u32, blocks: u32, each: u64) -> u64 {
 
 /// ローカル層は f16、グローバル層は 1 ベクトルごとに係数を持つ INT8。
 pub fn kv_bytes(c: &ModelConfig, s: Shape) -> u64 {
-    let (dim, heads) = (u64::from(c.head_dim), c.n_kv_head);
     let local = c.layers.iter().filter(|l| l.window.is_some()).count() as u64;
     let linear = c.layers.iter().filter(|l| l.linear).count() as u64;
     let global = c.layers.len() as u64 - local - linear;
-    pool(local, heads, s.local_blocks, dim * 2) + pool(global, heads, s.global_blocks, dim + 4)
+    let (l, g) = (c.heads(true), c.heads(false));
+    pool(local, l.kv, s.local_blocks, u64::from(l.dim) * 2)
+        + pool(global, g.kv, s.global_blocks, u64::from(g.dim) + 4)
 }
 
 /// 線形 Attention の、系列 1 つの全層の状態。行列と、畳み込みがさかのぼる入力(f16)。
@@ -263,7 +264,7 @@ fn linear_work_bytes(c: &ModelConfig) -> u64 {
 /// 行列の入力の、最大の幅。
 fn widest(c: &ModelConfig) -> u32 {
     let linear = c.linear.map_or(0, |l| l.width());
-    c.d_model.max(c.d_ff).max(c.q_dim()).max(linear)
+    c.d_model.max(c.d_ff).max(c.widest().0).max(linear)
 }
 
 /// ドラフターの KV と、ドラフターがあるときだけ増える作業領域。
@@ -276,6 +277,16 @@ fn draft_bytes(d: &DraftConfig, s: Shape, c: &ModelConfig) -> u64 {
         let floats = 4 * width * t + width * u64::from(s.sequences);
         let wider = (2 * width).saturating_sub(widest(c).into());
         return kv + floats * 4 + wider * t * 3 + 8 * PAGE;
+    }
+    if d.kind == Drafter::Assistant {
+        let width = u64::from(c.d_model);
+        // 本体の最後の特徴と、まとめる前の入力。KV のブロックごとの、最後のトークンの特徴
+        let q = d.n_head * d.head_dim.max(d.global_head_dim);
+        let more = |own: u32, main: u32| u64::from(own.saturating_sub(main));
+        let floats = 3 * width + more(q, c.widest().0) + 3 * more(d.d_ff, c.d_ff);
+        let kept = (width * 4).next_multiple_of(PAGE) * u64::from(s.global_blocks);
+        let wider = more((2 * c.d_model).max(d.d_ff).max(q), widest(c));
+        return kept + floats * t * 4 + wider * t * 3 + 8 * PAGE;
     }
     let features = u64::from(d.d_model) * d.target_layers.len() as u64;
     let taps = u64::from(2 * d.conv_kernel * (d.d_model / d.conv_group));
@@ -296,8 +307,8 @@ pub fn work_bytes(c: &ModelConfig, s: Shape) -> u64 {
     let (d, ff, q, kv) = (
         u64::from(c.d_model),
         u64::from(c.d_ff),
-        u64::from(c.q_dim()),
-        u64::from(c.kv_dim()),
+        u64::from(c.widest().0),
+        u64::from(c.widest().1),
     );
     let widest = u64::from(widest(c));
     let (into, out) = c

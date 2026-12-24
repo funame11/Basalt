@@ -47,12 +47,13 @@ print(r.choices[0].message.content)
 | `chat_template_kwargs` | テンプレートに渡す追加の変数 |
 | `mode` | Densil だけの指定。`strict` か `fast` |
 
-| `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 |
-|---|---|---|
-| `none` | テンプレートに渡す | 推論をしない |
-| `minimal` | テンプレートに渡す | `low` と同じ |
-| `low`、`medium`、`xhigh` | 使える | 使える |
-| `high` | 使える | `xhigh` と同じ |
+| `reasoning_effort` | Muse Glimmer 1.5 | Qwen3.8 | Gemma 4 |
+|---|---|---|---|
+| 指定なし | モデルの既定 | モデルの既定 | 推論をしない |
+| `none` | テンプレートに渡す | 推論をしない | 推論をしない |
+| `minimal` | テンプレートに渡す | `low` と同じ | 推論する |
+| `low`、`medium`、`xhigh` | 使える | 使える | 推論する(どれも同じ) |
+| `high` | 使える | `xhigh` と同じ | 推論する |
 
 結果を変える指定で、対応していないもの(`n` が 2 以上、`logprobs`、`logit_bias`、`presence_penalty`、`frequency_penalty`、画像や音声など)は、無視せずに 400 エラーで断る。
 

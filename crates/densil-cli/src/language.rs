@@ -185,8 +185,8 @@ const HELP: &[(&str, &str)] = &[
         "モデルの名前(muse か qwen3.8)、.gguf か .dnst のファイル、または Hugging Face の hf:所有者/名前。省略すると一覧から選ぶ",
     ),
     (
-        "Drafter for a .gguf or hf: model: a DFlash-2 drafter, or a small model from the same family. A GGUF file, or hf:owner/name",
-        ".gguf か hf: のモデルと使うドラフター。DFlash-2 か、同じ系列の小さなモデル。GGUF ファイルか、hf:所有者/名前",
+        "Drafter for a .gguf or hf: model: a DFlash-2 drafter, Gemma 4's MTP file, or a small model from the same family. A GGUF file, or hf:owner/name",
+        ".gguf か hf: のモデルと使うドラフター。DFlash-2、Gemma 4 の MTP のファイル、同じ系列の小さなモデルのどれか。GGUF ファイルか、hf:所有者/名前",
     ),
     (
         "Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder",
@@ -264,8 +264,8 @@ const HELP: &[(&str, &str)] = &[
         "ドラフターを読み込まない。空いた VRAM には FFN を置く",
     ),
     (
-        "Which drafter to use: the separate DFlash-2 one, or the MTP layer that comes with the model. Automatic if left out",
-        "使うドラフター。別に配布される DFlash-2 か、本体に付属する MTP。省略すると自動",
+        "Which drafter to use: the separate DFlash-2 one, or MTP (the layer that comes with the model, or Gemma 4's separate file). Automatic if left out",
+        "使うドラフター。別に配布される DFlash-2 か、MTP(本体に付属する層か、Gemma 4 の別のファイル)。省略すると自動",
     ),
     (
         "Small .dnst model from the same family that drafts for this one, instead of the drafter that comes with it",
