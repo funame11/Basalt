@@ -221,7 +221,10 @@ fn main() -> Result<()> {
     // さまざまな時点で取り消す
     let (used, mut slow, mut count) = (r.engine.info()?.vram_used, Duration::ZERO, 0);
     while count < cancels {
-        let id = r.sched.submit(all[count % 8].clone())?;
+        // 速いモデルでも、取り消す前に答え終わらない長さにする
+        let mut q = all[count % 8].clone();
+        q.params.max_tokens = 1000;
+        let id = r.sched.submit(q)?;
         let c = r.sched.canceller();
         let wait = Duration::from_micros(count as u64 * 7919 % 400_000);
         let (tx, rx) = std::sync::mpsc::channel();
