@@ -63,7 +63,7 @@ Normalization, RoPE, attention and the processing after the output head always r
 - Attention: processes the visible range 256 positions at a time from its start. Softmax uses exponents relative to the maximum so far, and corrects the running sums whenever the maximum changes.
 - Steps that only some structures have: the input embedding is multiplied by `embed_scale` after it is read. A value added to the residual is multiplied by `residual_scale` after normalization. The biases for Q, K and V are added before normalization. `rope_scale` multiplies both the cosine and the sine. When normalization covers all heads at once (`WIDE_QK_NORM`), `Σv²` runs across the heads. The dot product of Q and K is multiplied by `attn_scale`, or by `1 / √head_dim` if that is 0. Q at position `p` is multiplied by `1 + temp_beta * ln(1 + floor(p / temp_origin))`.
 - Linear attention: see below.
-- KV cache: local layers store K and V in f16. Global layers use INT8 with, for the elements of one head at one position (128 or 256), `m = max(1e-20, max |v|)`, `q = rint(v * (127 / m))` and the coefficient `m / 127`.
+- KV cache: local layers, and every layer of models with biases on Q, K and V (Qwen2.5, Seed-OSS), store K and V in f16. Other global layers use INT8 with, for the elements of one head at one position (128 or 256), `m = max(1e-20, max |v|)`, `q = rint(v * (127 / m))` and the coefficient `m / 127`.
 - Logits: `v = logit * logit_scale`, then `cap * tanh(v / cap)` if there is a cap.
 
 ### Matrix products in ggml formats
