@@ -1,6 +1,6 @@
 """GGUF を 1 つ渡すと、同じ GGUF を使う llama.cpp と比べ、判定と、QUALITY.md に載せる表を出す。
 
-  uv run --no-project --python 3.12 --with numpy tools/quality/check.py <モデル.gguf> [--draft ドラフター.gguf] [--keep]
+  uv run --no-project --python 3.12 --with numpy tools/quality/check.py <モデル.gguf> [--draft ドラフター.gguf] [--like 同じモデルの Q4_K_M.gguf] [--keep]
 
 順に、文字の分割、モデル自身の答え、位置ごとの確率を確かめる。すべて合格したら終了コード 0。
 27B で約 10 分かかり、ほとんどは llama.cpp の CPU 版。途中の結果は bench/raw/check/<モデル>/ に残し、
@@ -64,8 +64,9 @@ def prepare(model, draft):
     return out.strip().splitlines()[-1].split(" ", 1)[1]
 
 
-def table(rows, checks, japanese):
-    head = ("指標", "Densil", "llama.cpp CPU", "許容差", "判定") if japanese else ("Measure", "Densil", "llama.cpp CPU", "Tolerance", "Result")
+def table(rows, checks, japanese, like):
+    cpu = "llama.cpp CPU" + (" (Q4_K_M)" if like else "")
+    head = ("指標", "Densil", cpu, "許容差", "判定") if japanese else ("Measure", "Densil", cpu, "Tolerance", "Result")
     print("\n| " + " | ".join(head) + " |\n" + "|---" * len(head) + "|")
     for c in checks:
         name, v, other, op, limit = c
@@ -84,6 +85,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model", type=Path)
     ap.add_argument("--draft", type=Path)
+    ap.add_argument("--like", type=Path, help="許容差を決めるための、同じモデルの Q4_K_M。Q4_0 や NVFP4 など、32 個か 64 個ごとの形式で使う")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     a.model = a.model.resolve()
@@ -111,8 +113,11 @@ def main():
     print("\n3/4 ロジット")
     env = {**os.environ, "STRIDE": str(STRIDE), "PATH": f"{bench.LLAMA / 'bin'};{os.environ['PATH']}"}
     os.environ["STRIDE"] = str(STRIDE)
-    llama = lambda kind: [PROBE, bench.LLAMA / "bin", a.model, inputs, work / f"{kind}.partial", kind]
+    llama = lambda kind, model=a.model, name=None: [PROBE, bench.LLAMA / "bin", model, inputs, work / f"{name or kind}.partial", kind]
     tools = [("densil", [EXAMPLES / "logits.exe", path, inputs, work / "densil.partial"]), ("cuda", llama("cuda")), ("cpu", llama("cpu"))]
+    if a.like:
+        like = f"like-{a.like.stem}"
+        tools += [(f"{like}-{k}", llama(k, a.like.resolve(), f"{like}-{k}")) for k in ("cuda", "cpu")]
     for name, cmd in tools:
         out = work / f"{name}.bin"
         if name == "densil":
@@ -125,9 +130,13 @@ def main():
     print("\n4/4 判定(基準は llama.cpp CUDA)")
     rows = compare.positions(inputs)
     res = compare.measure(rows, work / "cuda.bin", [("Densil", work / "densil.bin"), ("llama CPU", work / "cpu.bin")])
-    checks = compare.judge(rows, res["Densil"], res["llama CPU"])
-    table(rows, checks, True)
-    table(rows, checks, False)
+    base = res["llama CPU"]
+    if a.like:
+        base = compare.measure(rows, work / f"{like}-cuda.bin", [("like", work / f"{like}-cpu.bin")])["like"]
+        print("参考(同じファイルの CPU 版): " + "、".join(f"{c[0]} {c[2]:.4f}" for c in compare.judge(rows, res["Densil"], res["llama CPU"])))
+    checks = compare.judge(rows, res["Densil"], base)
+    table(rows, checks, True, a.like)
+    table(rows, checks, False, a.like)
     x = res["Densil"]
     print(f"\n負の対数尤度: CUDA {np.nanmean(x[:, 5]):.3f}、Densil {np.nanmean(x[:, 6]):.3f}")
     ok = all(map(compare.passed, checks))

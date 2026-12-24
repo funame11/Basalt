@@ -517,7 +517,16 @@ fn rope_factors<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<f32>> {
 fn factor<B: AsRef<[u8]>>(g: &Gguf<B>, t: &TensorInfo) -> Result<Option<f32>> {
     let name = t.name.strip_suffix(".weight").map(|s| format!("{s}.scale"));
     let Some(s) = name.and_then(|n| g.tensor(&n)) else {
-        return Ok(None);
+        // NVFP4 の係数は 0.002 ほどより細かく表せないので、行列全体に掛ける数と組で使う。
+        // 欠けたファイルは、値の大きさか精度のどちらかが失われている。llama.cpp も断る
+        return match t.encoding {
+            Encoding::Nvfp4 => Err(Error::unsupported(tr!(
+                "tensor {} in format NVFP4 without its weight scale (.scale). The file was made by an old converter; use one that has the scales",
+                "倍率(.scale)のない NVFP4 のテンソル {}。古い変換ツールで作られたファイルなので、倍率のあるものを使ってください",
+                t.name
+            ))),
+            _ => Ok(None),
+        };
     };
     if s.encoding != Encoding::F32 || s.rows * s.cols != 1 {
         return Err(Error::unsupported(tr!(
@@ -973,6 +982,28 @@ pub(crate) mod tests {
         m.push(("split.count", Value::U64(3)));
         let g = Gguf::parse(build(&m, &[])).unwrap();
         assert!(matches!(outline(&g, None), Err(Error::Unsupported(m)) if m.contains("--merge")));
+    }
+
+    #[test]
+    fn nvfp4_needs_its_weight_scale() {
+        let run = |ty, bytes: &[u8], scale: Option<f32>| {
+            let scale = scale.map(f32::to_le_bytes);
+            let mut t = vec![("x.weight", &[256, 2][..], ty, bytes)];
+            if let Some(s) = &scale {
+                t.push(("x.scale", &[1], 0, s));
+            }
+            let g = Gguf::parse(build(&meta(), &t)).unwrap();
+            factor(&g, g.tensor("x.weight").unwrap())
+        };
+        let nvfp4 = [0; 2 * 4 * 36];
+        assert!(
+            matches!(run(40, &nvfp4, None), Err(Error::Unsupported(m)) if m.contains(".scale"))
+        );
+        assert_eq!(run(40, &nvfp4, Some(0.5)).unwrap(), Some(0.5));
+        assert_eq!(run(40, &nvfp4, Some(1.0)).unwrap(), None);
+        // ほかの形式の倍率は、あれば使い、なければ 1
+        assert_eq!(run(12, &[0; 2 * 144], None).unwrap(), None);
+        assert_eq!(run(12, &[0; 2 * 144], Some(0.5)).unwrap(), Some(0.5));
     }
 
     #[test]
