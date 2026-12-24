@@ -71,7 +71,7 @@ Normalization, RoPE, attention and the processing after the output head always r
 Every quantized ggml format is integers and a few coefficients. For element `i` of a group (256 elements):
 
 ```
-weight = d[i/32] * scale[i/16] * value[i] − dmin * min[i/16]
+weight = d[i/16] * scale[i/16] * value[i] − dmin * min[i/16] + low[i/32]
 ```
 
 Decoding in this order, from left to right, gives the same single-precision value as ggml, bit for bit, except for the sign of zero. The table shows what each format stores. Divisions of `d` are by powers of two, so they are exact.
@@ -90,6 +90,10 @@ Decoding in this order, from left to right, gives the same single-precision valu
 | IQ4_NL | The same 16 levels | 1 | 1 per 32 elements |
 | Q8_0 | −128–127 | 1 | 1 per 32 elements |
 | Q2_0 | −1–2 | 1 | 1 per 64 elements |
+| Q4_0, Q5_0 | −8–7, −16–15 | 1 | 1 per 32 elements |
+| Q4_1, Q5_1 | 0–15, 0–31 | 1 | 1 per 32 elements, plus `low` |
+| MXFP4 | ±(0, 1, 2, 3, 4, 6, 8, 12) | 1 | 1 per 32 elements, a power of 2 |
+| NVFP4 | The same 16 levels | 1 | 1 per 16 elements, half of an 8-bit float |
 
 Activations are converted to INT8 as above, and groups are added in order from the first. `s` and `t` fit in 32-bit integers, so the order inside them does not matter.
 
@@ -99,15 +103,23 @@ One d per group:
   acc = fma(float(s) * xs, d, acc)
   acc = fma(-(float(t) * xs), dmin, acc)               only with min; t = Σ min[i/16] * q[i], integer
 
-Several d per group (IQ4_NL, Q8_0, Q2_0), for each 32 elements in order:
+Several d per group (IQ4_NL, Q8_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, MXFP4), for each 32 elements in order:
   s   = Σ value[i] * q[i]
-  acc = fma(float(s) * xs, d[i/32], acc)
+  acc = fma(float(s) * xs, d, acc)
+  acc = fma(float(Σ q[i]) * xs, low, acc)              only with low
+
+NVFP4:
+  p[k] = float(Σ value[i] * q[i]) * d[k]               for each 16 elements, exact in single precision
+  g    = neighbors in p added in pairs, repeatedly, until one value is left
+  acc  = fma(g, xs, acc)
 
 F16 and BF16:
   lane[i % 8] = fma(w[i], float(q[i]), lane[i % 8])    from 0 for each group
   s   = ((lane0 + lane4) + (lane1 + lane5)) + ((lane2 + lane6) + (lane3 + lane7))
   acc = fma(s, xs, acc)
 ```
+
+The result for each row is finally multiplied by the matrix's `factor`. Only some NVFP4 files have a factor other than 1 (`.scale` in the GGUF).
 
 ### Expanded forms in RAM
 
@@ -119,8 +131,11 @@ The CPU and the integrated GPU read formats that are slow to unpack in an expand
 | W4 with min | 16 `scale`, 16 `min` (int8), 256 numbers of 4 bits; separately `d` and `dmin` (f32) | 168 | Q2_K |
 | W8 | 16 `scale` (int8), 256 `value` (int8); separately `d` (f32) | 276 | Q6_K |
 | W8 with min | 16 `scale`, 16 `min`, 256 `value` (int8); separately `d` and `dmin` (f32) | 296 | Q5_K |
-| F4 | 256 numbers of 4 bits; separately 8 `d` (f32) | 160 | IQ4_NL, Q2_0 |
-| F8 | 256 `value` (int8); separately 8 `d` (f32) | 288 | Q8_0 |
+| F4 | 256 numbers of 4 bits; separately 8 `d` (f32) | 160 | IQ4_NL, Q2_0, Q4_0, MXFP4 |
+| F4 per 16 elements | 256 numbers of 4 bits; separately 16 `d` (f16, which holds them exactly) | 160 | NVFP4 |
+| F4 with low | 256 numbers of 4 bits; separately 8 `d` and 8 `low` (f32) | 192 | Q4_1 |
+| F8 | 256 `value` (int8); separately 8 `d` (f32) | 288 | Q8_0, Q5_0 |
+| F8 with low | 256 `value` (int8); separately 8 `d` and 8 `low` (f32) | 320 | Q5_1 |
 | As is | The same blocks as the file | | INT4_GROUP, Q4_K, F16, BF16 |
 
 Coefficients marked "separately" are stored together after the blocks of all rows of the matrix. A 4-bit number stands for one of up to 16 values; `level()` in `engine/src/common.hpp` gives the values for each format.

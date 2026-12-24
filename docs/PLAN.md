@@ -505,6 +505,7 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-27 does not meet its criterion yet.** Q4_0, Q4_1, Q5_0, Q5_1, MXFP4 and NVFP4 now run. In the quality test, even with the tolerance taken from the same model in Q4_K_M (agreed with the user), only Q4_0 passes; MXFP4 exceeds it in 1 of 6 measures and NVFP4 in 3. The cause is not how the weights are read, but activation rounding and the INT8 KV cache ([details](QUALITY.md#q4_0-mxfp4-and-nvfp4)). GGUF files whose tensor positions break the format, and NVFP4 files without weight scales, are now refused.
 - 2026-12-24 **P4-25 and P4-26 done.** The architectures of Qwen2.5, Ministral 3, Granite 4.1, GLM-4, OLMo 3, Seed-OSS and EXAONE 4 are supported. The engine ABI is now 8 and `.dnst` is at version 3 (versions 1 and 2 are still read).
 
   - In the tests against the reference implementation, every architecture stays about as close as the reference does to itself with rounding noise added. Output is bit-identical wherever layers are placed and however tokens are batched. Seed-OSS computes the same way as Qwen2.5, so the same test covers it.

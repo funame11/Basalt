@@ -72,7 +72,18 @@ pub fn ram_form(e: Encoding) -> Encoding {
     match e {
         Iq2Xxs | Iq2Xs | Iq2S => Iq2S,
         Iq1S | Iq1M => Iq1M,
-        F32 | F16 | Bf16 | Q80 => Q80,
+        F32 | F16 | Bf16 | Q80 | Q50 | Q51 => Q80,
+        Q40 | Q41 | Mxfp4 | Nvfp4 => Iq4Nl,
+        same => same,
+    }
+}
+
+/// GPU で速さがほぼ同じ形式の代表。古い形式と 4 ビットの小数は、測る時間を延ばさないよう、似た形式の値を使う。
+fn gpu_form(e: Encoding) -> Encoding {
+    use Encoding::*;
+    match e {
+        Q40 | Q41 | Mxfp4 | Nvfp4 => Iq4Nl,
+        Q50 | Q51 => Q5K,
         same => same,
     }
 }
@@ -144,7 +155,7 @@ impl Speed {
 
     /// GPU で `w` を計算する時間。
     pub fn gpu_s(&self, w: &Work) -> f64 {
-        let each = |&(e, n): &(Encoding, f64)| n * Self::of(&self.gpu, e);
+        let each = |&(e, n): &(Encoding, f64)| n * Self::of(&self.gpu, gpu_form(e));
         w.weights.iter().map(each).sum::<f64>() + w.elements * self.element_s
     }
 

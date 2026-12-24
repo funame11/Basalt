@@ -311,9 +311,9 @@ fn mtp_pieces<'a, B: AsRef<[u8]>>(
                 None if from == Encoding::F32 || !keep => Encoding::Q4K,
                 None => from,
             };
-            let rows = p.rows.len();
+            let (rows, factor) = (p.rows.len(), factor(g, p.t)?);
             match out.last_mut() {
-                Some(o) if first_row > 0 && o.to == to => o.parts.push(p),
+                Some(o) if first_row > 0 && o.to == to && o.factor == factor => o.parts.push(p),
                 _ => out.push(Piece {
                     name: match kind.per_layer() {
                         true => format!("blk.0.{stem}"),
@@ -322,6 +322,7 @@ fn mtp_pieces<'a, B: AsRef<[u8]>>(
                     first_row,
                     parts: vec![p],
                     to,
+                    factor,
                 }),
             }
             first_row += rows;
@@ -348,6 +349,7 @@ fn draft_pieces<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<Piece<'_>>> {
             first_row: 0,
             parts: vec![Rows { t, rows: 0..t.rows }],
             to,
+            factor: None,
         });
     }
     Ok(out)
@@ -374,6 +376,7 @@ struct Piece<'a> {
     first_row: usize,
     parts: Vec<Rows<'a>>,
     to: Encoding,
+    factor: Option<f32>,
 }
 
 impl Piece<'_> {
@@ -402,6 +405,7 @@ impl Piece<'_> {
             first_row: dim(self.first_row)?,
             rows: dim(self.rows())?,
             cols: dim(self.parts[0].t.cols)?,
+            factor: self.factor,
             blob,
             from: Vec::new(),
         })
@@ -507,6 +511,43 @@ fn rope_factors<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Vec<f32>> {
     };
     let v = b.as_chunks::<4>().0;
     Ok(v.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+/// 行列 `t` に付いている、結果に掛ける数。
+fn factor<B: AsRef<[u8]>>(g: &Gguf<B>, t: &TensorInfo) -> Result<Option<f32>> {
+    let name = t.name.strip_suffix(".weight").map(|s| format!("{s}.scale"));
+    let Some(s) = name.and_then(|n| g.tensor(&n)) else {
+        // NVFP4 の係数は 0.002 ほどより細かく表せないので、行列全体に掛ける数と組で使う。
+        // 欠けたファイルは、値の大きさか精度のどちらかが失われている。llama.cpp も断る
+        return match t.encoding {
+            Encoding::Nvfp4 => Err(Error::unsupported(tr!(
+                "tensor {} in format NVFP4 without its weight scale (.scale). The file was made by an old converter; use one that has the scales",
+                "倍率(.scale)のない NVFP4 のテンソル {}。古い変換ツールで作られたファイルなので、倍率のあるものを使ってください",
+                t.name
+            ))),
+            _ => Ok(None),
+        };
+    };
+    if s.encoding != Encoding::F32 || s.rows * s.cols != 1 {
+        return Err(Error::unsupported(tr!(
+            "tensor {} holding more than one number",
+            "2 つ以上の値を持つテンソル {}",
+            s.name
+        )));
+    }
+    // 目次だけを読んだときは中身がない。配置の計画には使わない
+    let Some(b) = g.loaded(s) else {
+        return Ok(None);
+    };
+    let v = f32::from_le_bytes(b.try_into().expect("one F32"));
+    match v.is_finite() && v != 0.0 {
+        true => Ok(Some(v).filter(|&v| v != 1.0)),
+        false => Err(Error::format(tr!(
+            "tensor {} is {v}",
+            "テンソル {} の値が {v} です",
+            s.name
+        ))),
+    }
 }
 
 /// 書く順序。1 層の FFN は続けて置き、まとめて読めるようにする。
@@ -646,10 +687,17 @@ fn pieces<'a, B: AsRef<[u8]>>(g: &'a Gguf<B>, c: &ModelConfig, q: Quant) -> Resu
         let layer = name.strip_prefix("blk.").and_then(|s| s.split_once('.'));
         ahead && layer.is_some_and(|l| l.0.parse().is_ok_and(|l: u32| l >= c.n_layer()))
     };
+    // 使っている行列の倍率。活性値の倍率は量子化のためのもので、Densil は活性値から決める
+    let scale = |name: &str| {
+        let stem = [".input_scale", ".scale"];
+        let stem = stem.iter().find_map(|s| name.strip_suffix(s));
+        stem.is_some_and(|s| used.contains(format!("{s}.weight").as_str()))
+    };
     if let Some(t) = g
         .tensors
         .iter()
-        .find(|t| t.name != ROPE_FACTORS && !used.contains(t.name.as_str()) && !extra(&t.name))
+        .filter(|t| t.name != ROPE_FACTORS && !used.contains(t.name.as_str()))
+        .find(|t| !extra(&t.name) && !scale(&t.name))
     {
         return Err(Error::unsupported(tr!("tensor {}", "テンソル {}", t.name)));
     }
@@ -660,14 +708,18 @@ fn pieces<'a, B: AsRef<[u8]>>(g: &'a Gguf<B>, c: &ModelConfig, q: Quant) -> Resu
         let mut first_row = 0;
         for p in parts {
             let (rows, to) = (p.rows.len(), target(c, role.kind, p.t.encoding, q, keep));
+            let factor = factor(g, p.t)?;
             match out.last_mut() {
                 // 同じ形式で続く行は、1 つの項目にまとめる
-                Some(o @ Piece { .. }) if first_row > 0 && o.to == to => o.parts.push(p),
+                Some(o @ Piece { .. }) if first_row > 0 && o.to == to && o.factor == factor => {
+                    o.parts.push(p);
+                }
                 _ => out.push(Piece {
                     name: role.name(),
                     first_row,
                     parts: vec![p],
                     to,
+                    factor,
                 }),
             }
             first_row += rows;
@@ -700,6 +752,7 @@ fn from_hf(m: &HfModel, q: Quant, w: &mut Writer, progress: Progress) -> Result<
             first_row: 0,
             rows,
             cols,
+            factor: None,
             blob,
             from: Vec::new(),
         });
@@ -929,6 +982,28 @@ pub(crate) mod tests {
         m.push(("split.count", Value::U64(3)));
         let g = Gguf::parse(build(&m, &[])).unwrap();
         assert!(matches!(outline(&g, None), Err(Error::Unsupported(m)) if m.contains("--merge")));
+    }
+
+    #[test]
+    fn nvfp4_needs_its_weight_scale() {
+        let run = |ty, bytes: &[u8], scale: Option<f32>| {
+            let scale = scale.map(f32::to_le_bytes);
+            let mut t = vec![("x.weight", &[256, 2][..], ty, bytes)];
+            if let Some(s) = &scale {
+                t.push(("x.scale", &[1], 0, s));
+            }
+            let g = Gguf::parse(build(&meta(), &t)).unwrap();
+            factor(&g, g.tensor("x.weight").unwrap())
+        };
+        let nvfp4 = [0; 2 * 4 * 36];
+        assert!(
+            matches!(run(40, &nvfp4, None), Err(Error::Unsupported(m)) if m.contains(".scale"))
+        );
+        assert_eq!(run(40, &nvfp4, Some(0.5)).unwrap(), Some(0.5));
+        assert_eq!(run(40, &nvfp4, Some(1.0)).unwrap(), None);
+        // ほかの形式の倍率は、あれば使い、なければ 1
+        assert_eq!(run(12, &[0; 2 * 144], None).unwrap(), None);
+        assert_eq!(run(12, &[0; 2 * 144], Some(0.5)).unwrap(), Some(0.5));
     }
 
     #[test]

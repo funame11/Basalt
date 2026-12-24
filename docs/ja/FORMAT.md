@@ -34,7 +34,7 @@
 | 項目 | 内容 |
 |---|---|
 | `name`、`model`、`sampling` | モデル名、構造(`densil_core::ModelConfig`)、推奨のサンプリング設定 |
-| `tensors` | 本体のテンソル。名前、形式、`first_row`、行数、列数、位置、大きさ、BLAKE3、`from` |
+| `tensors` | 本体のテンソル。名前、形式、`first_row`、行数、列数、`factor`、位置、大きさ、BLAKE3、`from`。`factor` は行列積の結果に掛ける数で、なければ 1 |
 | `tokenizer` | トークナイザの定義(JSON)の位置、大きさ、BLAKE3 |
 | `draft` | 専用のドラフター(DFlash-2)。設定とテンソルの一覧。なければ `null` |
 | `mtp` | 本体に付属する MTP。`draft` と同じ形。なければ項目ごと省く |

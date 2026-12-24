@@ -171,6 +171,10 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
     Ok(match ty {
         0 => Encoding::F32,
         1 => Encoding::F16,
+        2 => Encoding::Q40,
+        3 => Encoding::Q41,
+        6 => Encoding::Q50,
+        7 => Encoding::Q51,
         8 => Encoding::Q80,
         10 => Encoding::Q2K,
         11 => Encoding::Q3K,
@@ -187,6 +191,8 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
         23 => Encoding::Iq4Xs,
         29 => Encoding::Iq1M,
         30 => Encoding::Bf16,
+        39 => Encoding::Mxfp4,
+        40 => Encoding::Nvfp4,
         42 => Encoding::Q20,
         t => {
             return Err(Error::unsupported(tr!(
@@ -239,6 +245,7 @@ fn parse(b: &[u8], size: usize) -> Result<(Meta, Vec<TensorInfo>, usize)> {
 
     let list = c.at;
     let (mut tensors, mut names) = (Vec::new(), HashSet::new());
+    let mut next = 0usize; // 手前のテンソルが終わる位置
     for _ in 0..n_tensor {
         let name = c.string()?;
         if !names.insert(name.clone()) {
@@ -275,9 +282,16 @@ fn parse(b: &[u8], size: usize) -> Result<(Meta, Vec<TensorInfo>, usize)> {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| bad(pick("position", "位置")))?;
-        if !offset.is_multiple_of(align) {
-            return Err(bad(pick("position", "位置")));
+        // 同じ番号の形式を、違う大きさのブロックで書いたファイルがある。値は読めても、中身は別のもの
+        if offset != next {
+            return Err(Error::format(tr!(
+                "tensor {name} is not where the sizes of the tensors before it put it (at {offset}, expected {next}). The file is damaged or was written in a different layout",
+                "テンソル {name} の位置が、手前のテンソルの大きさと合いません({offset}、正しくは {next})。ファイルが壊れているか、違う並びで書かれています"
+            )));
         }
+        next = end
+            .checked_next_multiple_of(align)
+            .ok_or_else(|| bad(pick("position", "位置")))?;
         tensors.push(TensorInfo {
             name,
             encoding,
@@ -432,6 +446,19 @@ pub(crate) mod tests {
             let r = Gguf::parse(build(&[], &[("m", &[256], ty, &[0; 256])]));
             assert!(matches!(r, Err(Error::Unsupported(m)) if m.contains("ggml type")));
         }
+    }
+
+    /// NVFP4 のブロックを、36 バイトではなく 40 バイトで書いた配布物があった。
+    #[test]
+    fn refuses_tensors_that_do_not_follow_each_other() {
+        let two = |bytes: &[u8]| {
+            Gguf::parse(build(
+                &[],
+                &[("a", &[64, 8], 40, bytes), ("b", &[64, 8], 40, bytes)],
+            ))
+        };
+        assert!(two(&[0; 8 * 36]).is_ok());
+        assert!(matches!(two(&[0; 8 * 40]), Err(Error::Format(_))));
     }
 
     #[test]

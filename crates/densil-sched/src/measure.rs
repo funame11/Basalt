@@ -95,6 +95,7 @@ pub(crate) fn synthetic(d: u32, ff: u32, layers: &[Layer]) -> Index {
             first_row: 0,
             rows,
             cols,
+            factor: None,
             blob: Blob {
                 offset: 0,
                 len: len.unwrap_or(0) as u64,
