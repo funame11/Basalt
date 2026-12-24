@@ -687,7 +687,7 @@ pub fn launch(mut a: Launch) -> Result<Option<Vec<OsString>>> {
         gb(m.ram_total)
     );
     if !a.no_measure {
-        measure::if_needed(&m);
+        measure::if_needed(&m, 0);
     }
     let dir = folder(&a)?;
     a.small = small(&a, &dir)?.map(Box::new);

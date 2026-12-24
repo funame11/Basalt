@@ -464,7 +464,7 @@ pub fn bench(a: Bench) -> Result<()> {
             "step_ms": s.step_ns as f64 / steps / 1e6, "draft_ms": s.draft_ns as f64 / steps / 1e6,
             "computed_per_step": s.tokens as f64 / steps, "ram_side_gb_s": gb(s.ram_bytes, s.ram_ns),
             "pcie_utilization": s.pcie_utilization(peak), "gpu_utilization": s.gpu_utilization(),
-            "tier3_hit_rate": s.tier3_hit_rate(), "requests": requests});
+            "tier3_hit_rate": s.tier3_hit_rate(), "early_steps": r.sched.times.early, "requests": requests});
         let v = serde_json::to_vec_pretty(&v).map_err(|e| Error::invalid(e.to_string()))?;
         std::fs::write(p, v).map_err(|e| Error::io(p.display(), e))?;
     }

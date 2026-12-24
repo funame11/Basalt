@@ -19,7 +19,7 @@ fn main() -> Result<()> {
             let mut saved = String::new();
             for _ in 0..n.parse().unwrap_or(1) {
                 let start = Instant::now();
-                let s = measure(&Machine::detect(None)?, &mut |p| {
+                let s = measure(&Machine::detect(None)?, 0, &mut |p| {
                     eprint!(
                         "{:.0} %: {:.1} 秒  ",
                         p * 100.0,

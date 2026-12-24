@@ -9,7 +9,7 @@ pub mod plan;
 pub mod speed;
 pub mod timeline;
 
-pub use calibrate::{Calibration, Sample};
+pub use calibrate::{Calibration, Learned, Sample};
 pub use hardware::{Fingerprint, Hardware};
 pub use layout::{Ffn, Load, Shape, Sizes};
 pub use machine::{Budget, Machine, Reserve};

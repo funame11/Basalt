@@ -22,12 +22,16 @@ const COARSE: [u32; 4] = [1, 8, 16, 64];
 const SMALL: u32 = 8192;
 const LARGE: u32 = 24576;
 
+/// 測る PC と、計算に使うスレッドの数(0 なら自動)。
 #[derive(Clone, Copy)]
-struct Layer {
-    place: Place,
+struct Pc<'a>(&'a Machine, u32);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Layer {
+    pub place: Place,
     /// FFN の形式。Attention は、いつも基準の形式。
-    ffn: Encoding,
-    linear: bool,
+    pub ffn: Encoding,
+    pub linear: bool,
 }
 
 const fn layer(place: Place, ffn: Encoding) -> Layer {
@@ -39,7 +43,7 @@ const fn layer(place: Place, ffn: Encoding) -> Layer {
 }
 
 /// 重みのない目次。`d` と `ff` は 512 の倍数。
-fn synthetic(d: u32, ff: u32, layers: &[Layer]) -> Index {
+pub(crate) fn synthetic(d: u32, ff: u32, layers: &[Layer]) -> Index {
     let heads = d / LinearConfig::HEAD_DIM;
     let wide = heads.next_multiple_of(16);
     let model = ModelConfig {
@@ -195,7 +199,8 @@ fn typical(mut v: Vec<f64>) -> f64 {
 
 impl Bench {
     /// `streams` なら、RAM 側の層を、転送にも変えられるようにする。
-    fn new(m: &Machine, d: u32, ff: u32, layers: &[Layer], streams: bool) -> Result<Self> {
+    fn new(pc: Pc, d: u32, ff: u32, layers: &[Layer], streams: bool) -> Result<Self> {
+        let Pc(m, threads) = pc;
         let index = synthetic(d, ff, layers);
         let budget = m.budget(Reserve::default(), None, None);
         let copies = |l: &Layer| match l.place {
@@ -210,7 +215,7 @@ impl Bench {
             max_seqs: 1,
             global_blocks: 1,
             local_blocks: 1,
-            threads: 0,
+            threads,
             igpu: layers.iter().any(|l| l.place == Place::Ram),
             vram_budget: budget.vram,
             pinned_budget: budget.ram / 2,
@@ -357,7 +362,7 @@ impl OnGpu {
 }
 
 /// 大きさの違うモデルの時間の差から、係数を求める。最後の値は、ステップごとの固定分。
-fn on_gpu(m: &Machine) -> Result<(Vec<OnGpu>, f64)> {
+fn on_gpu(m: Pc) -> Result<(Vec<OnGpu>, f64)> {
     let run = |d, ff, n, linear| -> Result<(Index, Vec<f64>)> {
         let one = Layer {
             linear,
@@ -463,7 +468,7 @@ fn mixed(b: &mut Bench, gpu: &[Encoding], at: &[u32], warm: u32) -> Result<Mixed
 }
 
 /// 実際のモデルと同じくらい大きい層を、RAM 側で計算する。
-fn large(m: &Machine, form: Encoding) -> Result<Bench> {
+fn large(m: Pc, form: Encoding) -> Result<Bench> {
     Bench::new(m, 4096, LARGE, &[layer(Place::Ram, form); 2], false)
 }
 
@@ -524,7 +529,7 @@ fn streaming(b: &mut Bench) -> Result<Sent> {
     Ok(out)
 }
 
-fn bench(m: &Machine, ram: Encoding, gpu: &[Encoding]) -> Result<Bench> {
+fn bench(m: Pc, ram: Encoding, gpu: &[Encoding]) -> Result<Bench> {
     let side = layer(Place::Ram, ram);
     let mut v = vec![side, side];
     for &e in gpu {
@@ -535,7 +540,8 @@ fn bench(m: &Machine, ram: Encoding, gpu: &[Encoding]) -> Result<Bench> {
 }
 
 /// この PC の速さを測る。`progress` には、終わった割合を渡す。
-pub fn measure(m: &Machine, progress: &mut dyn FnMut(f64)) -> Result<Speeds> {
+pub fn measure(m: &Machine, threads: u32, progress: &mut dyn FnMut(f64)) -> Result<Speeds> {
+    let m = Pc(m, threads);
     progress(0.0);
     // 1 つ残しておくと、作り直すたびに CUDA を初期化せずに済む
     let _keep = Bench::new(m, 1024, 1024, &[layer(Place::Resident, BASE)], false)?;

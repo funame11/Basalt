@@ -1,5 +1,6 @@
 //! モデルを開き、配置を決め、計算エンジンを起動するまでの手順と、実行中の調整。
 
+use crate::choose::{self, Method, Pace};
 use crate::pressure::{Level, Memory, Pressure};
 use crate::sched::{Config, Event, Request, Scheduler, Summary};
 use crate::small::Small;
@@ -11,9 +12,12 @@ use densil_engine::{
     Token,
 };
 use densil_format::dnst::{Dnst, Draft, Index};
+use densil_plan::hardware::Power;
 use densil_plan::layout::{KV_BLOCK, MAX_BATCH};
 use densil_plan::speed::Known;
-use densil_plan::{Calibration, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, Speeds, plan};
+use densil_plan::{
+    Calibration, Learned, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, Speeds, plan,
+};
 use densil_text::chat::ChatTemplate;
 use densil_text::tokenizer::Tokenizer;
 use std::ops::ControlFlow;
@@ -75,11 +79,13 @@ pub enum Basis {
     Measured,
     /// このモデルを動かして測った値。
     Calibrated,
+    /// 前に動かしたときに、実測で直した値。
+    Learned,
 }
 
 /// 保存してある、この PC の速さ。なければ標準の値。
-fn speeds(m: &Machine) -> (Speeds, Basis) {
-    let load = || match Speeds::load(&Speeds::path()?, &m.hardware().ok()?.fingerprint()) {
+fn speeds(m: &Machine, threads: u32) -> (Speeds, Basis) {
+    let load = || match Speeds::load(&Speeds::path(threads)?, &m.hardware().ok()?.fingerprint()) {
         Known::Same(s) => Some(s),
         _ => None,
     };
@@ -98,6 +104,8 @@ pub struct Forecast {
     pub shape: Shape,
     pub sizes: Sizes,
     pub calibration: Calibration,
+    /// 前に動かしたときの補正を除いた係数。
+    base: Calibration,
     /// 係数の求め方。
     pub basis: Basis,
     /// `plan.predicted` が、1 ステップに計算すると見込むトークン数。
@@ -105,6 +113,9 @@ pub struct Forecast {
     pub plan: Plan,
     /// 使うドラフター。
     pub drafter: Option<Drafter>,
+    method: Method,
+    /// `Options::parallel` 件を同時に進めるときの、入力の計算も含む見込み。
+    pub pace: Pace,
     /// 使う小型モデルの、同時に扱う量と VRAM の大きさ。
     small: Option<(Shape, u64)>,
     /// 候補を 1 回求める時間の見込み。
@@ -126,7 +137,36 @@ impl std::ops::Deref for Prepared {
     }
 }
 
+/// 見込みを立てる PC。
+pub(crate) struct View<'a> {
+    pub machine: &'a Machine,
+    pub speeds: &'a Speeds,
+    pub basis: Basis,
+    /// 配置を最適にするトークン数。`None` なら自動。
+    pub aim: Option<f64>,
+}
+
+/// 候補の作り方と、それに要るもの。
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    None,
+    Drafter(&'a Draft),
+    Small(&'a Index),
+}
+
+impl Source<'_> {
+    fn method(self) -> Method {
+        match self {
+            Self::None => Method::None,
+            Self::Drafter(d) => Method::Of(d.config.kind),
+            Self::Small(_) => Method::Small,
+        }
+    }
+}
+
 impl Forecast {
+    /// 選べる組み合わせのうち、`o.parallel` 件を合わせた見込みが最も速いものを選ぶ。
+    ///
     /// `small` は、候補を作る小型モデル。`o.small` は見ない。
     pub fn new(
         machine: Machine,
@@ -134,36 +174,47 @@ impl Forecast {
         small: Option<&Index>,
         o: &Options,
     ) -> Result<Self> {
-        if machine.gpu.is_none() {
+        let (speeds, basis) = speeds(&machine, o.threads);
+        let v = View {
+            machine: &machine,
+            speeds: &speeds,
+            basis,
+            aim: None,
+        };
+        Self::choose(&v, index, small, o)
+    }
+
+    pub(crate) fn choose(
+        v: &View,
+        index: &Index,
+        small: Option<&Index>,
+        o: &Options,
+    ) -> Result<Self> {
+        if v.machine.gpu.is_none() {
             return Err(Error::unsupported(pick(
                 "no NVIDIA GPU was found",
                 "NVIDIA の GPU が見つかりません",
             )));
         }
         let model = &index.model;
-        let context = match o.context {
-            0 => model.context.min(8192),
-            n => n,
-        };
-        // 使えないドラフターは外して、投機なしで続ける
         let mut notes = Vec::new();
-        let kind = |d: &&Draft| o.drafter.is_none_or(|k| k == d.config.kind);
-        let small = small.filter(|_| o.draft);
-        let mut found = index
-            .drafters()
-            .filter(|_| o.draft && small.is_none())
-            .filter(kind);
-        let draft = found.find(|d| match d.check(model) {
-            Ok(()) => true,
-            Err(e) => {
-                notes.push(tr!(
+        let mut sources = Vec::new();
+        if let Some(s) = small.filter(|_| o.draft) {
+            check_small(&s.model, model)?;
+            sources.push(Source::Small(s));
+        }
+        // 使えないドラフターは外して、投機なしで続ける
+        let wanted = |d: &&Draft| o.draft && o.drafter.is_none_or(|k| k == d.config.kind);
+        for d in index.drafters().filter(wanted) {
+            match d.check(model) {
+                Ok(()) => sources.push(Source::Drafter(d)),
+                Err(e) => notes.push(tr!(
                     "Running without the drafter ({e})",
                     "ドラフターを使わずに動かします({e})"
-                ));
-                false
+                )),
             }
-        });
-        if o.draft && draft.is_none() && small.is_none() && notes.is_empty() {
+        }
+        if o.draft && sources.is_empty() && notes.is_empty() {
             notes.push(
                 pick(
                     "This model has no drafter, so it runs without one",
@@ -172,12 +223,97 @@ impl Forecast {
                 .into(),
             );
         }
+        // 利用者が選んだものは、載るかぎり使う
+        let chosen = sources
+            .iter()
+            .position(|s| matches!(s, Source::Small(_)) || o.drafter.is_some());
+        let first = match chosen {
+            Some(i) => vec![sources.remove(i)],
+            None => std::mem::take(&mut sources),
+        };
+        let auto = chosen.is_none();
+        let mut best: Option<Self> = None;
+        for (some, or_none) in [(first, auto), (sources, true)] {
+            let none = or_none.then_some(Source::None);
+            for s in some.into_iter().chain(none) {
+                match Self::with(v, index, s, o) {
+                    Ok(Some(f)) if best.as_ref().is_none_or(|b| f.worth() > b.worth()) => {
+                        best = Some(f);
+                    }
+                    Ok(Some(_)) => {}
+                    // 載らないものは飛ばす
+                    Ok(None) => notes.push(does_not_fit(s)),
+                    Err(e) if matches!(s, Source::None) && best.is_none() => return Err(e),
+                    Err(_) => notes.push(does_not_fit(s)),
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        let Some(mut f) = best else {
+            return Err(Error::invalid("nothing to run"));
+        };
+        let had = index
+            .drafters()
+            .any(|d| wanted(&d) && d.check(model).is_ok());
+        if f.method == Method::None && had && notes.is_empty() {
+            notes.push(tr!(
+                "With {} requests at once, running without the drafter is expected to be faster",
+                "{} 件を同時に進めるときは、ドラフターを使わないほうが速い見込みです",
+                o.parallel
+            ));
+        }
+        f.plan.notes.splice(0..0, notes);
+        Ok(f)
+    }
+
+    /// 候補の作り方を決めたときの見込み。VRAM に載らなければ `None`。
+    pub(crate) fn with(
+        v: &View,
+        index: &Index,
+        source: Source,
+        o: &Options,
+    ) -> Result<Option<Self>> {
+        // CPU だけのほうが速い PC もある
+        let slower = v.speeds.points.iter().any(|p| p.cpu_only < 1.0);
+        let one = |igpu| Self::on(v, index, source, o, igpu);
+        let mut f = one(!o.no_igpu)?;
+        if slower && !o.no_igpu {
+            f = f
+                .into_iter()
+                .chain(one(false)?)
+                .reduce(|a, b| if b.pace.speed > a.pace.speed { b } else { a });
+        }
+        Ok(f)
+    }
+
+    fn on(
+        v: &View,
+        index: &Index,
+        source: Source,
+        o: &Options,
+        igpu: bool,
+    ) -> Result<Option<Self>> {
+        let (machine, speeds, basis) = (v.machine, v.speeds, v.basis);
+        let model = &index.model;
+        let o = Options {
+            no_igpu: !igpu,
+            ..o.clone()
+        };
+        let context = match o.context {
+            0 => model.context.min(8192),
+            n => n,
+        };
+        let draft = match source {
+            Source::Drafter(d) => Some(d),
+            _ => None,
+        };
         let config = draft.map(|d| &d.config);
         let shape = Shape::new(model, config, context, o.parallel, o.kv_tokens)?;
         let mut sizes = Sizes::new(index, draft, shape);
-        let extra = match small {
-            Some(s) => {
-                check_small(&s.model, model)?;
+        let small = match source {
+            Source::Small(s) => {
                 let context = context.min(s.model.context);
                 let kv = shape.global_blocks * KV_BLOCK;
                 let shape = Shape::new(&s.model, None, context, o.parallel, kv)?;
@@ -186,29 +322,37 @@ impl Forecast {
                 sizes.embedding += own.embedding;
                 Some((shape, sizes.draft))
             }
-            None => None,
+            _ => None,
         };
-        let saved = Calibration::path(&name(model, &sizes))
-            .and_then(|p| Calibration::load(&p, &key(&machine, o, model, &sizes)));
-        let (speeds, basis) = speeds(&machine);
+        let (name, key) = (name(model, &sizes), key(machine, &o, model, &sizes));
+        let saved = Calibration::path(&name).and_then(|p| Calibration::load(&p, &key));
         let basis = saved.as_ref().map_or(basis, |_| Basis::Calibrated);
-        let calibration = saved.unwrap_or_else(|| {
+        let base = saved.unwrap_or_else(|| {
             let ram = sizes.ffn.iter().map(|f| f.ram).sum();
-            speeds.calibration(index, ram, !o.no_igpu)
+            Calibration {
+                key,
+                ..speeds.calibration(index, ram, igpu)
+            }
         });
-        let draft_s = match (small, draft) {
-            (Some(s), _) => {
+        let learned = Learned::path(&name).filter(|_| o.adapt);
+        let learned = learned.and_then(|p| Learned::load(&p, &base));
+        let basis = learned.as_ref().map_or(basis, |_| Basis::Learned);
+        let calibration = learned.unwrap_or_else(|| base.clone());
+        let draft_s = match source {
+            Source::Small(s) => {
                 let p = speeds.calibration(s, 0, false).at(4.0);
                 p.serial_s + f64::from(s.model.n_layer()) * p.gpu_ffn_s
             }
-            (None, Some(d)) => speeds.draft_s(index, d),
-            (None, None) => 0.0,
+            Source::Drafter(d) => speeds.draft_s(index, d),
+            Source::None => 0.0,
         };
         let budget = machine.budget(Reserve::default(), o.vram_limit, o.ram_limit);
-        let drafts = draft.is_some() || extra.is_some();
+        let method = source.method();
+        let drafts = method != Method::None;
         let each = if drafts { 8 } else { 1 };
         // 投機ありの単一は 8 前後、相乗りでは合計 16 前後になる(docs/DESIGN.md 6.4、6.5)
         let tokens = f64::from((each * o.parallel).min(16));
+        let tokens = v.aim.unwrap_or(tokens);
         let request = densil_plan::Request {
             tokens,
             // 入力と出力が同じ長さで、投機ありなら 1 ステップに 3 トークンほど進むと見込む
@@ -217,67 +361,80 @@ impl Forecast {
             streamed: o.streamed,
             ..Default::default()
         };
-        let mut plan = plan(&sizes, budget, request, &calibration)?;
-        plan.notes.splice(0..0, notes);
-        if extra.is_some() && !plan.draft {
-            let mut p = Self::new(machine, index, None, o)?;
-            let m = pick(
-                "The small model for drafting does not fit in VRAM, so it is not used",
-                "候補を作る小型モデルは、VRAM に載らないため使いません",
-            );
-            p.plan.notes.insert(0, m.into());
-            return Ok(p);
+        let plan = plan(&sizes, budget, request, &calibration)?;
+        if drafts && !plan.draft {
+            return Ok(None);
         }
-        // 外したドラフターの分は、KV と作業領域も小さくする
-        if let Some(d) = draft.filter(|_| !plan.draft) {
-            // DFlash-2 が載らなくても、ずっと小さい MTP なら載ることがある
-            let smaller = d.config.kind == Drafter::Dflash2 && index.mtp.is_some();
-            let mtp = smaller && o.drafter.is_none();
-            let o = Options {
-                draft: mtp,
-                drafter: mtp.then_some(Drafter::Mtp),
-                ..o.clone()
-            };
-            let notes = plan.notes;
-            let mut p = Self::new(machine, index, None, &o)?;
-            p.plan.notes = match p.drafter {
-                None => notes,
-                Some(_) => vec![
-                    pick(
-                        "The DFlash-2 drafter does not fit in VRAM, so the smaller MTP is used instead",
-                        "DFlash-2 が VRAM に載らないため、小さい MTP を使います",
-                    )
-                    .into(),
-                ],
-            };
-            return Ok(p);
-        }
-        Ok(Self {
-            machine,
+        let mut f = Self {
+            machine: machine.clone(),
             shape,
             sizes,
             calibration,
+            base,
             basis,
             tokens,
-            drafter: draft.filter(|_| plan.draft).map(|d| d.config.kind),
-            small: extra,
+            drafter: draft.map(|d| d.config.kind),
+            method,
+            pace: Pace {
+                tokens: 0,
+                speed: 0.0,
+            },
+            small,
             draft_s,
             plan,
-            options: o.clone(),
-        })
+            options: o,
+        };
+        // 配置と同じく、入力と出力が同じ長さと見なす
+        f.pace = f.at(f.options.parallel, 1.0);
+        Ok(Some(f))
     }
 
-    /// 1 件だけを進めるときの、1 秒あたりのトークン数の見込み。
-    pub fn speed(&self) -> f64 {
-        // 1 ステップに進むトークン数と、候補を求める回数(docs/BASELINE.md)
-        let (gain, rounds) = match self.drafter {
-            Some(Drafter::Dflash2) => (4.0, 1.0),
-            Some(Drafter::Mtp) => (3.5, 5.0),
-            None if self.small.is_some() => (3.3, 5.0),
-            None => (1.0, 0.0),
-        };
-        gain / (self.plan.predicted.step_s + rounds * self.draft_s)
+    /// `sequences` 件を同時に進めるときの見込み。
+    fn at(&self, sequences: u32, input: f64) -> Pace {
+        let steps = self.tuner().predict(MAX_BATCH);
+        choose::pace(&steps, self.method, self.draft_s, sequences, input)
     }
+
+    /// 選ぶときに比べる値。
+    ///
+    /// ドラフターがあると、進めるリクエストが減ったときに何倍も速い。差が 5 % より小さければ残す。
+    pub(crate) fn worth(&self) -> f64 {
+        match self.method {
+            Method::None if self.options.parallel > 1 => 0.95 * self.pace.speed,
+            _ => self.pace.speed,
+        }
+    }
+
+    /// 1 件だけを進めるときに、1 秒あたりに出るトークン数の見込み。
+    pub fn speed(&self) -> f64 {
+        self.at(1, 0.0).speed
+    }
+
+    fn tuner(&self) -> Tuner {
+        let p = &self.plan;
+        let o = &self.options;
+        let fixed = o.streamed.is_some() || !o.adapt;
+        let fixed = fixed.then(|| p.count(Place::Streamed));
+        Tuner::new(&self.calibration, p, &self.sizes, fixed)
+    }
+}
+
+fn does_not_fit(s: Source) -> String {
+    match s {
+        Source::Small(_) => pick(
+            "The small model for drafting does not fit in VRAM, so it is not used",
+            "候補を作る小型モデルは、VRAM に載らないため使いません",
+        ),
+        Source::Drafter(d) if d.config.kind == Drafter::Dflash2 => pick(
+            "The DFlash-2 drafter does not fit in VRAM, so it is not used",
+            "DFlash-2 は、VRAM に載らないため使いません",
+        ),
+        _ => pick(
+            "The MTP layer does not fit in VRAM, so it is not used",
+            "MTP は、VRAM に載らないため使いません",
+        ),
+    }
+    .into()
 }
 
 impl Prepared {
@@ -343,14 +500,6 @@ impl Prepared {
         Ok(Some(Small::new(Box::new(engine))))
     }
 
-    fn tuner(&self) -> Tuner {
-        let p = &self.plan;
-        let o = &self.options;
-        let fixed = o.streamed.is_some() || !o.adapt;
-        let fixed = fixed.then(|| p.count(Place::Streamed));
-        Tuner::new(&self.calibration, p, &self.sizes, fixed)
-    }
-
     /// 重みを読み込み、計算できる状態にする。`progress` には読み込んだバイト数を渡す。
     pub fn start(self, config: Config, progress: &mut dyn FnMut(u64)) -> Result<Runtime> {
         let spec = self.file.tokenizer()?;
@@ -407,6 +556,8 @@ impl Prepared {
                 checked: now,
                 pressure: Pressure::default(),
                 log: Vec::new(),
+                usual: true,
+                saved: now,
             },
             probe: Box::new(move || {
                 let m = Machine::detect(wanted.as_deref())?;
@@ -483,6 +634,10 @@ struct Adapt {
     checked: Instant,
     pressure: Pressure,
     log: Vec<String>,
+    /// ふだんの状態で動き続けているか。電池や、メモリが足りないときの速さは覚えない。
+    usual: bool,
+    /// 学んだ係数を最後に保存した時刻。
+    saved: Instant,
 }
 
 pub struct Runtime {
@@ -571,7 +726,33 @@ impl Runtime {
         }
         self.adapt.checked = Instant::now();
         let (vram, ram) = (self.probe)()?;
-        self.react(vram, ram)
+        self.react(vram, ram)?;
+        let normal = self.adapt.pressure.level() == Level::Normal;
+        self.adapt.usual &= normal && Power::now() != Power::Battery;
+        if self.adapt.saved.elapsed().as_secs() >= 60 {
+            self.adapt.saved = Instant::now();
+            self.remember();
+        }
+        Ok(())
+    }
+
+    /// 実行中に直した係数を、次の起動のために保存する。
+    fn remember(&self) {
+        // 数ステップだけの値は、まだ落ち着いていない
+        const ENOUGH: u64 = 50;
+        let p = &self.prepared;
+        if !p.options.adapt || !self.adapt.usual || self.sched.counters().turns < ENOUGH {
+            return;
+        }
+        let path = Learned::path(&name(&p.file.index.model, &p.sizes));
+        if let Some((path, t)) = path.zip(self.sched.tuner.as_ref()) {
+            let l = Learned {
+                base: p.base.clone(),
+                now: t.learned().clone(),
+            };
+            // 保存できなくても、動作には影響しない
+            let _ = l.save(&path);
+        }
     }
 
     /// 空きの量に応じて、縮退の段階を進めるか戻す。
@@ -750,6 +931,12 @@ impl Runtime {
 
     pub fn timeline(&self) -> Result<Vec<LayerTime>> {
         self.engine.timeline()
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.remember();
     }
 }
 

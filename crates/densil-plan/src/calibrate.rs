@@ -204,17 +204,54 @@ impl Calibration {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| Error::io(d.display(), e))?;
-        }
-        let s = serde_json::to_vec_pretty(self).map_err(|e| Error::invalid(e.to_string()))?;
-        std::fs::write(path, s).map_err(|e| Error::io(path.display(), e))
+        write(path, self)
     }
 
     /// 同じ条件で測った値があれば読む。壊れている場合や条件が違う場合は `None`。
     pub fn load(path: &Path, key: &str) -> Option<Self> {
         let c: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         (c.key == key && c.check().is_ok()).then_some(c)
+    }
+}
+
+fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| Error::io(d.display(), e))?;
+    }
+    let s = serde_json::to_vec_pretty(value).map_err(|e| Error::invalid(e.to_string()))?;
+    std::fs::write(path, s).map_err(|e| Error::io(path.display(), e))
+}
+
+/// 動かしながら直した係数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Learned {
+    /// 直し始めたときの係数。測り直して変わったら、学んだ値は使わない。
+    pub base: Calibration,
+    pub now: Calibration,
+}
+
+impl Learned {
+    pub fn path(model: &str) -> Option<PathBuf> {
+        Some(folder()?.join(format!("learned-{model}.json")))
+    }
+
+    /// もとの係数からかけ離れた値は、ほかのアプリなどの影響と見なして保存しない。保存したら `true`。
+    pub fn save(&self, path: &Path) -> Result<bool> {
+        let near = |a: f64, b: f64| (0.4..=2.5).contains(&(a / b));
+        let same = |(a, b): (&Point, &Point)| {
+            near(a.ram_side, b.ram_side) && near(a.pcie, b.pcie) && near(a.serial_s, b.serial_s)
+        };
+        let good = self.now.points.iter().zip(&self.base.points).all(same);
+        if good {
+            write(path, self)?;
+        }
+        Ok(good)
+    }
+
+    /// `base` から直した値があれば読む。
+    pub fn load(path: &Path, base: &Calibration) -> Option<Calibration> {
+        let l: Self = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        (l.base == *base && l.now.check().is_ok()).then_some(l.now)
     }
 }
 
@@ -292,6 +329,27 @@ mod tests {
             (old.ram_side, old.pcie, old.drag)
         );
         assert!(Calibration::measured("k".into(), &[], &Calibration::example()).is_err());
+    }
+
+    /// もとの係数が同じときにだけ、学んだ値を使う。
+    #[test]
+    fn learned_values_belong_to_their_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("l.json");
+        let base = Calibration::example();
+        let slower = |by: f64| {
+            let mut now = base.clone();
+            now.points.iter_mut().for_each(|q| q.ram_side /= by);
+            let base = base.clone();
+            Learned { base, now }
+        };
+        let l = slower(1.3);
+        assert!(l.save(&p).unwrap());
+        assert_eq!(Learned::load(&p, &base), Some(l.now.clone()));
+        assert_eq!(Learned::load(&p, &l.now), None);
+        // かけ離れた値では、前の値を上書きしない
+        assert!(!slower(4.0).save(&p).unwrap());
+        assert_eq!(Learned::load(&p, &base), Some(l.now));
     }
 
     #[test]

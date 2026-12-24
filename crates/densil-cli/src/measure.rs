@@ -8,11 +8,11 @@ use densil_sched::measure::measure;
 use std::io::{IsTerminal, Write};
 
 /// 保存した速さが使えなければ、測って保存する。測れなくても、標準の値で続ける。
-pub fn if_needed(m: &Machine) {
+pub fn if_needed(m: &Machine, threads: u32) {
     if m.gpu.is_none() {
         return;
     }
-    if let Err(e) = run(m, false) {
+    if let Err(e) = run(m, threads, false) {
         eprintln!(
             "{}",
             tr!(
@@ -24,9 +24,9 @@ pub fn if_needed(m: &Machine) {
 }
 
 /// `force` なら、保存した速さがあっても測り直す。
-pub fn run(m: &Machine, force: bool) -> Result<()> {
+pub fn run(m: &Machine, threads: u32, force: bool) -> Result<()> {
     let h = m.hardware()?;
-    let (now, path) = (h.fingerprint(), Speeds::path());
+    let (now, path) = (h.fingerprint(), Speeds::path(threads));
     let path = path.ok_or_else(|| {
         Error::invalid(pick(
             "cannot tell where to save the measurements. Set DENSIL_CACHE",
@@ -61,7 +61,7 @@ pub fn run(m: &Machine, force: bool) -> Result<()> {
         )
     );
     let live = std::io::stderr().is_terminal();
-    let speeds = measure(m, &mut |done| {
+    let speeds = measure(m, threads, &mut |done| {
         if live {
             eprint!(
                 "{}",

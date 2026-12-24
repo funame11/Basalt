@@ -10,7 +10,12 @@ pub struct StepTimes {
     bias: Vec<f64>,
     /// 1 系列分のドラフトにかかる秒数。
     draft: f64,
+    /// 最初の [`EARLY`] ステップの、トークン数、見込みの秒数、実測の秒数。
+    pub early: Vec<(usize, f64, f64)>,
 }
+
+/// 起動した直後と見なすステップの数。
+const EARLY: usize = 20;
 
 impl StepTimes {
     pub fn new(model: Vec<f64>, draft: f64) -> Self {
@@ -20,6 +25,7 @@ impl StepTimes {
             model,
             scale: 1.0,
             draft,
+            early: Vec::new(),
         }
     }
 
@@ -43,8 +49,15 @@ impl StepTimes {
         self.draft * sequences as f64
     }
 
-    pub fn observe_step(&mut self, t: usize, seconds: f64) {
+    /// `usual` でなければ、担当を変えた手間が混ざっているので、見込みを直すのには使わない。
+    pub fn observe_step(&mut self, t: usize, seconds: f64, usual: bool) {
         let i = t.clamp(1, self.model.len()) - 1;
+        if self.early.len() < EARLY {
+            self.early.push((t, self.step(t), seconds));
+        }
+        if !usual {
+            return;
+        }
         // 他のアプリなどによる一時的な遅れに引きずられないよう、1 回の影響を抑える
         let r = (seconds / self.step(t)).clamp(0.5, 2.0);
         self.scale *= r.powf(0.1);
@@ -97,7 +110,7 @@ mod tests {
         let mut s = StepTimes::new(model.clone(), 0.01);
         for i in 0..200 {
             let t = [2, 4, 8, 12][i % 4];
-            s.observe_step(t, truth(t));
+            s.observe_step(t, truth(t), true);
             s.observe_draft(2, 0.05);
         }
         for t in [2, 4, 8, 12] {
@@ -110,13 +123,13 @@ mod tests {
         assert!(s.step(n) <= 0.2 && s.step(n + 1) > 0.2);
         // T = 7 だけを測り続けても、一時的に遅かった T = 8 の見積もりは戻ってくる
         let mut s = StepTimes::new(model.clone(), 0.01);
-        (0..5).for_each(|_| s.observe_step(8, model[7] * 1.3));
+        (0..5).for_each(|_| s.observe_step(8, model[7] * 1.3, true));
         let ratio = |s: &StepTimes| s.step(8) / s.step(7) / (model[7] / model[6]);
         assert!(ratio(&s) > 1.05);
-        (0..60).for_each(|_| s.observe_step(7, model[6]));
+        (0..60).for_each(|_| s.observe_step(7, model[6], true));
         assert!((ratio(&s) - 1.0).abs() < 0.02);
         let before = s.step(4);
-        s.observe_step(4, 100.0);
+        s.observe_step(4, 100.0, true);
         assert!(s.step(4) < before * 1.3, "1 回の異常値では大きく変えない");
     }
 }
