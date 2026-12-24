@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/FORMAT.md">日本語</a></sub>
 
-# `.dnst` v3
+# `.dnst` v4
 
 A file format that holds the main model, the drafter and the tokenizer in one file. Only `crates/densil-format/src/dnst.rs` reads and writes it; the compute engine just receives memory addresses.
 
@@ -54,7 +54,11 @@ If `from` is not empty, the data is not in this file. It is the listed ranges of
 |---|---|---|
 | `f32`, `f16`, `bf16` | 1024, 512, 512 | As is |
 | `int4_group` | 133 (4.156 bits) | See below |
-| `q4_k`, `q6_k` | 144, 210 | The same blocks as ggml |
+| `q2_k`, `q3_k`, `q4_k`, `q5_k`, `q6_k` | 84, 110, 144, 176, 210 | The same blocks as ggml |
+| `q2_0`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0` | 72, 144, 160, 176, 192, 272 | The same blocks as ggml |
+| `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s` | 50, 56, 66, 74, 82 | The same blocks as ggml |
+| `iq3_xxs`, `iq3_s`, `iq4_xs`, `iq4_nl` | 98, 110, 136, 144 | The same blocks as ggml |
+| `mxfp4`, `nvfp4` | 136, 144 | The same blocks as ggml |
 
 ### `int4_group`
 

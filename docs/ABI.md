@@ -1,6 +1,6 @@
 <sub><b>English</b> · <a href="ja/ABI.md">日本語</a></sub>
 
-# C ABI v6
+# C ABI v9
 
 The boundary between Rust (`crates/densil-engine`) and C++ / CUDA (`engine/`). The types and functions are declared in `engine/include/densil_abi.h`; this document sets the rules for using them.
 
@@ -53,7 +53,7 @@ Only Rust reads `.dnst`. The engine never touches files.
 
 - Every matrix has its own `encoding`. Any mix works in any place.
 - A matrix whose format changes partway is listed as several tensors with different `first_row` values that cover all rows without gaps. The FFN, embedding, output head and drafter matrices must be whole.
-- `INT4_GROUP` and `Q4_K` are kept in RAM as they are. `Q6_K` is expanded without changing any value ([NUMERICS.md](NUMERICS.md#expanded-forms-in-ram)). VRAM and the pinned memory for PCIe always hold the original format.
+- `INT4_GROUP` and `Q4_K` are kept in RAM as they are. Every other quantization is expanded without changing any value ([NUMERICS.md](NUMERICS.md#expanded-forms-in-ram)). VRAM and the pinned memory for PCIe always hold the original format.
 - A layer that leaves VRAM can come back if the engine holds its original format in pinned memory, or if its RAM form is the original format. Otherwise the engine keeps the original bytes in RAM while the layer is away.
 
 ## Threads

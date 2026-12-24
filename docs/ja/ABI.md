@@ -1,6 +1,6 @@
 <sub><a href="../ABI.md">English</a> · <b>日本語</b></sub>
 
-# C ABI v6
+# C ABI v9
 
 Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は `engine/include/densil_abi.h` にあり、ここでは使い方の規約を定める。
 
@@ -53,7 +53,7 @@ Rust(`crates/densil-engine`)と C++ / CUDA(`engine/`)の境界。型と関数は
 
 - 行列ごとに `encoding` を持つ。どの担当でも、どう混ざっていてもよい。
 - 途中で形式の変わる行列は、`first_row` の違ういくつかのテンソルに分け、すべての行を隙間なく並べる。FFN、入力埋め込み、出力ヘッド、ドラフターの行列は分けられない。
-- RAM では、`INT4_GROUP` と `Q4_K` はそのまま、`Q6_K` は値を変えずに開いて置く([NUMERICS.md](NUMERICS.md#ram-で使う開いた形式))。VRAM と PCIe 用の固定メモリには、いつも元の形式で置く。
+- RAM では、`INT4_GROUP` と `Q4_K` はそのまま、ほかの量子化は値を変えずに開いて置く([NUMERICS.md](NUMERICS.md#ram-で使う開いた形式))。VRAM と PCIe 用の固定メモリには、いつも元の形式で置く。
 - VRAM から外した層は、固定メモリに元の形式があるか、RAM の並びが元の形式と同じなら戻せる。どちらでもなければ、エンジンが、外している間だけ元の重みを RAM に控える。
 
 ## スレッド
