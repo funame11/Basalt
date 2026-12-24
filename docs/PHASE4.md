@@ -409,7 +409,7 @@ The owner approved all downloads in this phase on 2026-12-23. Gates are still de
 
 ### 4d. Tuning to the PC (D)
 
-- [ ] **P4-19** List of hardware and its fingerprint (medium)
+- [x] **P4-19** List of hardware and its fingerprint (medium)
   - Depends on: nothing
   - Done when: `doctor` shows the items of 6.1, one of several GPUs can be chosen, and tests that change one item at a time get the right decision on measuring again
 - [ ] **P4-20** Measure the PC with a synthetic model (large)

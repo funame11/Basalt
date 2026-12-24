@@ -27,6 +27,8 @@ pub struct Options {
     pub parallel: u32,
     /// すべてのリクエストを合わせて KV に置くトークン数。0 なら自動。
     pub kv_tokens: u32,
+    /// 使う GPU の番号か名前。`None` なら、VRAM の最も大きいもの。
+    pub gpu: Option<String>,
     pub vram_limit: Option<u64>,
     pub ram_limit: Option<u64>,
     /// 転送する層数。`None` なら自動。
@@ -49,6 +51,7 @@ impl Default for Options {
             context: 0,
             parallel: 1,
             kv_tokens: 0,
+            gpu: None,
             vram_limit: None,
             ram_limit: None,
             streamed: None,
@@ -237,7 +240,7 @@ impl Forecast {
 
 impl Prepared {
     pub fn new(path: &Path, o: &Options) -> Result<Self> {
-        Self::on(Machine::detect()?, path, o)
+        Self::on(Machine::detect(o.gpu.as_deref())?, path, o)
     }
 
     pub fn on(machine: Machine, path: &Path, o: &Options) -> Result<Self> {
@@ -272,6 +275,11 @@ impl Prepared {
         };
         let n = file.index.model.layers.len();
         let native = NativeConfig {
+            gpu: self
+                .machine
+                .gpu
+                .as_ref()
+                .map_or(String::new(), |g| g.uuid.clone()),
             context: s.context,
             max_batch: MAX_BATCH.min(s.context),
             max_picks: s.picks,
@@ -315,6 +323,11 @@ impl Prepared {
         };
         let (s, p) = (self.shape, &self.plan);
         let native = NativeConfig {
+            gpu: self
+                .machine
+                .gpu
+                .as_ref()
+                .map_or(String::new(), |g| g.uuid.clone()),
             context: s.context,
             max_batch: MAX_BATCH.min(s.context),
             max_picks: s.picks,
@@ -344,6 +357,7 @@ impl Prepared {
         sched.tuner = Some(tuner);
         sched.small = small;
         let now = Instant::now();
+        let wanted = self.options.gpu.clone();
         Ok(Runtime {
             pcie_peak: engine.info()?.pcie_peak,
             adapt: Adapt {
@@ -352,8 +366,8 @@ impl Prepared {
                 pressure: Pressure::default(),
                 log: Vec::new(),
             },
-            probe: Box::new(|| {
-                let m = Machine::detect()?;
+            probe: Box::new(move || {
+                let m = Machine::detect(wanted.as_deref())?;
                 Ok((m.gpu.map_or(0, |g| g.vram_available), m.ram_available))
             }),
             engine,

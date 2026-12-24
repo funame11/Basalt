@@ -232,6 +232,14 @@ const HELP: &[(&str, &str)] = &[
         "Tokens to keep in the KV cache across all requests. Automatic if left out",
         "すべてのリクエストを合わせて KV に置くトークン数。省略すると自動",
     ),
+    (
+        "NVIDIA GPU to use: its number in `densil doctor`, or part of its name. Defaults to the one with the most VRAM",
+        "使う NVIDIA の GPU。`densil doctor` に出る番号か、名前の一部。省略すると VRAM の最も大きいもの",
+    ),
+    (
+        "Load the .dnst file too, and show where it will be placed",
+        "配置計画も見る .dnst ファイル",
+    ),
     ("Most VRAM to use, in MiB", "使ってよい VRAM の上限(MiB)"),
     ("Most RAM to use, in MiB", "使ってよい RAM の上限(MiB)"),
     (

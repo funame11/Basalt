@@ -28,6 +28,9 @@ pub struct Launch {
     /// Folder for models. Defaults to DENSIL_MODELS, or a standard per-user folder
     #[arg(short, long)]
     dir: Option<PathBuf>,
+    /// NVIDIA GPU to use: its number in `densil doctor`, or part of its name. Defaults to the one with the most VRAM
+    #[arg(long, value_name = "GPU")]
+    gpu: Option<String>,
     /// Start without asking anything, including before the download
     #[arg(short, long)]
     yes: bool,
@@ -665,7 +668,7 @@ fn small(a: &Launch, dir: &Path) -> Result<Option<Small>> {
 
 /// 起動するコマンドの引数を返す。準備だけなら `None`。
 pub fn launch(mut a: Launch) -> Result<Option<Vec<OsString>>> {
-    let m = Machine::detect()?;
+    let m = Machine::detect(a.gpu.as_deref())?;
     let Some(g) = &m.gpu else {
         return Err(Error::unsupported(pick(
             "no NVIDIA GPU was found. Check that its driver is installed",
@@ -768,6 +771,9 @@ pub fn launch(mut a: Launch) -> Result<Option<Vec<OsString>>> {
     }
     if let Some(s) = a.small {
         v.extend(["--draft-model".into(), s.path.into()]);
+    }
+    if let Some(g) = a.gpu {
+        v.extend(["--gpu".into(), g.into()]);
     }
     Ok(Some(v))
 }

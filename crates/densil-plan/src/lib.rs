@@ -2,6 +2,7 @@
 
 pub mod calibrate;
 pub mod cost;
+pub mod hardware;
 pub mod layout;
 pub mod machine;
 pub mod plan;

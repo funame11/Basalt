@@ -1,19 +1,23 @@
 //! 環境と配置計画の表示。
 
-use crate::open::{Open, start};
+use crate::open::{Settings, start};
 use densil_core::{Result, pick, say, tr};
-use densil_plan::{Place, Region, Reserve};
+use densil_plan::hardware::{Hardware, Power};
+use densil_plan::{Machine, Place, Region, Reserve, machine};
 use densil_sched::{Config, Prepared, Timing};
+use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Doctor {
+    /// Load the .dnst file too, and show where it will be placed
+    model: Option<PathBuf>,
     #[command(flatten)]
-    open: Open,
+    settings: Settings,
     /// Requests to run at once
     #[arg(short, long, default_value_t = 1)]
     parallel: u32,
     /// Load the model, measure this PC's speed and save the result
-    #[arg(long)]
+    #[arg(long, requires = "model")]
     calibrate: bool,
 }
 
@@ -22,20 +26,9 @@ fn mib(b: u64) -> String {
 }
 
 pub fn doctor(a: Doctor) -> Result<()> {
-    let machine = densil_plan::Machine::detect()?;
-    match &machine.gpu {
-        Some(g) => say!(
-            "GPU       {}, VRAM {} ({} available now)",
-            "GPU       {}、VRAM {}(いま使えるのは {})",
-            g.name,
-            mib(g.vram_total),
-            mib(g.vram_available)
-        ),
-        None => say!(
-            "GPU       no NVIDIA GPU found",
-            "GPU       NVIDIA の GPU が見つかりません"
-        ),
-    }
+    let options = a.settings.options(a.parallel);
+    let machine = Machine::detect(options.gpu.as_deref())?;
+    hardware(&machine)?;
     say!(
         "RAM       {} ({} available now)",
         "RAM       {}(いま使えるのは {})",
@@ -49,7 +42,10 @@ pub fn doctor(a: Doctor) -> Result<()> {
         mib(r.vram),
         mib(r.ram)
     );
-    let p = Prepared::on(machine, &a.open.model, &a.open.options(a.parallel))?;
+    let Some(model) = &a.model else {
+        return Ok(());
+    };
+    let p = Prepared::on(machine, model, &options)?;
     show(&p);
     if a.calibrate {
         let mut r = start(p, Config::default())?;
@@ -87,6 +83,74 @@ pub fn doctor(a: Doctor) -> Result<()> {
             "次の起動から、測った係数で配置を決めます"
         );
     }
+    Ok(())
+}
+
+fn hardware(m: &Machine) -> Result<()> {
+    let h = Hardware::detect(m.gpu.as_ref(), m.ram_total)?;
+    match &m.gpu {
+        Some(g) => {
+            say!(
+                "GPU       {}, VRAM {} ({} available now)",
+                "GPU       {}、VRAM {}(いま使えるのは {})",
+                g.name,
+                mib(g.vram_total),
+                mib(g.vram_available)
+            );
+            let unknown = pick("unknown", "不明");
+            let driver = match g.driver.as_str() {
+                "" => unknown,
+                d => d,
+            };
+            let link = g.link.map_or(unknown.into(), |(gen_, lanes)| {
+                tr!("PCIe {gen_}.0 x{lanes}", "PCIe {gen_}.0 x{lanes}")
+            });
+            say!(
+                "          driver {driver}, {link}",
+                "          ドライバ {driver}、{link}"
+            );
+        }
+        None => say!(
+            "GPU       no NVIDIA GPU found",
+            "GPU       NVIDIA の GPU が見つかりません"
+        ),
+    }
+    let all = machine::gpus()?;
+    if all.len() > 1 {
+        for (i, g) in all.iter().enumerate() {
+            let used = m.gpu.as_ref().is_some_and(|u| u.is(g));
+            let mark = if used { "*" } else { " " };
+            println!(
+                "        {mark} {}: {}, {}",
+                i + 1,
+                g.name,
+                mib(g.vram_total)
+            );
+        }
+    }
+    say!(
+        "CPU       {} ({} cores, {} threads)",
+        "CPU       {}({} コア、{} スレッド)",
+        h.cpu.name,
+        h.cpu.cores,
+        h.cpu.threads
+    );
+    say!(
+        "iGPU      {}",
+        "内蔵 GPU  {}",
+        h.igpu
+            .as_deref()
+            .unwrap_or(pick("no Intel GPU found", "Intel の GPU が見つかりません"))
+    );
+    say!(
+        "Power     {}",
+        "電源      {}",
+        match h.power {
+            Power::Plugged => pick("plugged in", "接続中"),
+            Power::Battery => pick("on battery (slower)", "電池で動作中(遅くなります)"),
+            Power::Unknown => pick("unknown", "不明"),
+        }
+    );
     Ok(())
 }
 

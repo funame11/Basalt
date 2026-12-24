@@ -505,6 +505,10 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-19 done.** `doctor` now shows the GPU (VRAM, driver, PCIe), CPU, integrated GPU, power source and RAM, and works without a model. `--gpu` chooses a GPU; the default is the one with the most VRAM.
+
+  - The fingerprint covers the GPU, driver, PCIe limits, CPU, amount of RAM, integrated GPU and the version of the measurement, but not free memory or power. Tests cover 10 single changes that call for measuring again and 5 that do not. Saving and comparing it starts with P4-20.
+  - The choice is passed on by setting `CUDA_VISIBLE_DEVICES` to the UUID before the engine is loaded. This PC has only one NVIDIA GPU, so this is untested with two or more. It was confirmed that Densil overrides a nonexistent GPU set from outside, and then runs.
 - 2026-12-24 **P4-18 done.** A small model with the same vocabulary can now draft (`launch --draft`, and `--draft-model` for `run` and others). Qwen3 14B with 0.6B runs at 26.2 tok/s with one request, 1.8 times the 14.7 without speculation, and above the 23 tok/s set at G4 (`BASELINE.md`).
 
   - It runs in a second instance of the compute engine, so the C ABI is unchanged. Candidates are picked from the small model's logits.

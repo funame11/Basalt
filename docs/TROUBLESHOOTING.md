@@ -6,7 +6,7 @@ Look for your symptom below. These two commands reveal most causes:
 
 ```powershell
 densil --version
-densil doctor <model.dnst>     # free memory, and the plan for placing the weights
+densil doctor <model.dnst>     # your hardware, free memory, and the plan for placing the weights (the model is optional)
 ```
 
 ## Install
@@ -19,6 +19,9 @@ Update your NVIDIA driver to 580 or newer. If that doesn't help, run the install
 
 **"no NVIDIA GPU was found".**
 Check whether `nvidia-smi` works. If it doesn't, the problem is the driver. Densil does not run on PCs that only have AMD or Intel graphics.
+
+**The PC has two or more NVIDIA GPUs.**
+Densil uses the one with the most VRAM. To change this, pass `--gpu` with the number shown by `densil doctor` or part of the name (for example, `densil launch --gpu 2`). The environment variable `CUDA_VISIBLE_DEVICES` is not used.
 
 **The download stops partway.**
 Run `densil launch` again to resume it. If a file is damaged, Densil deletes it and downloads it again on the next run.
