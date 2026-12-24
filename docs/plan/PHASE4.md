@@ -1,8 +1,8 @@
-<sub><b>English</b> · <a href="ja/PHASE4.md">日本語</a></sub>
+<sub><b>English</b> · <a href="../ja/plan/PHASE4.md">日本語</a></sub>
 
 # Phase 4: design and plan
 
-- Status: **approved by the owner on 2026-12-23, and under way.** The checkboxes in section 7 show what is done. The rules for working through tasks are in section 4 of [PLAN.md](PLAN.md), and results go in its log
+- Status: **approved by the owner on 2026-12-23. Finished on 2026-12-25, except that P4-27 does not meet its criterion.** Sections 1–6 were written before the work and are kept as the reasoning behind it. The rules for working through tasks are in section 4 of [PLAN.md](PLAN.md), and results are in [LOG.md](LOG.md)
 - How numbers are labeled: "measured" values come from this PC (RTX 4060 Laptop 8 GB, i7-13620H, DDR5-4800 32 GB), "published" values from whoever distributes the model, "estimated" values from a formula, and "targets" have not been measured yet
 
 ## 1. Goals and conclusions
@@ -195,7 +195,7 @@ PCs short of RAM cannot keep both the transfer and the RAM layout. There, the pl
 
 ### 4.3 Order of computation
 
-The Q4_K formula in [NUMERICS.md](NUMERICS.md) extends to every format. Only the way integer values and scales are extracted differs.
+The Q4_K formula in [NUMERICS.md](../NUMERICS.md) extends to every format. Only the way integer values and scales are extracted differs.
 
 ```
 s   = Σk scale[k] * (Σ value[i] * q[i])     32-bit integers
@@ -312,7 +312,7 @@ The adjustment while running (`Tuner`) already exists. Steps 1–4 and the savin
 | Decision | Basis |
 |---|---|
 | Placement of layers (resident, transferred, RAM) | Smallest layers become resident first, and the rest is split for the shortest predicted time |
-| Drafter (DFlash-2, MTP, small model, none) and number of candidates | Chosen by predicted speed. With several requests, the drafter is kept if the difference is under 5%, because it is faster once fewer requests are running. Results are in [BASELINE](BASELINE.md#speed-with-automatic-settings) |
+| Drafter (DFlash-2, MTP, small model, none) and number of candidates | Chosen by predicted speed. With several requests, the drafter is kept if the difference is under 5%, because it is faster once fewer requests are running. Results are in [BASELINE](../BASELINE.md#speed-with-automatic-settings) |
 | Whether to use the integrated GPU | On this PC a step goes from 210 to 189 ms (measured, 1 run each). Off where it is slow |
 | Threads | With one request, the default, 6 and 16 were within 4% on this PC (mean of 3 runs), so the default is kept. If you set a number, the PC is measured with that number |
 | Parallelism | The number that fits in VRAM with the highest total speed |
@@ -324,7 +324,7 @@ The adjustment while running (`Tuner`) already exists. Steps 1–4 and the savin
 
 **Only things that do not affect the output change automatically.** The precision of weights and KV and the context length never do. Tests check that the output is the same under every setting.
 
-This holds for the same GPU and engine version. As before, different GPUs are not guaranteed to agree ([NUMERICS.md](NUMERICS.md)).
+This holds for the same GPU and engine version. As before, different GPUs are not guaranteed to agree ([NUMERICS.md](../NUMERICS.md)).
 
 ### 6.5 No other PC to test on
 

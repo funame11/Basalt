@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "densil-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "densil-core",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "densil-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "densil-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "densil-core",
  "densil-format",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "densil-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "densil-core",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "densil-plan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "densil-core",
  "densil-format",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "densil-sched"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "densil-core",
  "densil-engine",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "densil-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "densil-core",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "densil-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "densil-core",
  "densil-format",

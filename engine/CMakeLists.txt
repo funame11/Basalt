@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 4.0)
 set(CMAKE_CUDA_ARCHITECTURES 75 86 89 120 CACHE STRING "GPUs to build for")
 # Visual C++ の再頒布パッケージがない PC でも動くようにする
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(densil_engine VERSION 0.1.0 LANGUAGES CXX CUDA)
+project(densil_engine VERSION 0.2.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

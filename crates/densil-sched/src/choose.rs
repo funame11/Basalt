@@ -1,6 +1,6 @@
 //! ドラフターと、1 ステップに計算するトークン数を、見込みの速さで選ぶ。
 //!
-//! 選ぶのは、出力に影響しないものだけにする(docs/PHASE4.md 6.4)。
+//! 選ぶのは、出力に影響しないものだけにする(docs/plan/PHASE4.md 6.4)。
 
 use crate::sched::Config;
 use densil_core::Drafter;

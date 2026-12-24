@@ -2,10 +2,10 @@
 
 # Design of the Densil inference engine
 
-- Model: Muse Glimmer 1.5 30B (text only, official INT4) with the DFlash-2 drafter. Qwen3.8 27B was added on 2026-12-23 (6.10); figures elsewhere are for Muse Glimmer
+- The design started from Muse Glimmer 1.5 30B (text only, official INT4) with the DFlash-2 drafter. Unless noted, figures are for that model. Other models use the same mechanisms; 6.10 (Qwen3.8) and 6.11 (Gemma 4) describe what differs
 - PC: RTX 4060 Laptop 8 GB, Core i7-13620H with integrated GPU, 32 GB of DDR5-4800, Windows 11
 - Goal: 20 tok/s on average for a single request (originally 30 tok/s)
-- Written on 2026-12-22 and revised the same day to settle the open decisions. [PLAN.md](PLAN.md) has the order of work
+- Written on 2026-12-22 and revised the same day to settle the open decisions. [PLAN.md](plan/PLAN.md) has the order of work
 - Figures in sections 1–5 come from measurements and estimates made before the engine was built, unless noted. Measurements of the engine itself are in 3.6 and [BASELINE.md](BASELINE.md). "Measured" means measured on this PC; "predicted" and "estimated" mean calculated from measurements
 
 Terms used throughout:
@@ -256,7 +256,7 @@ As a result, **the output stays bit-for-bit the same even if roles and shares ch
 - DFlash-2 produces 16 candidates for each of 15 positions at once. Using scores for how well neighboring candidates fit together, branches grow from the most likely ones to form a tree.
 - The number of tokens to check, T, is chosen at each step to maximize expected tokens ÷ expected time. In the engine the time jumps after T = 8, so most steps use about 8.
 - Candidate probabilities are higher than the actual accuracy (80% on average against 71%). Correcting them with a temperature of about 1.7 improved the tree slightly. The correction is updated from acceptance results while running.
-- Instead of DFlash-2, MTP (the layer that comes with a model, or the separate file of Gemma 4) or a small model with the same vocabulary can draft. Both work one position at a time, so they continue only while the expected gain is worth the time (`PHASE4.md` 5).
+- Instead of DFlash-2, MTP (the layer that comes with a model, or the separate file of Gemma 4) or a small model with the same vocabulary can draft. Both work one position at a time, so they continue only while the expected gain is worth the time ([PHASE4.md](plan/PHASE4.md) 5).
 - When the same text keeps recurring in a conversation, n-gram candidates from earlier text are used as well.
 - To check, the engine first samples from the main model's distribution and advances if a candidate matches. The output distribution is the same as without speculation.
 
@@ -350,4 +350,4 @@ The prototype checked these points before gate G0 decided whether to continue.
 | H5 | Why accuracy stays at about 60% | Confirmed. A bias in where it was measured, not a fault | — |
 | H6 | Tokens per step in long conversations and varied content | Met. 3.31 on average over 6 kinds. Conversation (2.59) and Japanese (2.46) are below 3.0 | 3.0 or more on average at T = 8 |
 
-With H1 and H3 missed, a 20 tok/s average for one request looked out of reach. Gate G0 (P0-11 in [PLAN.md](PLAN.md)) weighed continuing, changing course or stopping, and decided to continue.
+With H1 and H3 missed, a 20 tok/s average for one request looked out of reach. Gate G0 (P0-11 in [PLAN.md](plan/PLAN.md)) weighed continuing, changing course or stopping, and decided to continue.

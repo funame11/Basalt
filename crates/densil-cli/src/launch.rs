@@ -277,7 +277,7 @@ fn outlook(m: &Machine, i: &Index, a: &Launch) -> Result<()> {
             ),
         }
     );
-    // 14B で確かめた組(docs/PHASE4.md 5.3)。ずっと小さいモデルでは、候補を作る時間のほうが惜しい
+    // 14B で確かめた組(docs/plan/PHASE4.md 5.3)。ずっと小さいモデルでは、候補を作る時間のほうが惜しい
     let large = i.model.n_layer() > 36 && i.model.vocab == 151_936;
     if a.draft.is_none() && !p.draft && i.model.arch == "qwen3" && large {
         say!(

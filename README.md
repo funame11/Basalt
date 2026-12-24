@@ -6,7 +6,7 @@
 </p>
 
 <h3 align="center">Run AI models too big for your graphics card, on one laptop.</h3>
-<p align="center">Chat with 27B–30B models locally, or use them through an API.</p>
+<p align="center">Chat with 12B–31B models locally, or use them through an API.</p>
 
 <p align="center">
   <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
@@ -30,12 +30,16 @@
 
 | Model | Download | Speed | Good for |
 |---|---|---|---|
-| **Qwen3.8 27B** | 13.8 GB | 20.4 tok/s | The faster of the two. Adjustable reasoning, or none at all |
-| **Muse Glimmer 1.5 30B** | 17.6 GB | 17.0 tok/s | Uses its publisher's own 4-bit weights |
+| **Qwen3.8 27B** (`qwen3.8`) | 13.8 GB | 20.4 tok/s | A good default. Adjustable reasoning, or none at all |
+| **Muse Glimmer 1.5 30B** (`muse`) | 17.6 GB | 17.0 tok/s | Its publisher's own 4-bit weights |
+| **Gemma 4 12B** (`hf:unsloth/gemma-4-12b-it-GGUF`) | 7.6 GB | 52.3 tok/s | Speed |
+| **Gemma 4 31B** (`hf:unsloth/gemma-4-31B-it-GGUF`) | 18.8 GB | 12.1 tok/s | The largest one tested. One request at a time |
 
-Speeds are averages for one request at a time on an RTX 4060 Laptop with 8 GB of VRAM. Both models support tool calls and JSON Schema. You can also use GGUF files from your PC or Hugging Face.
+Speeds are averages for one request at a time on an RTX 4060 Laptop with 8 GB of VRAM. All of them support tool calls and JSON Schema.
 
-Not sure which to pick, or have your own GGUF? [Choose a model](docs/MODELS.md).
+**Bring your own model.** Densil also runs GGUF files from your PC or Hugging Face without changing their weights: Qwen, Mistral, Granite, OLMo, GLM-4 and more, from 1-bit to 8-bit.
+
+[Choose a model](docs/MODELS.md)
 
 ## Install
 
@@ -60,7 +64,7 @@ densil launch
 | **System** | Windows 11 |
 | **Graphics card** | NVIDIA RTX 20 series or newer, 8 GB of VRAM, driver 580 or newer |
 | **RAM** | 32 GB |
-| **Disk** | About 35 GB during setup, then 13–16 GB per model |
+| **Disk** | About 35 GB during setup, then 8–19 GB per model |
 
 Densil has been tested on one PC only: an RTX 4060 Laptop with a Core i7-13620H. Linux is untested.
 
@@ -69,6 +73,8 @@ Densil has been tested on one PC only: an RTX 4060 Laptop with a Core i7-13620H.
 | To do this | Run |
 |---|---|
 | Chat in the terminal | `densil launch qwen3.8 --chat` |
+| Run a GGUF on your PC | `densil launch C:\models\my-model.gguf` |
+| Pick a GGUF from Hugging Face | `densil launch hf:unsloth/gemma-4-12b-it-GGUF` |
 | Start the API server | `densil launch qwen3.8 --serve` |
 | Watch speed and memory | `densil top` (in another window, while the server runs) |
 | Measure your PC again (the first start does it automatically) | `densil doctor --measure` |
@@ -114,7 +120,7 @@ All of these use speculative decoding. Densil uses DFlash-2. llama.cpp uses DFla
 | [Install guide](docs/INSTALL.md) | [Design and evidence](docs/DESIGN.md) |
 | [Choose a model](docs/MODELS.md) | [Output quality](docs/QUALITY.md) |
 | [API guide](docs/API.md) | [Benchmarks](docs/BASELINE.md) |
-| [Troubleshooting](docs/TROUBLESHOOTING.md) | [Arithmetic and rounding](docs/NUMERICS.md) · [File format](docs/FORMAT.md) · [Engine ABI](docs/ABI.md) |
-| [Report a bug](https://github.com/funame11/Densil/issues) | [Build from source](docs/SETUP.md) · [Plan and log](docs/PLAN.md) |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) · [Changelog](docs/CHANGELOG.md) | [Arithmetic and rounding](docs/NUMERICS.md) · [File format](docs/FORMAT.md) · [Engine ABI](docs/ABI.md) |
+| [Report a bug](https://github.com/funame11/Densil/issues) | [Build from source](docs/SETUP.md) · [All documents](docs/README.md) |
 
 [MIT license](LICENSE) · [Third-party software](THIRD_PARTY.md) · Each model comes under its publisher's own terms.
