@@ -232,12 +232,12 @@ __m256 open_kernel(const uint8_t* w, const Args& args) {
       if constexpr (FLOATS && N == 1) parts[k] = s[0];
       else if constexpr (TREE) {
         // 前半と後半の 16 要素の和を、別々に求める
-        const __m256i a = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
-        const __m256i b = N > 4 ? _mm256_hadd_epi32(_mm256_hadd_epi32(s[4], s[5]), _mm256_hadd_epi32(s[6], s[7])) : a;
+        const __m256i lo = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
+        const __m256i hi = N > 4 ? _mm256_hadd_epi32(_mm256_hadd_epi32(s[4], s[5]), _mm256_hadd_epi32(s[6], s[7])) : lo;
         alignas(32) float each[16];
         _mm256_store_ps(each, d16[0]), _mm256_store_ps(each + 8, d16[1]);
-        __m256 t = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_permute2x128_si256(a, b, 0x20)), _mm256_broadcast_ss(each + 2 * k));
-        t = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_permute2x128_si256(a, b, 0x31)), _mm256_broadcast_ss(each + 2 * k + 1), t);
+        __m256 t = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x20)), _mm256_broadcast_ss(each + 2 * k));
+        t = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x31)), _mm256_broadcast_ss(each + 2 * k + 1), t);
         if (k % 2 == 1) t = _mm256_add_ps(tree[0], t);
         if (k % 4 == 3) t = _mm256_add_ps(tree[1], t);
         if (k == 7) acc = _mm256_fmadd_ps(_mm256_add_ps(tree[2], t), f, acc);

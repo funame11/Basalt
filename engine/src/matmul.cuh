@@ -331,17 +331,17 @@ __global__ void k_matmul_ggml(const uint8_t* codes, const uint8_t* aux, const ui
             const float d = r.scale16(2 * k + half);
 #pragma unroll
             for (int j = 0; j < N; ++j) tree[0][j] = half ? fmaf(float(part[j]), d, tree[0][j]) : float(part[j]) * d, part[j] = 0;
-            continue;
-          }
+          } else {
 #pragma unroll
-          for (int j = 0; j < N; ++j) {
-            int p = part[j];
-            if constexpr (R::PAIRS) {
-              const int sum = sp[(h * N + j) * 16 + 2 * k + half];
-              if (E == Enc::Q3K) p -= by * sum;
-              if (E == Enc::Q2K) m[j] += int(r.byte(2 * k + half) >> 4) * sum;
+            for (int j = 0; j < N; ++j) {
+              int p = part[j];
+              if constexpr (R::PAIRS) {
+                const int sum = sp[(h * N + j) * 16 + 2 * k + half];
+                if (E == Enc::Q3K) p -= by * sum;
+                if (E == Enc::Q2K) m[j] += int(r.byte(2 * k + half) >> 4) * sum;
+              }
+              s[j] += f[half] * p, part[j] = 0;
             }
-            s[j] += f[half] * p, part[j] = 0;
           }
         }
       }

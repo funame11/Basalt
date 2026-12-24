@@ -151,7 +151,7 @@ void decode(Enc enc, const uint8_t* b, Group& o) {
     case Enc::Iq1M: {
       uint32_t d = 0;
       for (int k = 0; k < 4; ++k) d |= uint32_t(b[49 + 2 * k] >> 4) << 4 * k;
-      std::fill_n(o.d, 8, half(uint16_t(d)) * .125f);
+      std::fill_n(o.d, 16, half(uint16_t(d)) * .125f);
       for (int i = 0; i < 16; ++i) o.scale[i] = int8_t(2 * (u16(b + 48 + i / 4 * 2) >> 3 * (i % 4) & 7) + 1);
       for (int i = 0; i < 32; ++i) {
         const uint32_t h = uint32_t(nibble(b + 32, i));
