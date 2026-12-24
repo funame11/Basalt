@@ -28,7 +28,7 @@ pub struct Blob {
     pub blake3: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
     pub encoding: Encoding,
@@ -37,6 +37,9 @@ pub struct Entry {
     pub first_row: u32,
     pub rows: u32,
     pub cols: u32,
+    /// 行列積の結果に掛ける数。NVFP4 の配布物だけが、1 でない値を持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor: Option<f32>,
     #[serde(flatten)]
     pub blob: Blob,
     /// 空でなければ、データは `Index::source` のこの範囲を順につないだもの。`blob.offset` は使わない。

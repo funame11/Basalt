@@ -32,10 +32,20 @@ pub enum Encoding {
     Iq4Nl = 18,
     #[serde(rename = "q2_0")]
     Q20 = 19,
+    #[serde(rename = "q4_0")]
+    Q40 = 20,
+    #[serde(rename = "q4_1")]
+    Q41 = 21,
+    #[serde(rename = "q5_0")]
+    Q50 = 22,
+    #[serde(rename = "q5_1")]
+    Q51 = 23,
+    Mxfp4 = 24,
+    Nvfp4 = 25,
 }
 
 impl Encoding {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 26] = [
         Self::F32,
         Self::Int4Group,
         Self::Bf16,
@@ -56,6 +66,12 @@ impl Encoding {
         Self::Iq4Xs,
         Self::Iq4Nl,
         Self::Q20,
+        Self::Q40,
+        Self::Q41,
+        Self::Q50,
+        Self::Q51,
+        Self::Mxfp4,
+        Self::Nvfp4,
     ];
 
     /// `cols` 要素の行が `rows` 行あるときのバイト数。桁あふれか、端数が出る寸法なら `None`。
@@ -87,6 +103,12 @@ impl Encoding {
             Self::Iq4Xs => (GROUP, 136),
             Self::Iq4Nl => (32, 18),
             Self::Q20 => (64, 18),
+            Self::Q40 => (32, 18),
+            Self::Q41 => (32, 20),
+            Self::Q50 => (32, 22),
+            Self::Q51 => (32, 24),
+            Self::Mxfp4 => (32, 17),
+            Self::Nvfp4 => (64, 36),
         }
     }
 
@@ -97,7 +119,8 @@ impl Encoding {
 
     /// GPU での計算に、活性値の 32 要素ごとの和を使うか(`engine/src/common.hpp` の `uses_sub`)。
     pub fn uses_sums(self) -> bool {
-        matches!(self, Self::Q4K | Self::Q5K | Self::Q20 | Self::Iq1S)
+        use Encoding::*;
+        matches!(self, Q4K | Q5K | Q20 | Iq1S | Q40 | Q41 | Q50 | Q51)
     }
 
     /// CPU と内蔵 GPU が計算するときのバイト数。復元の重い形式は、値を変えずに開いて置く
@@ -110,8 +133,10 @@ impl Encoding {
             Self::Q2K => 168,
             Self::Q5K => 296,
             Self::Q6K => 276,
-            Self::Q80 => 288,
-            Self::Iq4Nl | Self::Q20 => 160,
+            Self::Q80 | Self::Q50 => 288,
+            Self::Q51 => 320,
+            Self::Q41 => 192,
+            Self::Iq4Nl | Self::Q20 | Self::Q40 | Self::Mxfp4 | Self::Nvfp4 => 160,
             _ => 148,
         };
         (rows.checked_mul(cols)? / GROUP).checked_mul(group)
@@ -139,6 +164,12 @@ impl Encoding {
             Self::Iq4Xs => "IQ4_XS",
             Self::Iq4Nl => "IQ4_NL",
             Self::Q20 => "Q2_0",
+            Self::Q40 => "Q4_0",
+            Self::Q41 => "Q4_1",
+            Self::Q50 => "Q5_0",
+            Self::Q51 => "Q5_1",
+            Self::Mxfp4 => "MXFP4",
+            Self::Nvfp4 => "NVFP4",
         }
     }
 }

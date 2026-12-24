@@ -50,6 +50,12 @@ enum class Enc : uint32_t {
   Iq4Xs = DENSIL_ENC_IQ4_XS,
   Iq4Nl = DENSIL_ENC_IQ4_NL,
   Q20 = DENSIL_ENC_Q2_0,
+  Q40 = DENSIL_ENC_Q4_0,
+  Q41 = DENSIL_ENC_Q4_1,
+  Q50 = DENSIL_ENC_Q5_0,
+  Q51 = DENSIL_ENC_Q5_1,
+  Mxfp4 = DENSIL_ENC_MXFP4,
+  Nvfp4 = DENSIL_ENC_NVFP4,
 };
 // 開いた並びの形式は、元の形式の番号にこれを足して表す。
 constexpr uint32_t OPENED = 256;
@@ -60,9 +66,14 @@ constexpr Enc original(Enc e) { return Enc(uint32_t(e) & ~OPENED); }
 //   塊: {scale 符号付き 8 ビット[16], (Min だけ)min 符号付き 8 ビット[16], 値}。F には scale も min もない。
 //       値は、8 なら符号付き 8 ビット[256]。4 なら 4 ビットの番号 128 バイトで、level() で値に直す。番号は 32 バイトごとに 64 要素で、
 //       下位 4 ビットが前半の 32 要素、上位 4 ビットが後半の 32 要素。
-//   係数: W は {d}、Min は {d, dmin}、F は {d[8](32 要素ごと)}
+//   係数: W は {d}、Min は {d, dmin}、F は {d[8](32 要素ごと)}、F の Low は {d[8], low[8](32 要素ごとに足す値)}。
+//         F4Half は、16 要素ごとの d[16] を半精度で持つ
 // 塊を 16 バイトの倍数にし、単精度を分けたのは、内蔵 GPU が読む回数を減らすためである(T = 1 で 4 割ほど速い)。
-enum class Form { Same, W4, W4Min, W8, W8Min, F4, F8 };
+enum class Form { Same, W4, W4Min, W8, W8Min, F4, F8, F4Low, F8Low, F4Half };
+constexpr bool nibbles(Form f) { return f == Form::W4 || f == Form::W4Min || f == Form::F4 || f == Form::F4Low || f == Form::F4Half; }
+constexpr bool has_min(Form f) { return f == Form::W4Min || f == Form::W8Min; }
+constexpr bool has_low(Form f) { return f == Form::F4Low || f == Form::F8Low; }
+constexpr bool many_floats(Form f) { return f == Form::F4 || f == Form::F8 || f == Form::F4Half || has_low(f); }
 constexpr Form form(Enc e) {
   switch (original(e)) {
     case Enc::Int4:
@@ -72,8 +83,14 @@ constexpr Form form(Enc e) {
     case Enc::Q2K: return Form::W4Min;
     case Enc::Q5K: return Form::W8Min;
     case Enc::Q6K: return Form::W8;
+    case Enc::Q50:
     case Enc::Q80: return Form::F8;
+    case Enc::Q51: return Form::F8Low;
+    case Enc::Q41: return Form::F4Low;
+    case Enc::Nvfp4: return Form::F4Half;
     case Enc::Q20:
+    case Enc::Q40:
+    case Enc::Mxfp4:
     case Enc::Iq4Nl: return Form::F4;
     default: return Form::W4;
   }
@@ -87,6 +104,10 @@ constexpr int level(Enc e, int i) {
     case Enc::Q2K: return i < 4 ? i : 0;
     case Enc::Q3K: return i < 8 ? i - 4 : 0;
     case Enc::Q20: return i < 4 ? i - 1 : 0;
+    case Enc::Q40: return i - 8;
+    case Enc::Q41: return i;
+    case Enc::Mxfp4:
+    case Enc::Nvfp4: return (i < 8 ? 1 : -1) * (i % 8 < 5 ? i % 8 : i % 8 == 5 ? 6 : 4 * (i % 8) - 16);  // ±(0、1、2、3、4、6、8、12)
     case Enc::Iq1S:
     case Enc::Iq1M: return i < 8 && i % 4 < 3 ? 8 * (i % 4) + 2 * (i / 4) - 9 : 0;  // ±1、±7、±9
     case Enc::Iq2Xxs:
@@ -103,13 +124,14 @@ struct Mat {
   uint8_t *codes, *aux, *mul;
   int rows, cols;
   Enc enc = Enc::Int4;
+  float factor = 1;  // 行列積の結果に掛ける数
   struct Parts {
     size_t codes, aux, mul;  // 1 群あたりのバイト数
     constexpr size_t all() const { return codes + aux + mul; }
   };
   static constexpr Parts parts(Enc e) {
     if (opened(e)) {
-      constexpr Parts OPEN[] = {{0, 0, 0}, {144, 4, 0}, {160, 8, 0}, {272, 4, 0}, {288, 8, 0}, {128, 32, 0}, {256, 32, 0}};
+      constexpr Parts OPEN[] = {{0, 0, 0}, {144, 4, 0}, {160, 8, 0}, {272, 4, 0}, {288, 8, 0}, {128, 32, 0}, {256, 32, 0}, {128, 64, 0}, {256, 64, 0}, {128, 32, 0}};
       return OPEN[int(form(e))];
     }
     switch (e) {
@@ -132,6 +154,12 @@ struct Mat {
       case Enc::Iq4Xs: return {128, 8, 0};
       case Enc::Iq4Nl: return {128, 16, 0};
       case Enc::Q20: return {64, 8, 0};
+      case Enc::Q40: return {128, 16, 0};
+      case Enc::Q41: return {128, 32, 0};
+      case Enc::Q50: return {160, 16, 0};
+      case Enc::Q51: return {160, 32, 0};
+      case Enc::Mxfp4: return {128, 8, 0};
+      case Enc::Nvfp4: return {128, 16, 0};
     }
     return {};
   }
@@ -151,7 +179,7 @@ constexpr bool known(uint32_t e) { return Mat::parts(Enc(e)).codes && !opened(En
 constexpr Enc ram_form(Enc e) { return form(e) == Form::Same ? e : Enc(uint32_t(e) | OPENED); }
 // 下限の項や、値のずれを直すために使う、活性値の和。Int4 は Act::sum、ほかは Act::sub。
 constexpr bool uses_sum(Enc e) { return e == Enc::Int4; }
-constexpr bool uses_sub(Enc e) { return e == Enc::Q4K || e == Enc::Q5K || e == Enc::Q20 || e == Enc::Iq1S; }
+constexpr bool uses_sub(Enc e) { return e == Enc::Q4K || e == Enc::Q5K || e == Enc::Q20 || e == Enc::Iq1S || (e >= Enc::Q40 && e <= Enc::Q51); }
 
 // INT8 化した活性値。q は [群][トークン][256]、sum と scale は [群][トークン]。
 // 256 要素の群ごとに係数を持ち、sum には係数を掛けてある。

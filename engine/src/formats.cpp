@@ -26,6 +26,12 @@ float half(uint16_t h) {
   return std::bit_cast<float>(sign | (e == 31 ? 0x7F800000u : (e + 112) << 23) | m << 13);
 }
 
+// NVFP4 の係数だけに使う。0 以上で、半精度でちょうど表せる値
+uint16_t to_half(float x) {
+  const uint32_t b = std::bit_cast<uint32_t>(x), e = b >> 23;
+  return e < 113 ? uint16_t(x * 0x1p24f) : uint16_t((e - 112) << 10 | (b >> 13 & 1023));
+}
+
 // 8 要素の符号。下の 7 ビットから、マイナスの数が偶数になるように 8 個目を補う。
 uint32_t signs8(uint32_t bits) { return bits | uint32_t(std::popcount(bits) & 1) << 7; }
 
@@ -57,8 +63,13 @@ void scales6(const uint8_t* b, Group& o) {
 }  // namespace
 
 void decode(Enc enc, const uint8_t* b, Group& o) {
-  std::fill_n(o.scale, 16, int8_t(1)), std::fill_n(o.min, 16, int8_t(0)), o.dmin = 0;
-  const auto base = [&](int at, float by = 1) { std::fill_n(o.d, 8, half(u16(b + at)) * by); };
+  std::fill_n(o.scale, 16, int8_t(1)), std::fill_n(o.min, 16, int8_t(0)), std::fill_n(o.low, 8, 0.f), o.dmin = 0;
+  const auto base = [&](int at, float by = 1) { std::fill_n(o.d, 16, half(u16(b + at)) * by); };
+  const auto d32 = [&](int k, float d) { o.d[2 * k] = o.d[2 * k + 1] = d; };  // 32 要素ごとの係数
+  // 32 要素ごとのブロックに、16 バイトの番号がある形式
+  const auto nibbles32 = [&](int size, int at, auto value) {
+    for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t(value(b[i / 32 * size + at + i % 16] >> i % 32 / 16 * 4 & 15, i));
+  };
   // 32 要素ごとの係数を 2 つの小ブロックに入れる
   const auto pair = [&](int k, int s) { o.scale[2 * k] = o.scale[2 * k + 1] = int8_t(s); };
   Writer w{o.value};
@@ -89,15 +100,40 @@ void decode(Enc enc, const uint8_t* b, Group& o) {
       }
       return;
     case Enc::Q80:
-      for (int k = 0; k < 8; ++k) o.d[k] = half(u16(b + k * 34)), std::memcpy(o.value + k * 32, b + k * 34 + 2, 32);
+      for (int k = 0; k < 8; ++k) d32(k, half(u16(b + k * 34))), std::memcpy(o.value + k * 32, b + k * 34 + 2, 32);
       return;
     case Enc::Q20:
-      for (int k = 0; k < 8; ++k) o.d[k] = half(u16(b + k / 2 * 18));
+      for (int k = 0; k < 8; ++k) d32(k, half(u16(b + k / 2 * 18)));
       for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t((b[i / 64 * 18 + 2 + i % 64 / 4] >> i % 4 * 2 & 3) - 1);
       return;
     case Enc::Iq4Nl:
-      for (int k = 0; k < 8; ++k) o.d[k] = half(u16(b + k * 18));
-      for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t(IQ4_LEVELS[b[i / 32 * 18 + 2 + i % 16] >> i % 32 / 16 * 4 & 15]);
+      for (int k = 0; k < 8; ++k) d32(k, half(u16(b + k * 18)));
+      return nibbles32(18, 2, [](int x, int) { return IQ4_LEVELS[x]; });
+    case Enc::Q40:
+      for (int k = 0; k < 8; ++k) d32(k, half(u16(b + k * 18)));
+      return nibbles32(18, 2, [](int x, int) { return x - 8; });
+    case Enc::Q41:
+      for (int k = 0; k < 8; ++k) d32(k, half(u16(b + k * 20))), o.low[k] = half(u16(b + k * 20 + 2));
+      return nibbles32(20, 4, [](int x, int) { return x; });
+    case Enc::Q50:
+    case Enc::Q51: {
+      const bool low = enc == Enc::Q51;
+      const int at = low ? 4 : 2, size = at + 20;  // 係数、最上位のビット 32 個、番号
+      for (int k = 0; k < 8; ++k) d32(k, half(u16(b + k * size))), o.low[k] = low ? half(u16(b + k * size + 2)) : 0;
+      return nibbles32(size, at + 4, [&](int x, int i) { return (x | int(u32(b + i / 32 * size + at) >> i % 32 & 1) << 4) - (low ? 0 : 16); });
+    }
+    case Enc::Mxfp4:  // 係数は 2 の累乗の番号
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t e = b[k * 17];
+        d32(k, std::bit_cast<float>(e < 2 ? 0x200000u << e : (e - 1) << 23));
+      }
+      return nibbles32(17, 1, [&](int x, int) { return level(enc, x); });
+    case Enc::Nvfp4:  // 64 要素のブロックに、16 要素ごとの 8 ビットの小数が 4 つと、番号 32 バイト
+      for (int i = 0; i < 16; ++i) {
+        const uint32_t x = b[i / 4 * 36 + i % 4], e = x >> 3 & 15, m = x & 7;
+        o.d[i] = x == 127 ? 0 : e ? std::bit_cast<float>((e + 119) << 23 | m << 20) : float(m) * 0x1p-10f;
+      }
+      for (int i = 0; i < GROUP; ++i) o.value[i] = int8_t(level(enc, nibble(b + i / 64 * 36 + 4 + i % 64 / 16 * 8, i % 8 * 2 + i % 16 / 8)));
       return;
     case Enc::Iq4Xs:
       base(0);
@@ -166,17 +202,24 @@ void decode(Enc enc, const uint8_t* b, Group& o) {
 void gpu_block(Enc e, const uint8_t* b, uint8_t* out) {
   const size_t all = Mat::parts(e).all();
   const auto put = [&](size_t from, size_t n) { std::memcpy(out, b + from, n), out += n; };
-  // {d 2 バイト, 値 n バイト} が count 個続く形式
-  const auto apart = [&](size_t n, size_t count) {
-    for (size_t k = 0; k < count; ++k) put(k * (n + 2) + 2, n);
-    for (size_t k = 0; k < count; ++k) put(k * (n + 2), 2);
+  // {係数 head バイト, 値 n バイト} が count 個続く形式
+  const auto apart = [&](size_t n, size_t count, size_t head = 2) {
+    for (size_t k = 0; k < count; ++k) put(k * (n + head) + head, n);
+    for (size_t k = 0; k < count; ++k) put(k * (n + head), head);
   };
-  static const auto renumber = [] {
+  // {係数 head バイト, 最上位のビット 4 バイト, 下の 4 ビット 16 バイト} が 8 個続く形式
+  const auto five = [&](size_t head) {
+    for (size_t k = 0; k < 8; ++k) put(k * (head + 20) + head + 4, 16);
+    for (size_t k = 0; k < 8; ++k) put(k * (head + 20) + head, 4);
+    for (size_t k = 0; k < 8; ++k) put(k * (head + 20), head);
+  };
+  const auto table = [](auto one) {
     std::array<uint8_t, 256> to;
-    const auto one = [](int i) { return int(std::find(IQ4_OPENED, IQ4_OPENED + 16, IQ4_LEVELS[i]) - IQ4_OPENED); };
     for (int i = 0; i < 256; ++i) to[i] = uint8_t(one(i & 15) | one(i >> 4) << 4);
     return to;
-  }();
+  };
+  static const auto iq4 = table([](int i) { return int(std::find(IQ4_OPENED, IQ4_OPENED + 16, IQ4_LEVELS[i]) - IQ4_OPENED); });
+  static const auto fp4 = table([](int i) { return i == 8 ? 0 : i; });
   uint8_t* const start = out;
   switch (e) {
     case Enc::Q2K: return put(16, 64), put(0, 16), put(80, 4);
@@ -190,11 +233,18 @@ void gpu_block(Enc e, const uint8_t* b, uint8_t* out) {
     case Enc::Iq2S:
     case Enc::Iq3Xxs: return apart(all - 2, 1);
     case Enc::Iq3S: return put(2, 64), put(74, 32), put(66, 8), put(106, 4), put(0, 2);
+    case Enc::Q40: return apart(16, 8);
+    case Enc::Q41: return apart(16, 8, 4);
+    case Enc::Q50: return five(2);
+    case Enc::Q51: return five(4);
+    case Enc::Mxfp4: apart(16, 8, 1); break;
+    case Enc::Nvfp4: apart(32, 4, 4); break;
     case Enc::Iq4Nl: apart(16, 8); break;
     case Enc::Iq4Xs: put(8, 128), put(0, 8); break;
     default: return put(0, all);
   }
-  for (int i = 0; i < 128; ++i) start[i] = renumber[start[i]];
+  const auto& to = e == Enc::Mxfp4 || e == Enc::Nvfp4 ? fp4 : iq4;
+  for (int i = 0; i < 128; ++i) start[i] = to[start[i]];
 }
 
 void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* codes, uint8_t* aux) {
@@ -206,11 +256,19 @@ void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* codes, uint8_t* aux
   for (; n; --n, b += from) {
     decode(e, b, o);
     const auto put = [](uint8_t*& to, const void* a, size_t k) { std::memcpy(to, a, k), to += k; };
-    const bool floats = f == Form::F4 || f == Form::F8, min = f == Form::W4Min || f == Form::W8Min;
-    put(aux, o.d, floats ? 32 : 4);
-    if (!floats) put(codes, o.scale, 16);
-    if (min) put(aux, &o.dmin, 4), put(codes, o.min, 16);
-    if (f == Form::W8 || f == Form::W8Min || f == Form::F8) {
+    if (f == Form::F4Half) {
+      for (const float d : o.d) {
+        const uint16_t h = to_half(d);
+        put(aux, &h, 2);
+      }
+    } else if (many_floats(f)) {
+      for (int k = 0; k < 8; ++k) put(aux, &o.d[2 * k], 4);
+      if (has_low(f)) put(aux, o.low, 32);
+    } else {
+      put(aux, o.d, 4), put(codes, o.scale, 16);
+      if (has_min(f)) put(aux, &o.dmin, 4), put(codes, o.min, 16);
+    }
+    if (!nibbles(f)) {
       put(codes, o.value, GROUP);
     } else {
       for (int i = 0; i < GROUP; i += 64, codes += 32)
@@ -220,7 +278,7 @@ void open_blocks(Enc e, const uint8_t* b, size_t n, uint8_t* codes, uint8_t* aux
 }
 
 void to_floats(const Group& o, float* out) {
-  for (int i = 0; i < GROUP; ++i) out[i] = o.d[i / 32] * float(o.scale[i / 16]) * float(o.value[i]) - o.dmin * float(o.min[i / 16]);
+  for (int i = 0; i < GROUP; ++i) out[i] = o.d[i / 16] * float(o.scale[i / 16]) * float(o.value[i]) - o.dmin * float(o.min[i / 16]) + o.low[i / 32];
 }
 
 }  // namespace densil

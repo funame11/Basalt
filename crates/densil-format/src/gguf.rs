@@ -171,6 +171,10 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
     Ok(match ty {
         0 => Encoding::F32,
         1 => Encoding::F16,
+        2 => Encoding::Q40,
+        3 => Encoding::Q41,
+        6 => Encoding::Q50,
+        7 => Encoding::Q51,
         8 => Encoding::Q80,
         10 => Encoding::Q2K,
         11 => Encoding::Q3K,
@@ -187,6 +191,8 @@ fn encoding(ty: u32, name: &str) -> Result<Encoding> {
         23 => Encoding::Iq4Xs,
         29 => Encoding::Iq1M,
         30 => Encoding::Bf16,
+        39 => Encoding::Mxfp4,
+        40 => Encoding::Nvfp4,
         42 => Encoding::Q20,
         t => {
             return Err(Error::unsupported(tr!(

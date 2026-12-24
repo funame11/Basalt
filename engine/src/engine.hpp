@@ -36,13 +36,14 @@ struct Stack {
     Enc enc;
     int row, rows;
     size_t at;  // 先頭からの位置
+    float factor;
   };
   std::vector<Part> parts;
   int rows = 0, cols = 0;
   size_t bytes = 0;    // 置くのに要る大きさ
   size_t weights = 0;  // そのうち重み
 
-  void add(Enc e, int n);
+  void add(Enc e, int n, float factor);
   // p に置いたときの、part の行 [from, from + n)。from は 32 の倍数
   Mat mat(uint8_t* p, const Part& s, int from, int n) const;
   bool uses(bool (*f)(Enc)) const;

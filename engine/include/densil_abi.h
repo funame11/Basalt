@@ -98,6 +98,12 @@ typedef struct densil_draft_config {
 #define DENSIL_ENC_IQ4_XS 17u
 #define DENSIL_ENC_IQ4_NL 18u
 #define DENSIL_ENC_Q2_0 19u
+#define DENSIL_ENC_Q4_0 20u
+#define DENSIL_ENC_Q4_1 21u
+#define DENSIL_ENC_Q5_0 22u
+#define DENSIL_ENC_Q5_1 23u
+#define DENSIL_ENC_MXFP4 24u
+#define DENSIL_ENC_NVFP4 25u
 #define DENSIL_NO_LAYER 0xFFFFFFFFu
 // 線形 Attention のテンソルの kind。L = linear_heads、K = linear_key_heads、C = (2K + L) * 128
 #define DENSIL_KIND_LINEAR_IN 26u     // [C + L * 128][d_model] Q、K、V とゲート
@@ -122,7 +128,7 @@ typedef struct densil_tensor {
   uint32_t kind, layer, encoding;
   uint32_t first_row, rows, cols;  // 行 [first_row, first_row + rows)
   uint32_t draft;  // 1 ならドラフターのテンソル
-  uint32_t reserved;
+  float factor;    // 行列積の結果に掛ける数。0 は 1 と同じ
   uint64_t bytes;
 } densil_tensor;
 
