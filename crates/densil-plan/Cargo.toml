@@ -10,12 +10,10 @@ densil-core.workspace = true
 densil-format.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+nvml-wrapper.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nvml-wrapper.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

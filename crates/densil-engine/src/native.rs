@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 起動時に決める設定。担当の値は `densil_plan::Place` と同じ。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeConfig {
+    /// 使う GPU の、CUDA での番号(`GPU-…`)。空なら、CUDA が最初に挙げるもの。
+    pub gpu: String,
     pub context: u32,
     pub max_batch: u32,
     pub max_picks: u32,
@@ -173,8 +175,18 @@ fn text(s: &[c_char]) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
-fn open() -> Result<(libloading::Library, Api)> {
+/// CUDA に、1 つの GPU だけを見せる。エンジンは、いつも最初の GPU を使う。
+fn show_only(gpu: &str) {
+    const KEY: &str = "CUDA_VISIBLE_DEVICES";
+    if !gpu.is_empty() && std::env::var_os(KEY).is_none_or(|v| v != gpu) {
+        // SAFETY: 書くのは最初のエンジンを作る前だけで、環境変数を使うほかのスレッドはまだない。
+        unsafe { std::env::set_var(KEY, gpu) };
+    }
+}
+
+fn open(gpu: &str) -> Result<(libloading::Library, Api)> {
     let path = find()?;
+    show_only(gpu);
     let err = |e: libloading::Error| {
         Error::unsupported(tr!(
             "could not load the compute engine {} ({e}). Check your NVIDIA driver",
@@ -239,7 +251,7 @@ impl Native {
                 "担当の数が層数と一致しません",
             )));
         }
-        let (lib, api) = open()?;
+        let (lib, api) = open(&c.gpu)?;
         let (states, saved_states) = match m.linear {
             Some(_) => (c.states, c.saved_states),
             None => (0, 0),

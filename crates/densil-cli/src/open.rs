@@ -18,6 +18,12 @@ enum Kind {
 pub struct Open {
     /// .dnst file
     pub model: PathBuf,
+    #[command(flatten)]
+    settings: Settings,
+}
+
+#[derive(clap::Args)]
+pub struct Settings {
     /// Context length in tokens. Defaults to 8192 or the model's limit
     #[arg(short, long, default_value_t = 0, hide_default_value = true)]
     context: u32,
@@ -29,6 +35,9 @@ pub struct Open {
         value_name = "TOKENS"
     )]
     kv_tokens: u32,
+    /// NVIDIA GPU to use: its number in `densil doctor`, or part of its name. Defaults to the one with the most VRAM
+    #[arg(long, value_name = "GPU")]
+    gpu: Option<String>,
     /// Most VRAM to use, in MiB
     #[arg(long, value_name = "MiB")]
     vram: Option<u64>,
@@ -58,12 +67,13 @@ pub struct Open {
     threads: u32,
 }
 
-impl Open {
+impl Settings {
     pub fn options(&self, parallel: u32) -> Options {
         Options {
             context: self.context,
             parallel,
             kv_tokens: self.kv_tokens,
+            gpu: self.gpu.clone(),
             vram_limit: self.vram.map(|m| m << 20),
             ram_limit: self.ram.map(|m| m << 20),
             streamed: self.stream,
@@ -78,12 +88,18 @@ impl Open {
             adapt: !self.fixed,
         }
     }
+}
+
+impl Open {
+    fn prepare(&self, parallel: u32) -> Result<Prepared> {
+        Prepared::new(&self.model, &self.settings.options(parallel))
+    }
 
     /// 1 件のときと比べて、ドラフターも PCIe での転送も失わずに済む、最大の同時数(4 まで)。
     ///
     /// 系列ごとの状態が大きいモデルでは、同時数を増やすと VRAM が足りなくなり、かえって遅くなる。
     pub fn most_parallel(&self) -> Result<u32> {
-        let plan = |n| Prepared::new(&self.model, &self.options(n)).map(|p| p.forecast.plan);
+        let plan = |n| self.prepare(n).map(|p| p.forecast.plan);
         let key = |p: &densil_plan::Plan| (p.draft, p.count(Place::Streamed) > 0);
         let one = key(&plan(1)?);
         let fits = |&n: &u32| plan(n).is_ok_and(|p| key(&p) == one);
@@ -91,7 +107,7 @@ impl Open {
     }
 
     pub fn start(&self, parallel: u32, c: Config) -> Result<Runtime> {
-        let p = Prepared::new(&self.model, &self.options(parallel))?;
+        let p = self.prepare(parallel)?;
         for n in &p.plan.notes {
             eprintln!("{}", tr!("Note: {n}", "注意: {n}"));
         }

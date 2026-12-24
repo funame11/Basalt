@@ -1,8 +1,11 @@
 //! 使える VRAM と RAM の検出。
 
+use crate::hardware::choose_gpu;
 use densil_core::{Error, Result, tr};
+use nvml_wrapper::Nvml;
 use serde::Serialize;
 use std::path::Path;
+use std::sync::OnceLock;
 
 const MIB: u64 = 1 << 20;
 
@@ -17,9 +20,21 @@ pub struct Machine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Gpu {
     pub name: String,
+    /// CUDA で 1 つを指定するための番号。分からなければ空。
+    pub uuid: String,
+    pub driver: String,
+    /// PCIe の世代とレーン数の上限。
+    pub link: Option<(u32, u32)>,
     pub vram_total: u64,
     /// このプロセスが今から確保できる量。Windows では OS が許す予算から使用中の量を引いた値。
     pub vram_available: u64,
+}
+
+impl Gpu {
+    /// 同じ GPU か。
+    pub fn is(&self, o: &Self) -> bool {
+        (&self.name, &self.uuid) == (&o.name, &o.uuid)
+    }
 }
 
 /// 使わずに残す量。
@@ -49,10 +64,13 @@ pub struct Budget {
 }
 
 impl Machine {
-    pub fn detect() -> Result<Self> {
+    /// `gpu` は、使う GPU の番号か名前。省略すると、VRAM の最も大きいもの。
+    pub fn detect(gpu: Option<&str>) -> Result<Self> {
         let (ram_total, ram_available) = os::ram()?;
+        let mut all = gpus()?;
+        let at = choose_gpu(&all, gpu)?;
         Ok(Self {
-            gpu: os::gpu()?,
+            gpu: at.map(|i| all.swap_remove(i)),
             ram_total,
             ram_available,
         })
@@ -69,6 +87,42 @@ impl Machine {
     }
 }
 
+/// この PC にある NVIDIA の GPU。
+pub fn gpus() -> Result<Vec<Gpu>> {
+    os::gpus()
+}
+
+/// NVML が教える、変わらない情報。
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Details {
+    /// デバイスとサブシステムの番号。
+    ids: (u32, u32),
+    uuid: String,
+    driver: String,
+    link: Option<(u32, u32)>,
+}
+
+impl Details {
+    fn of(n: &Nvml, d: &nvml_wrapper::Device) -> Self {
+        let ids = d.pci_info().ok();
+        let link = d.max_pcie_link_gen().ok().zip(d.max_pcie_link_width().ok());
+        Self {
+            ids: ids.map_or((0, 0), |p| {
+                (p.pci_device_id, p.pci_sub_system_id.unwrap_or(0))
+            }),
+            uuid: d.uuid().unwrap_or_default(),
+            driver: n.sys_driver_version().unwrap_or_default(),
+            link,
+        }
+    }
+}
+
+/// ドライバを調べる窓口。ドライバがない PC では `None`。
+fn nvml() -> Option<&'static Nvml> {
+    static ONE: OnceLock<Option<Nvml>> = OnceLock::new();
+    ONE.get_or_init(|| Nvml::init().ok()).as_ref()
+}
+
 /// フォルダのあるドライブで、利用者が使える空き。
 pub fn free_space(dir: &Path) -> Result<u64> {
     os::free_space(dir)
@@ -83,6 +137,16 @@ mod os {
     use windows::core::{HSTRING, Interface};
 
     const NVIDIA: u32 = 0x10DE;
+
+    /// 画面に出力できる装置。
+    pub struct Adapter {
+        pub vendor: u32,
+        pub name: String,
+        /// デバイスとサブシステムの番号。
+        ids: (u32, u32),
+        pub vram_total: u64,
+        vram_available: u64,
+    }
 
     pub fn ram() -> Result<(u64, u64)> {
         let mut m = MEMORYSTATUSEX {
@@ -107,37 +171,66 @@ mod os {
         Ok(free)
     }
 
-    pub fn gpu() -> Result<Option<Gpu>> {
+    pub fn adapters() -> Result<Vec<Adapter>> {
         let err = |e| {
             Error::Engine(tr!(
                 "cannot check the GPU through DXGI: {e}",
                 "DXGI で GPU を調べられません: {e}"
             ))
         };
+        let mut v = Vec::new();
         // SAFETY: COM の戻り値は windows クレートが検査し、解放も行う。
         unsafe {
             let f: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
             for i in 0.. {
                 let Ok(a) = f.EnumAdapters1(i) else { break };
                 let d = a.GetDesc1().map_err(err)?;
-                if d.VendorId != NVIDIA {
-                    continue;
-                }
                 let a: IDXGIAdapter3 = a.cast().map_err(err)?;
                 let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
                 a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut m)
                     .map_err(err)?;
                 let end = d.Description.iter().position(|&c| c == 0).unwrap_or(128);
-                return Ok(Some(Gpu {
+                v.push(Adapter {
+                    vendor: d.VendorId,
                     name: String::from_utf16_lossy(&d.Description[..end]),
+                    ids: (d.DeviceId << 16 | d.VendorId, d.SubSysId),
                     vram_total: d.DedicatedVideoMemory as u64,
                     vram_available: m.Budget.saturating_sub(m.CurrentUsage),
-                }));
+                });
             }
         }
-        Ok(None)
+        Ok(v)
+    }
+
+    pub fn gpus() -> Result<Vec<Gpu>> {
+        static KNOWN: OnceLock<Vec<Details>> = OnceLock::new();
+        let known = KNOWN.get_or_init(|| {
+            let Some(n) = nvml() else { return Vec::new() };
+            let all = (0..n.device_count().unwrap_or(0)).filter_map(|i| n.device_by_index(i).ok());
+            all.map(|d| Details::of(n, &d)).collect()
+        });
+        // 同じ製品が 2 つあれば、出てきた順に対応させる
+        let mut left: Vec<&Details> = known.iter().collect();
+        let all = adapters()?.into_iter().filter(|a| a.vendor == NVIDIA);
+        Ok(all
+            .map(|a| {
+                let at = left.iter().position(|d| d.ids == a.ids);
+                let d = at.map(|i| left.remove(i));
+                Gpu {
+                    name: a.name,
+                    uuid: d.map_or(String::new(), |d| d.uuid.clone()),
+                    driver: d.map_or(String::new(), |d| d.driver.clone()),
+                    link: d.and_then(|d| d.link),
+                    vram_total: a.vram_total,
+                    vram_available: a.vram_available,
+                }
+            })
+            .collect())
     }
 }
+
+#[cfg(windows)]
+pub(crate) use os::{Adapter, adapters};
 
 #[cfg(target_os = "linux")]
 mod os {
@@ -174,10 +267,10 @@ mod os {
         })
     }
 
-    pub fn gpu() -> Result<Option<Gpu>> {
+    pub fn gpus() -> Result<Vec<Gpu>> {
         // ドライバがない PC は「GPU なし」として扱う
-        let Ok(nvml) = nvml_wrapper::Nvml::init() else {
-            return Ok(None);
+        let Some(n) = nvml() else {
+            return Ok(Vec::new());
         };
         let err = |e| {
             Error::Engine(tr!(
@@ -185,16 +278,21 @@ mod os {
                 "NVML で GPU を調べられません: {e}"
             ))
         };
-        if nvml.device_count().map_err(err)? == 0 {
-            return Ok(None);
-        }
-        let d = nvml.device_by_index(0).map_err(err)?;
-        let m = d.memory_info().map_err(err)?;
-        Ok(Some(Gpu {
-            name: d.name().map_err(err)?,
-            vram_total: m.total,
-            vram_available: m.free,
-        }))
+        (0..n.device_count().map_err(err)?)
+            .map(|i| {
+                let d = n.device_by_index(i).map_err(err)?;
+                let m = d.memory_info().map_err(err)?;
+                let more = Details::of(n, &d);
+                Ok(Gpu {
+                    name: d.name().map_err(err)?,
+                    uuid: more.uuid,
+                    driver: more.driver,
+                    link: more.link,
+                    vram_total: m.total,
+                    vram_available: m.free,
+                })
+            })
+            .collect()
     }
 }
 
@@ -215,7 +313,7 @@ mod tests {
 
     #[test]
     fn detects_this_machine() {
-        let m = Machine::detect().unwrap();
+        let m = Machine::detect(None).unwrap();
         assert!(m.ram_available > 0 && m.ram_available <= m.ram_total);
         if let Some(g) = &m.gpu {
             assert!(
@@ -237,6 +335,9 @@ mod tests {
         let m = Machine {
             gpu: Some(Gpu {
                 name: "x".into(),
+                uuid: String::new(),
+                driver: String::new(),
+                link: None,
                 vram_total: 8000 * MIB,
                 vram_available: 7000 * MIB,
             }),

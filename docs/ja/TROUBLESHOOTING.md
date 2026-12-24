@@ -6,7 +6,7 @@
 
 ```powershell
 densil --version
-densil doctor <モデル.dnst>     # 空き容量と、重みの置き場所の計画
+densil doctor <モデル.dnst>     # PC の構成、空き容量、重みの置き場所の計画(モデルは省略できる)
 ```
 
 このページの引用は、表示を日本語にしたときのものです(`densil lang ja`)。かっこの中は、英語の表示です。
@@ -21,6 +21,9 @@ NVIDIA のドライバを 580 以降に更新してください。更新して�
 
 **「NVIDIA の GPU が見つかりません」と出る(no NVIDIA GPU was found)。**
 `nvidia-smi` が動くかを確かめてください。動かなければ、ドライバの問題です。AMD と Intel の GPU だけの PC では動きません。
+
+**NVIDIA の GPU が 2 つ以上ある。**
+VRAM の最も大きいものを使います。変えるには、`densil doctor` に出る番号か名前の一部を `--gpu` で指定します(例: `densil launch --gpu 2`)。環境変数 `CUDA_VISIBLE_DEVICES` の指定は使いません。
 
 **取得が途中で止まる。**
 もう一度 `densil launch` を実行してください。続きから取得します。壊れていた場合は自動で消し、次の実行で取り直します。
