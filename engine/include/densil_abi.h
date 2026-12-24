@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 // 互換性のない変更のたびに増やす。Rust 側は読み込み時に一致を確認する。
-#define DENSIL_ABI_VERSION 7u
+#define DENSIL_ABI_VERSION 8u
 
 #if defined(_WIN32)
 #  if defined(DENSIL_BUILDING_ENGINE)
@@ -74,6 +74,8 @@ typedef struct densil_draft_config {
 #define DENSIL_MODEL_POST_NORM 8u    // 残差に足す前にも正規化する
 #define DENSIL_MODEL_HALF_ROPE 16u   // RoPE で、前半と後半の要素を組にする
 #define DENSIL_MODEL_NO_PRE_NORM 32u  // Attention と FFN の前で正規化しない(POST_NORM と組み合わせる)
+#define DENSIL_MODEL_WIDE_QK_NORM 64u  // QK_NORM を、ヘッドごとではなく全ヘッドをまとめて行う。重みの幅は Q と K の全体
+#define DENSIL_MODEL_GLOBAL_SCALING 128u  // rope_factors と rope_scale を、window が 0 の層だけに使う
 
 // 行列の形式。並びは docs/FORMAT.md にある。INT4_GROUP のほかは ggml と同じ
 #define DENSIL_ENC_F32 0u
@@ -105,7 +107,7 @@ typedef struct densil_draft_config {
 #define DENSIL_KIND_LINEAR_BIAS 30u   // [1][L] α に足す値。F32
 #define DENSIL_KIND_LINEAR_NORM 31u   // [1][128] F32
 #define DENSIL_KIND_LINEAR_OUT 32u    // [d_model][L * 128]
-// Q、K、V に足す値。[1][幅] F32。あるモデルだけが渡す
+// Q、K、V に足す値。[1][幅] F32。あるモデルだけが、3 つとも渡す
 #define DENSIL_KIND_ATTN_Q_BIAS 33u
 #define DENSIL_KIND_ATTN_K_BIAS 34u
 #define DENSIL_KIND_ATTN_V_BIAS 35u
@@ -149,7 +151,7 @@ typedef struct densil_config {
   uint32_t linear_heads, linear_key_heads, linear_kernel;
   uint32_t states;        // 線形 Attention の状態を、VRAM に置く数
   uint32_t saved_states;  // RAM に置く数。使い始めるまで確保しない
-  // 構造の違い。標準の値以外は、まだ対応していない
+  // 構造の違い
   float embed_scale, residual_scale;  // 入力埋め込みと、残差に足す値に掛ける。標準は 1
   float attn_scale;       // Q と K の内積に掛ける。0 なら 1 / √head_dim
   float rope_scale;       // 余弦と正弦に掛ける(YaRN)。標準は 1

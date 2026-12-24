@@ -5,7 +5,7 @@
 //! モデルのファイルは要らない。
 
 use densil_core::{
-    Encoding, LayerConfig, LinearConfig, ModelConfig, Result, Structure, TensorKind, TensorRole,
+    Encoding, Factors, LayerConfig, LinearConfig, ModelConfig, Result, Structure, TensorKind, TensorRole,
 };
 use densil_engine::{Backend, NONE, Native, NativeConfig, Pick, Sampling, SeqView, Step, Token};
 use densil_format::dnst::{Blob, Entry, Index};
@@ -69,7 +69,9 @@ fn synthetic(d: u32, ff: u32, layers: &[Layer]) -> Index {
             qk_norm: true,
             post_norm: false,
             half_rope: true,
+            ..Structure::default()
         },
+        factors: Factors::default(),
         rope_factors: Vec::new(),
         rope_dims: None,
         linear: layers.iter().any(|l| l.linear).then_some(LinearConfig {

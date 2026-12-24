@@ -49,11 +49,11 @@ __device__ float block_sum(float v, float* sh) {
   __syncthreads();
   return v;
 }
-__global__ void k_add(const float* add, const float* post, float eps, float* tmp, float* h, int n, int T) {
+__global__ void k_add(const float* add, const float* post, float eps, float scale, float* tmp, float* h, int n, int T) {
   __shared__ float sh[VB / 32];
   const int t = blockIdx.x, tid = threadIdx.x;
   if (!post) {
-    for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += add[size_t(i) * T + t];
+    for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += add[size_t(i) * T + t] * scale;
     return;
   }
   float s = 0;
@@ -63,7 +63,7 @@ __global__ void k_add(const float* add, const float* post, float eps, float* tmp
     s += v * v;
   }
   const float r = rsqrtf(block_sum(s, sh) / n + eps);
-  for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += tmp[size_t(i) * T + t] * r * post[i];
+  for (int i = tid; i < n; i += VB) h[size_t(i) * T + t] += tmp[size_t(i) * T + t] * r * post[i] * scale;
 }
 __global__ void k_quantize(const float* h, const float* w, float eps, int n, int T, const uint32_t* map, int O, int8_t* q, float* xsum, float* xs, int* sub) {
   __shared__ float sh[VB / 32];
@@ -151,20 +151,39 @@ __device__ void store_q8(float x, int8_t* q, float* scale, float* sh) {
   q[threadIdx.x] = int8_t(__float2int_rn(x * (127.f / m)));
   if (threadIdx.x == 0) *scale = m / 127.f;
 }
+// 全ヘッドの二乗平均。最初の T ブロックが Q、残りが K
+__global__ void k_squares(const float* in, const float* bias, int qn, int kn, int T, float* out) {
+  __shared__ float sh[VB / 32];
+  const int t = blockIdx.x % T, k = blockIdx.x / T, n = k ? kn : qn, at = k ? qn : 0;
+  float s = 0;
+  for (int i = threadIdx.x; i < n; i += VB) {
+    const float v = in[size_t(at + i) * T + t] + (bias ? bias[at + i] : 0.f);
+    s += v * v;
+  }
+  s = block_sum(s, sh) / n;
+  if (!threadIdx.x) out[k * T + t] = s;
+}
+// 構造によって加わる処理。ないものは空
+struct QkvExtra {
+  const float *bias, *squares, *temp;
+};
 template <bool Q8, int HD>
-__global__ void k_qkv(const float* in, const float* qn, const float* kn, float eps, const float2* rope, int rope_dims, bool halves, KvArgs c, int heads, int T, float* q) {
+__global__ void k_qkv(const float* in, const float* qn, const float* kn, float eps, const float2* rope, int rope_dims, bool halves, QkvExtra more, KvArgs c, int heads, int T, float* q) {
   __shared__ float s[HD], sh[HD / 32];
   const int d = threadIdx.x, t = blockIdx.x % T, h = blockIdx.x / T;
   const bool isq = h < heads;
   // Q、K、V は縦に並ぶので、K のヘッドは Q の続きの番号になる
-  float x = in[size_t(h * HD + d) * T + t], e = x * x;
+  float x = in[size_t(h * HD + d) * T + t];
+  if (more.bias) x += more.bias[h * HD + d];
+  float e = x * x;
   for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(~0u, e, o);
   if (d % 32 == 0) sh[d / 32] = e;
   __syncthreads();
   if (qn || kn) {
     e = sh[0];
     for (int i = 1; i < HD / 32; ++i) e += sh[i];
-    x *= rsqrtf(e / HD + eps) * (isq ? qn[d] : kn[d]);
+    if (more.squares) x *= rsqrtf(more.squares[(isq ? 0 : T) + t] + eps) * (isq ? qn[h * HD + d] : kn[(h - heads) * HD + d]);
+    else x *= rsqrtf(e / HD + eps) * (isq ? qn[d] : kn[d]);
   }
   s[d] = x;
   __syncthreads();
@@ -174,11 +193,12 @@ __global__ void k_qkv(const float* in, const float* qn, const float* kn, float e
     x = d & gap ? s[d - gap] * r.y + x * r.x : x * r.x - s[d + gap] * r.y;
   }
   if (isq) {
-    q[(size_t(t) * heads + h) * HD + d] = x;
+    q[(size_t(t) * heads + h) * HD + d] = more.temp ? x * more.temp[t] : x;
     return;
   }
   const int kh = h - heads;
-  const float v = in[size_t((h + c.kv_heads) * HD + d) * T + t];
+  float v = in[size_t((h + c.kv_heads) * HD + d) * T + t];
+  if (more.bias) v += more.bias[(h + c.kv_heads) * HD + d];
   const size_t at = size_t(kh) * MAX_BATCH + t;
   if constexpr (Q8) {
     store_q8<HD>(x, reinterpret_cast<int8_t*>(c.tk) + at * HD, c.tks + at, sh);
@@ -206,7 +226,7 @@ __global__ void k_kv_store(KvArgs c, size_t layer_rows, const TokenRef* token, c
 // 1 ブロック = 同じ KV を使う NQ ヘッド × 1 トークン。256 位置ずつ読み、softmax は途中の最大値で補正しながら進める。
 // 確定した位置はブロックから、同じステップの祖先は scratch から読む。順序はどちらにあっても変わらない。
 template <bool Q8, int NQ, int HD>
-__global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const uint32_t* tables, int stride, const float* gate, int heads, int per_kv, int T, float* out) {
+__global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const uint32_t* tables, int stride, const float* gate, float scale, int heads, int per_kv, int T, float* out) {
   alignas(16) __shared__ float q[NQ][HD];
   __shared__ float sc[NQ][256], rd[NQ][8];
   const int t = blockIdx.x % T, h0 = blockIdx.x / T * NQ, tid = threadIdx.x, wi = tid / 32, lane = tid % 32;
@@ -219,7 +239,7 @@ __global__ void k_attend(const float* qo, KvArgs c, const Batch* batch, const ui
     if (i >= kept) return SCRATCH | (size_t(kh) * MAX_BATCH + batch->path[t][i - kept]);
     return (size_t(table[(lo + i) / KV_BLOCK]) * c.kv_heads + kh) * KV_BLOCK + (lo + i) % KV_BLOCK;
   };
-  for (int i = tid; i < NQ * HD; i += 256) q[i / HD][i % HD] = qo[(size_t(t) * heads + h0 + i / HD) * HD + i % HD] * (HD == 128 ? 0.08838834764f : 0.0625f);  // 1 / sqrt(HD)
+  for (int i = tid; i < NQ * HD; i += 256) q[i / HD][i % HD] = qo[(size_t(t) * heads + h0 + i / HD) * HD + i % HD] * scale;
   __syncthreads();
   float M[NQ], Z[NQ];
   constexpr int W = HD / 128;
@@ -620,7 +640,7 @@ struct Pick {
 constexpr int SEG = 64;
 __device__ unsigned long long fixed(float x) { return static_cast<unsigned long long>(double(expf(x)) * 1099511627776.0); }
 __device__ bool allowed(const uint32_t* mask, int i) { return !mask || (mask[i / 32] >> (i % 32) & 1); }
-__device__ const uint32_t* mask_of(const uint32_t* masks, const Draw* d, int V) { return d->mask == DENSIL_NONE ? nullptr : masks + size_t(d->mask) * (V / 32); }
+__device__ const uint32_t* mask_of(const uint32_t* masks, const Draw* d, int V) { return d->mask == DENSIL_NONE ? nullptr : masks + size_t(d->mask) * ((V + 31) / 32); }
 
 __global__ void k_top_segment(const float* logits, int V, int k, const uint32_t* masks, const Draw* draws, Key* out) {
   __shared__ float v[TOP_SEG];
@@ -977,7 +997,7 @@ void Gpu::matmul(const Mat& m, const Act& x, int T, float* out) {
   LAUNCHED();
 }
 void Gpu::vec(const Vec& v, const Act& x, float* tmp) {
-  if (v.add) k_add<<<v.T, VB, 0, d->s>>>(v.add, v.post, v.post_eps, tmp, v.h, v.n, v.T);
+  if (v.add) k_add<<<v.T, VB, 0, d->s>>>(v.add, v.post, v.post_eps, v.scale, tmp, v.h, v.n, v.T);
   const int O = v.map ? v.outputs : v.T;
   if (O) k_quantize<<<O, VB, 0, d->s>>>(v.h, v.norm, v.eps, v.n, v.T, v.map, O, x.q, x.sum, x.scale, x.sub);
   LAUNCHED();
@@ -1004,9 +1024,13 @@ static void by_dim(int dim, F&& f) {
   if (dim == 256) f(std::integral_constant<int, 256>{});
   else f(std::integral_constant<int, 128>{});
 }
+void Gpu::squares(const float* in, const float* bias, int q, int k, int T, float* out) {
+  k_squares<<<2 * T, VB, 0, d->s>>>(in, bias, q, k, T, out);
+  LAUNCHED();
+}
 void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
   const auto run = [&](auto kernel) {
-    kernel<<<(a.heads + a.kv->heads) * T, a.kv->dim, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.rope_dims, a.halves, args(*a.kv, a.layer, a.window, a.first), a.heads, T, q);
+    kernel<<<(a.heads + a.kv->heads) * T, a.kv->dim, 0, d->s>>>(in, a.q_norm, a.k_norm, a.eps, reinterpret_cast<const float2*>(a.rope), a.rope_dims, a.halves, QkvExtra{a.bias, a.squares, a.temp}, args(*a.kv, a.layer, a.window, a.first), a.heads, T, q);
   };
   by_dim(a.kv->dim, [&](auto dim) {
     if (a.kv->q8) run(k_qkv<true, decltype(dim)::value>);
@@ -1016,8 +1040,9 @@ void Gpu::qkv(const Attn& a, const float* in, int T, float* q) {
 }
 void Gpu::attend(const Attn& a, const Refs& r, const float* q, const float* gate, int T, float* out) {
   const int per = a.heads / a.kv->heads, nq = !(per % 8) ? 8 : !(per % 4) ? 4 : !(per % 6) ? 6 : 1;
+  const float scale = a.scale > 0 ? a.scale : a.kv->dim == 128 ? 0.08838834764f : 0.0625f;  // 1 / sqrt(dim)
   const auto run = [&](auto kernel) {
-    kernel<<<a.heads / nq * T, 256, 0, d->s>>>(q, args(*a.kv, a.layer, a.window), r.batch, a.kv->q8 ? r.global : r.local, r.stride, gate, a.heads, per, T, out);
+    kernel<<<a.heads / nq * T, 256, 0, d->s>>>(q, args(*a.kv, a.layer, a.window), r.batch, a.kv->q8 ? r.global : r.local, r.stride, gate, scale, a.heads, per, T, out);
   };
   by_dim(a.kv->dim, [&](auto dim) {
     constexpr int N = decltype(dim)::value;
@@ -1182,7 +1207,7 @@ void Gpu::sample(const Head& h, const float* logits, uint8_t* work, densil_outpu
       size_t n = k.tmp_bytes;
       CK(cub::DeviceScan::InclusiveSum(k.tmp, n, k.w, k.cum, V, s));
     };
-    k_keys<<<128, 256, 0, s>>>(l, V, w.mask == DENSIL_NONE ? nullptr : h.masks + size_t(w.mask) * (V / 32), k.key[0], k.ids[0]);
+    k_keys<<<128, 256, 0, s>>>(l, V, w.mask == DENSIL_NONE ? nullptr : h.masks + size_t(w.mask) * ((V + 31) / 32), k.key[0], k.ids[0]);
     k_set<<<1, 1, 0, s>>>(k.n, p.top_k ? int(std::min<uint32_t>(p.top_k, V)) : V);
     size_t n = k.tmp_bytes;
     CK(cub::DeviceRadixSort::SortPairsDescending(k.tmp, n, k.key[0], k.key[1], k.ids[0], k.ids[1], V, 0, 32, s));

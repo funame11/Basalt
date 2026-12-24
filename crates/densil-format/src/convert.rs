@@ -5,10 +5,10 @@ use crate::gguf::{Gguf, TensorInfo};
 use crate::hf::HfModel;
 use crate::tokenizer::TokenizerSpec;
 use crate::{int4, quant};
-use densil_core::config::{MUSE_GLIMMER, QWEN35};
+use densil_core::config::{GLM4, MUSE_GLIMMER, QWEN35};
 use densil_core::{
     DraftConfig, DraftKind, Drafter, Encoding, Error, ModelConfig, Result, TensorKind, TensorRole,
-    Value, tr,
+    Value, pick, tr,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -174,7 +174,17 @@ fn describe<B: AsRef<[u8]>>(g: &Gguf<B>) -> Result<Index> {
         )));
     }
     let mut model = ModelConfig::from_meta(&g.meta)?;
-    model.rope_factors = rope_factors(g)?;
+    let factors = rope_factors(g)?;
+    if !factors.is_empty() {
+        if !model.rope_factors.is_empty() {
+            return Err(Error::unsupported(pick(
+                "two kinds of RoPE scaling at once",
+                "2 種類の RoPE のスケーリング",
+            )));
+        }
+        model.rope_factors = factors;
+    }
+    model.structure.qkv_bias |= g.tensor("blk.0.attn_q.bias").is_some();
     model.validate()?;
     let sampling = SamplingHint {
         temperature: g.meta.f32_opt("general.sampling.temp")?,
@@ -535,14 +545,14 @@ fn sources<'a, B: AsRef<[u8]>>(
         Ok(t) => Ok(vec![all(t)]),
         Err(_) => Ok(vec![all(find(two[0])?), all(find(two[1])?)]),
     };
-    let own = format!("{}.weight", role.kind.stem());
+    let own = format!("{}.{}", role.kind.stem(), role.kind.suffix());
     let v = match role.kind {
         LinearIn => either(&own, ["attn_qkv.weight", "attn_gate.weight"])?,
         LinearCtl => either(&own, ["ssm_beta.weight", "ssm_alpha.weight"])?,
         LinearDecay => vec![all(find("ssm_a")?)],
         LinearBias => vec![all(find("ssm_dt.bias")?)],
         // この構造では、FFN の前の正規化に Attention の後という名前が付いている
-        FfnNorm if c.arch == QWEN35 => vec![all(find("post_attention_norm.weight")?)],
+        FfnNorm if [QWEN35, "seed_oss"].contains(&c.arch.as_str()) => vec![all(find("post_attention_norm.weight")?)],
         // ヘッドごとに、Q とゲートが交互に並んでいる
         AttnQ | AttnGate if c.arch == QWEN35 => {
             let t = find("attn_q.weight")?;
@@ -560,6 +570,23 @@ fn sources<'a, B: AsRef<[u8]>>(
                 .map(|h| 2 * h * hd + skip)
                 .map(|r| Rows { t, rows: r..r + hd })
                 .collect()
+        }
+        // gate と up が、縦につながっている
+        FfnGate | FfnUp if c.arch == GLM4 => {
+            let t = find("ffn_up.weight")?;
+            let ff = c.d_ff as usize;
+            if t.rows != 2 * ff {
+                return Err(Error::format(tr!(
+                    "tensor {} has the wrong size",
+                    "テンソル {} の寸法が不正です",
+                    t.name
+                )));
+            }
+            let from = if role.kind == FfnUp { ff } else { 0 };
+            vec![Rows {
+                t,
+                rows: from..from + ff,
+            }]
         }
         // 出力ヘッドのないモデルは、入力埋め込みを出力にも使う
         Output if c.arch != MUSE_GLIMMER => {
@@ -611,9 +638,11 @@ fn pieces<'a, B: AsRef<[u8]>>(g: &'a Gguf<B>, c: &ModelConfig, q: Quant) -> Resu
         .iter()
         .flat_map(|(_, v)| v.iter().map(|p| p.t.name.as_str()))
         .collect();
+    let ahead = format!("{}.nextn_predict_layers", c.arch);
+    let ahead = g.meta.u32_opt(&ahead)?.is_some_and(|n| n > 0);
     let extra = |name: &str| {
         let layer = name.strip_prefix("blk.").and_then(|s| s.split_once('.'));
-        c.arch == QWEN35 && layer.is_some_and(|l| l.0.parse().is_ok_and(|l: u32| l >= c.n_layer()))
+        ahead && layer.is_some_and(|l| l.0.parse().is_ok_and(|l: u32| l >= c.n_layer()))
     };
     if let Some(t) = g
         .tensors

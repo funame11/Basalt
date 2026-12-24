@@ -59,7 +59,7 @@ if(DENSIL_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
 
-  add_executable(densil_engine_tests src/abi.cpp tests/formats_test.cpp tests/blocks_test.cpp tests/linear_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
+  add_executable(densil_engine_tests src/abi.cpp tests/formats_test.cpp tests/blocks_test.cpp tests/linear_test.cpp tests/arch_test.cpp tests/engine_test.cpp tests/kernel_test.cpp)
   target_link_libraries(densil_engine_tests PRIVATE engine_objects GTest::gtest_main)
   target_compile_options(densil_engine_tests PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W3>")
   target_compile_definitions(densil_engine_tests PRIVATE _CRT_SECURE_NO_WARNINGS)

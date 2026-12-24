@@ -30,7 +30,19 @@ fn pre_tokenizer(name: &str) -> Result<(String, bool)> {
         n if LLAMA3.contains(&n) => Ok((words(r"\p{N}{1,3}"), true)),
         // 語彙に丸ごとある語でも、結合規則だけで作る
         "dbrx" => Ok((words(r"\p{N}{1,3}"), false)),
-        "qwen2" => Ok((words(r"\p{N}"), false)),
+        // GLM-4
+        "glm4" => Ok((words(r"\p{N}{1,3}"), true)),
+        "qwen2" | "deepseek-r1-qwen" => Ok((words(r"\p{N}"), false)),
+        // qwen2 との違いは、記号に続く改行を分けることだけ
+        "seed-coder" => Ok((
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}\r\n]+|\s*[\r\n]+|\s+(?!\S)|\s+".into(),
+            false,
+        )),
+        // GPT-2 と同じ。数字は何桁でもまとめる
+        "exaone4" => Ok((
+            r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+".into(),
+            false,
+        )),
         // qwen2 との違いは、結合文字を文字に含めることと、記号の扱い
         "qwen35" => Ok((
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".into(),
@@ -396,6 +408,10 @@ pub(crate) mod tests {
         assert_eq!(split("qwen2"), ["it", "'S", " x", "1", "2"]);
         assert_eq!(split("llama-bpe"), ["it", "'S", " x", "12"]);
         assert_eq!(split("dbrx"), ["it", "'S", " x", "12"]);
+        assert_eq!(split("glm4"), ["it", "'S", " x", "12"]);
+        assert_eq!(split("seed-coder"), ["it", "'S", " x", "1", "2"]);
+        // 短縮形は小文字だけ
+        assert_eq!(split("exaone4"), ["it", "'", "S", " x", "12"]);
         // 短縮形をまとめる規則はないが、「'S」は記号の付いた 1 語になる
         assert_eq!(split("tekken"), ["it", "'S", " x", "1", "2"]);
     }

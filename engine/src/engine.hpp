@@ -82,6 +82,7 @@ class Engine {
   struct Layer {
     uint32_t place = 0, copies = 0, attn_place = 0;
     int rope = -1;  // 余弦と正弦の表の番号。-1 は RoPE なし
+    float* qkv_bias = nullptr;  // Q、K、V に足す値を続けたもの
     int window = 0;
     bool linear = false;
     int kv = 0;     // 同じ種類の層の中での番号。線形なら states_、window があれば local_、なければ global_
@@ -131,8 +132,8 @@ class Engine {
   // 系列の表を buf に書く
   void put_seq(const RefBuf& buf, uint32_t i, const densil_seq& s, uint32_t length) const;
   Refs send(const RefBuf& buf, uint32_t n_seqs);
-  // dims 要素を回す表の、t 番目のトークンの分。factors があれば、周波数をその値で割る
-  static void fill_rope(float* out, int t, uint32_t position, double theta, int dims, const float* factors = nullptr);
+  // dims 要素を回す表の、t 番目のトークンの分。factors があれば、周波数をその値で割る。余弦と正弦には scale を掛ける
+  static void fill_rope(float* out, int t, uint32_t position, double theta, int dims, const float* factors = nullptr, double scale = 1);
   void move_state(uint32_t from, uint32_t to);
   bool has(uint32_t feature) const { return c_.features & feature; }
   bool has_kind(uint32_t kind, bool linear) const;
@@ -196,10 +197,11 @@ class Engine {
 
   // --- CPU とやり取りする領域 ---
   HostMem embed_;
-  Shared<float> h0_, y_, sum1_, scale1_;
+  Shared<float> h0_, y_, sum1_, scale1_, temp_;
   Shared<int8_t> q1_;
   Shared<int> sub1_;
-  std::vector<double> thetas_;
+  // 余弦と正弦の表の種類。基数と、rope_factors と rope_scale を使うか
+  std::vector<std::pair<double, bool>> turns_;
   std::vector<Shared<float>> rope_;
   Shared<uint32_t> map_, mask_;
   Shared<Draw> draws_;

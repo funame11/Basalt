@@ -142,6 +142,9 @@ fn features(s: &Structure) -> u32 {
         (s.qk_norm, ffi::MODEL_QK_NORM),
         (s.post_norm, ffi::MODEL_POST_NORM),
         (s.half_rope, ffi::MODEL_HALF_ROPE),
+        (!s.pre_norm, ffi::MODEL_NO_PRE_NORM),
+        (s.wide_qk_norm, ffi::MODEL_WIDE_QK_NORM),
+        (s.global_scaling, ffi::MODEL_GLOBAL_SCALING),
     ]
     .iter()
     .map(|&(on, bit)| if on { bit } else { 0 })
@@ -336,12 +339,12 @@ impl Native {
             linear_kernel: m.linear.map_or(0, |l| l.kernel),
             states,
             saved_states,
-            embed_scale: 1.0,
-            residual_scale: 1.0,
-            attn_scale: 0.0,
-            rope_scale: 1.0,
-            temp_beta: 0.0,
-            temp_origin: 0.0,
+            embed_scale: m.factors.embedding,
+            residual_scale: m.factors.residual,
+            attn_scale: m.factors.attention.unwrap_or(0.0),
+            rope_scale: m.factors.rope,
+            temp_beta: m.factors.temperature.map_or(0.0, |t| t.0),
+            temp_origin: m.factors.temperature.map_or(0.0, |t| t.1 as f32),
         };
         let windows = m.layers.iter().filter_map(|l| l.window);
         let limits = Limits {
