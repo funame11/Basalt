@@ -1,6 +1,7 @@
 //! `densil launch`。モデルの取得、変換、起動までを、案内しながら行う。
 
 use crate::hub::{self, Address, Source, fetch, head_of_file, left};
+use crate::measure;
 use crate::model;
 use densil_core::{Error, ModelConfig, Result, pick, say, tr};
 use densil_format::convert::{Quant, outline};
@@ -9,7 +10,7 @@ use densil_format::gguf::Gguf;
 use densil_format::tokenizer::TokenizerSpec;
 use densil_plan::Place;
 use densil_plan::machine::{Machine, free_space};
-use densil_sched::{Forecast, Options};
+use densil_sched::{Basis, Forecast, Options};
 use densil_text::{ChatTemplate, Tokenizer};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -46,6 +47,9 @@ pub struct Launch {
     /// Only download and convert; don't start
     #[arg(long)]
     prepare: bool,
+    /// Don't measure this PC's speed on the first start; use standard values
+    #[arg(long)]
+    no_measure: bool,
     /// Keep the downloaded GGUF after converting it
     #[arg(long)]
     keep: bool,
@@ -260,7 +264,7 @@ fn outlook(m: &Machine, i: &Index, a: &Launch) -> Result<()> {
         "  Speed: about {:.0} tok/s for one request ({})",
         "  速さ: 1 件なら約 {:.0} tok/s({})",
         f.speed(),
-        match (f.calibrated, p.draft) {
+        match (f.basis != Basis::Standard, p.draft) {
             (true, true) => pick("measured on this PC", "この PC で測った値から"),
             (true, false) => pick(
                 "measured on this PC, without a drafter",
@@ -682,6 +686,9 @@ pub fn launch(mut a: Launch) -> Result<Option<Vec<OsString>>> {
         gb(g.vram_total),
         gb(m.ram_total)
     );
+    if !a.no_measure {
+        measure::if_needed(&m);
+    }
     let dir = folder(&a)?;
     a.small = small(&a, &dir)?.map(Box::new);
     if a.small.is_some() {
@@ -771,6 +778,9 @@ pub fn launch(mut a: Launch) -> Result<Option<Vec<OsString>>> {
     }
     if let Some(s) = a.small {
         v.extend(["--draft-model".into(), s.path.into()]);
+    }
+    if a.no_measure {
+        v.push("--no-measure".into());
     }
     if let Some(g) = a.gpu {
         v.extend(["--gpu".into(), g.into()]);

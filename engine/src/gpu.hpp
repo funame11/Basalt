@@ -192,6 +192,8 @@ class Gpu {
   void end_span();
   void signal();      // ここまでの計算が終わったことを CPU へ知らせる
   void wait();        // 直前の signal を待つ
+  void hold();        // wait の後に呼ぶ。release まで GPU を動かし続け、省電力で遅くなるのを防ぐ
+  void release();
   void sync();
   void flush();       // 投入した命令を、すぐ GPU へ送り出す
   void abort();       // 途中でやめる。投入済みの計算を待ち、測定中の時間を捨てる

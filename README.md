@@ -71,7 +71,7 @@ Densil has been tested on one PC only: an RTX 4060 Laptop with a Core i7-13620H.
 | Chat in the terminal | `densil launch qwen3.8 --chat` |
 | Start the API server | `densil launch qwen3.8 --serve` |
 | Watch speed and memory | `densil top` (in another window, while the server runs) |
-| Tune for your PC | `densil doctor <model.dnst> --calibrate` |
+| Measure your PC again (the first start does it automatically) | `densil doctor --measure` |
 | Show messages in Japanese | `densil lang ja` (`densil lang en` to go back) |
 
 The API is OpenAI-compatible. Point any tool that supports OpenAI at `http://127.0.0.1:8080/v1`:

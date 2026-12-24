@@ -176,7 +176,7 @@ impl Plan {
 
     /// 担当を `places` にしたときの、1 ステップの時間。
     pub fn step(&self, s: &Sizes, cal: &Calibration, places: &[Place], tokens: f64) -> Step {
-        timeline::step(&cal.at(tokens), s, places, &self.attn_streamed, tokens)
+        timeline::step(&cal.at(tokens), s, places, &self.attn_streamed)
     }
 
     fn fits(&self, r: Request) -> bool {
@@ -650,7 +650,7 @@ mod tests {
     }
 
     fn run(b: Budget, r: Request) -> Result<Plan> {
-        plan(&muse(), b, r, &Calibration::default())
+        plan(&muse(), b, r, &Calibration::example())
     }
 
     #[test]
@@ -777,7 +777,7 @@ mod tests {
             ..all
         };
         // 直列時間は層の数に比例する
-        let mut cal = Calibration::default();
+        let mut cal = Calibration::example();
         for q in &mut cal.points {
             q.serial_s *= n as f64 / 64.0;
         }
@@ -799,7 +799,7 @@ mod tests {
     /// 64 層では総当たりができないので、手間を 10 倍にした探索と比べる。
     #[test]
     fn mixed_sizes_are_close_to_a_long_search() {
-        let (s, cal) = (gsq(), Calibration::default());
+        let (s, cal) = (gsq(), Calibration::example());
         let gap = |vram: u64, draft: bool, tokens: f64| {
             let of = |search| {
                 let r = Request {
@@ -845,7 +845,7 @@ mod tests {
                 &s,
                 budget(vram, 20 * GB),
                 Request::default(),
-                &Calibration::default(),
+                &Calibration::example(),
             )
         };
         let p = go(need).unwrap();
@@ -881,7 +881,7 @@ mod tests {
             let s = Sizes { ffn, attn_layer: attn * M, attn_total: u64::from(n) * attn * M - less, head: head * M, embedding: head * M, draft: draft * M, kv: kv * M, work: 60 * M, state: state * M };
             let b = budget(vram * M, ram * M);
             let r = Request { tokens, draft: use_draft, streamed, search: 200, ..Request::default() };
-            let cal = Calibration::default();
+            let cal = Calibration::example();
             match plan(&s, b, r, &cal) {
                 Ok(p) => {
                     prop_assert!(p.vram.total() <= b.vram);

@@ -219,7 +219,9 @@ class Engine {
     int q1, sum1, sub1, scale1, g, u, q2, sum2, sub2, scale2, y;
   } ids_{};
   // 内蔵 GPU が受け持つ行の割合。トークン数の桁ごとに、gate と up、down
-  float share_[7][2];
+  // [T の区間][形式][gate と up、down]。CPU と内蔵 GPU の速さの比は、形式で大きく違う。0 はまだ決めていない。
+  // recent_ は最後に使った割合で、初めての形式はここから始める
+  float share_[7][32][2]{}, recent_[7][2];
   std::optional<std::array<float, 2>> fixed_share_;
 
   double pcie_peak_ = 0;
@@ -234,6 +236,7 @@ class Engine {
   uint32_t last_tokens_ = 1;
   Job last_;              // 直前に終わったステップ
   bool committable_ = false;
+  bool plugged_ = true;  // このステップの間、電源につながっていると見なすか
   uint64_t step_wait_ns_ = 0, step_ram_ns_ = 0, step_igpu_bytes_ = 0;  // 実行中のステップの分
   std::optional<Error> error_, dead_;
   densil_stats stats_{};

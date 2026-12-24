@@ -165,8 +165,16 @@ const HELP: &[(&str, &str)] = &[
         "結果を書き出す JSON ファイル",
     ),
     (
-        "Load the model, measure this PC's speed and save the result",
-        "実際に読み込んで時間を測り、この PC の係数を保存する",
+        "Load the model, measure its speed on this PC and save the result",
+        "モデルを読み込んで時間を測り、そのモデルの係数を保存する",
+    ),
+    (
+        "Measure this PC's speed again and save the result. No model is needed",
+        "この PC の速さを測り直して保存する。モデルは要らない",
+    ),
+    (
+        "Don't measure this PC's speed on the first start; use standard values",
+        "初回に PC の速さを測らず、標準の値を使う",
     ),
     (
         "Model name (muse or qwen3.8), a .gguf or .dnst file, or hf:owner/name on Hugging Face. If left out, choose from a list",

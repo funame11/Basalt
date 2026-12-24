@@ -3,7 +3,7 @@
 //! 送り先は 2 つしかないので、転送する層が続くと、合計では間に合っていても途中で待つ。
 //! 層の大きさがそろっていないモデルでは担当が偏りやすく、この待ちを無視できない。
 
-use crate::calibrate::{Point, gpu_ffn_s};
+use crate::calibrate::Point;
 use crate::layout::{RING_SLOTS, Sizes};
 use crate::plan::Place;
 
@@ -49,8 +49,8 @@ impl Copies {
 }
 
 /// 担当が `places` のときの 1 ステップ。`attn` は、Attention も送る層。
-pub fn step(p: &Point, s: &Sizes, places: &[Place], attn: &[bool], tokens: f64) -> Step {
-    let gpu = gpu_ffn_s(tokens);
+pub fn step(p: &Point, s: &Sizes, places: &[Place], attn: &[bool]) -> Step {
+    let gpu = p.gpu_ffn_s;
     let serial = p.serial_s / places.len().max(1) as f64;
     let copy = |bytes: u64| bytes as f64 / (p.pcie * 1e9);
     let mut c = Copies {
@@ -71,6 +71,7 @@ pub fn step(p: &Point, s: &Sizes, places: &[Place], attn: &[bool], tokens: f64) 
     let attn_sent = attn.iter().filter(|&&a| a).count() as u64 * s.attn_layer;
     let drag = p.drag * (load.sent + attn_sent) as f64 / load.ram.max(1) as f64;
     let ram_s = |bytes: u64| bytes as f64 * (1.0 + drag) / (p.ram_side * 1e9);
+    let lag = if c.items.is_empty() { 0.0 } else { p.lag_s };
     let (mut now, mut wait, mut half) = (0.0f64, 0.0, (0.0, 0.0));
     for round in 0..ROUNDS {
         if round == ROUNDS / 2 {
@@ -93,7 +94,7 @@ pub fn step(p: &Point, s: &Sizes, places: &[Place], attn: &[bool], tokens: f64) 
                     now = t + gpu;
                     c.release(now);
                 }
-                Place::Ram => now += ram_s(f.ram),
+                Place::Ram => now += ram_s(f.ram) + lag,
             }
         }
     }
@@ -133,7 +134,7 @@ mod tests {
     #[test]
     fn clumped_transfers_wait_and_spread_ones_do_not() {
         let s = sizes(32);
-        let p = Calibration::default().at(8.0);
+        let p = Calibration::example().at(8.0);
         let none = [false; 32];
         let run = |streamed: &dyn Fn(usize) -> bool| {
             let of = |l| match streamed(l) {
@@ -141,7 +142,7 @@ mod tests {
                 false => Place::Ram,
             };
             let places: Vec<Place> = (0..32).map(of).collect();
-            step(&p, &s, &places, &none, 8.0)
+            step(&p, &s, &places, &none)
         };
         let (even, clumped) = (run(&|l| l % 8 == 4), run(&|l| l >= 28));
         assert!(even.wait_s < 1e-9, "{even:?}");
@@ -152,14 +153,29 @@ mod tests {
         assert!((all.step_s / all.copy_s - 1.0).abs() < 1e-6, "{all:?}");
     }
 
+    /// GPU の遅れは、転送する層があるときにだけ、RAM 側の層の数だけ加わる。
+    #[test]
+    fn the_gpu_lags_only_while_streaming() {
+        let s = sizes(4);
+        let p = Calibration::example().at(64.0);
+        let late = Point { lag_s: 0.004, ..p };
+        let more = |places: &[Place]| {
+            let run = |p| step(p, &s, places, &[false; 4]).step_s;
+            run(&late) - run(&p)
+        };
+        use Place::*;
+        assert_eq!(more(&[Ram, Resident, Ram, Ram]), 0.0);
+        assert!((more(&[Ram, Streamed, Ram, Ram]) - 0.012).abs() < 1e-9);
+    }
+
     #[test]
     fn attention_can_be_sent_too() {
         let s = sizes(4);
-        let p = Calibration::default().at(1.0);
+        let p = Calibration::example().at(1.0);
         let places = [Place::Ram; 4];
-        let r = step(&p, &s, &places, &[true, false, true, false], 1.0);
+        let r = step(&p, &s, &places, &[true, false, true, false]);
         assert!((r.copy_s - 0.1 / p.pcie).abs() < 1e-9);
-        let without = step(&p, &s, &places, &[false; 4], 1.0);
+        let without = step(&p, &s, &places, &[false; 4]);
         assert!(r.step_s >= without.step_s && without.wait_s == 0.0);
     }
 }

@@ -1,6 +1,6 @@
 //! 使える VRAM と RAM の検出。
 
-use crate::hardware::choose_gpu;
+use crate::hardware::{Hardware, choose_gpu};
 use densil_core::{Error, Result, tr};
 use nvml_wrapper::Nvml;
 use serde::Serialize;
@@ -34,6 +34,13 @@ impl Gpu {
     /// 同じ GPU か。
     pub fn is(&self, o: &Self) -> bool {
         (&self.name, &self.uuid) == (&o.name, &o.uuid)
+    }
+}
+
+impl Machine {
+    /// いまの PC の構成。
+    pub fn hardware(&self) -> Result<Hardware> {
+        Hardware::detect(self.gpu.as_ref(), self.ram_total)
     }
 }
 

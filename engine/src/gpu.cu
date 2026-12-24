@@ -16,11 +16,13 @@
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
+#include <cuda/std/atomic>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <sm_61_intrinsics.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <deque>
 #include <immintrin.h>
@@ -123,6 +125,12 @@ __global__ void k_copy(const int* a, int* b, int n) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) b[i] = a[i];
 }
 __global__ void k_signal(volatile int* f, int v) { *f = v; }
+// f が v になるまで回り続ける。上限に達したら終わる(Windows は、2 秒を超える計算を打ち切る)。
+__global__ void k_hold(int* f, int v) {
+  const cuda::atomic_ref<int, cuda::thread_scope_system> flag(*f);
+  for (int i = 0; i < 100'000 && flag.load(cuda::memory_order_relaxed) != v; ++i)
+    for (const long long t = clock64(); clock64() - t < 1000;) {}
+}
 
 // ---- Attention ----
 // 1 ブロック = 1 ヘッド × 1 トークン。QK-norm、RoPE(ローカル層だけ)、KV への書き込みを行う。HD はヘッドの次元。
@@ -812,7 +820,7 @@ struct Gpu::Impl {
   std::vector<uint8_t*> pinned, single;
   std::vector<HostMem> shared;
   uint8_t* stage[2]{};
-  Shared<int> flag;
+  Shared<int> flag, go;
   int seq = 0;
   Timer busy, copy;
   // 重みの転送
@@ -845,6 +853,8 @@ Gpu::Gpu() : d(new Impl) {
   CK(cudaStreamCreate(&d->c));
   d->flag = share<int>(1);
   *d->flag.host = 0;
+  d->go = share<int>(1);
+  *d->go.host = 0;
   for (auto& s : d->stage) CK(cudaHostAlloc(&s, STAGE, cudaHostAllocDefault));
   for (int i = 0; i < 2; ++i) {
     CK(cudaEventCreate(&d->copied[i]));
@@ -1205,6 +1215,13 @@ void Gpu::wait() {
   }
   std::atomic_thread_fence(std::memory_order_acquire);
 }
+void Gpu::hold() {
+  if (!d->items.empty()) return;  // 重みを送り続けていれば、省電力にならない
+  k_hold<<<1, 1, 0, d->s>>>(d->go.dev, d->seq);
+  LAUNCHED();
+  cudaStreamQuery(d->s);
+}
+void Gpu::release() { std::atomic_ref(*d->go.host).store(d->seq, std::memory_order_release); }
 void Gpu::sync() { CK(cudaStreamSynchronize(d->s)); }
 void Gpu::flush() { cudaStreamQuery(d->s); }
 void Gpu::abort() {

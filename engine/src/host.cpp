@@ -30,6 +30,15 @@ HostMem::~HostMem() {
 #endif
 }
 
+bool on_battery() {
+#ifdef _WIN32
+  SYSTEM_POWER_STATUS s;
+  return GetSystemPowerStatus(&s) && s.ACLineStatus == 0;
+#else
+  return false;
+#endif
+}
+
 std::vector<uint64_t> physical_cores() {
   std::vector<uint64_t> v;
 #ifdef _WIN32

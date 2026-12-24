@@ -224,7 +224,7 @@ typedef struct densil_info {
   char gpu[64], igpu[64];  // UTF-8、0 終端。内蔵 GPU を使わないときは空
   char note[192];          // 内蔵 GPU を使わない理由など
   uint64_t vram_used, vram_budget, pinned_used, shared_used;
-  double pcie_peak;        // 単独で測った PCIe の転送速度(バイト/秒)
+  double pcie_peak;        // 単独で測った PCIe の転送速度(バイト/秒)。転送することのないエンジンでは 0
   uint32_t threads, avx_vnni;
 } densil_info;
 

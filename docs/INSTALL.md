@@ -64,13 +64,16 @@ densil launch qwen3.8 --prepare        # download and convert only
 
 ## Tune for your PC
 
-Measure your PC once so Densil can place the weights better. It takes a few minutes; run it while nothing else heavy is going on.
+The first time it starts, Densil spends about 30 seconds measuring your PC so it can decide where to place the weights. The result is saved, so this happens only once. If you change the GPU, the driver, the memory or similar, Densil says what changed and measures again. It does not measure on battery power, and nothing it measures is sent anywhere.
+
+- To start without measuring, add `--no-measure`. Densil then starts from standard values and adjusts while it runs.
+- To measure again, run `densil doctor --measure` while nothing else heavy is going on.
+
+You can also calibrate with one particular model to make its predictions more accurate. It takes a few minutes, and you normally do not need it.
 
 ```powershell
 densil doctor "$env:LOCALAPPDATA\densil\models\qwen3.8.dnst" --calibrate
 ```
-
-This step is optional. Without it, Densil starts from standard values and adjusts while it runs.
 
 ## Change the language
 

@@ -505,6 +505,20 @@ To avoid doubt while building, these points are read as follows. Objections shou
 
 Finished tasks, measurements and decisions, one line each, newest first.
 
+- 2026-12-24 **P4-20 and P4-21 done.** On the first start Densil measures the PC with a synthetic model, and predicts step times without calibrating per model. `--no-measure` skips it and `doctor --measure` repeats it.
+  - Measuring takes 28.0–28.3 seconds (3 runs with 45 seconds of rest between them). Compared through the predictions for 4 models at T = 1, 8, 16 and 64, the 3 runs differ by at most 4.5%. Without rest, heat shifts them by 5–12%.
+  - Prediction error (from the same 3 runs; actual times are medians of 9 steps on AC power). All are within the required 15%, but GSQ-RCO at T = 16 has little to spare: transfers and computation are almost exactly balanced there, and the prediction comes out short.
+
+    | Model | T = 1 | T = 8 | T = 16 | T = 64 |
+    |---|---|---|---|---|
+    | Muse Glimmer (INT4) | −0.8% | −0.1 to +0.2% | +0.4 to +0.5% | +5.0 to +6.1% |
+    | Qwen3.8 27B (Q4_K) | +1.3% | +0.4 to +0.7% | −1.3 to +1.1% | +1.7 to +2.8% |
+    | Qwen3.8 27B GSQ-RCO (IQ3_S) | +2.0 to +2.1% | +1.1 to +1.3% | −14.9 to −11.0% | −7.9 to −6.1% |
+
+  - The integrated GPU's share is now remembered per format, not only per range of T. On Qwen3.8 GSQ-RCO, whose layers have different formats (20 streamed layers), T = 16 went from 336 to 313 ms and T = 64 from 1,293 to 1,178 ms (medians of 9 steps, one run before and one after the change).
+  - To keep the GPU out of its power-saving state while it waits for the RAM side, it now runs a kernel that does nothing. On Mistral 24B with no streamed layers, T = 8 went from 219 to 193 ms, T = 16 from 413 to 319 ms and T = 64 from 1,458 to 1,356 ms. GPU power rises from about 14 to 33 W. The 14B model did not change. It is off when any layer is streamed and on battery power.
+  - Choosing the number of streamed layers: generating with Qwen3.8 GSQ-RCO (160 tokens, DFlash-2, 3 runs) gave 16.4–16.5 tok/s automatically, against 15.4–15.9, 16.3–16.4 and 14.6–14.7 tok/s with 15, 20 and 25 layers set by hand.
+  - Calibration (`--calibrate`) remains, but is not normally needed.
 - 2026-12-24 **P4-19 done.** `doctor` now shows the GPU (VRAM, driver, PCIe), CPU, integrated GPU, power source and RAM, and works without a model. `--gpu` chooses a GPU; the default is the one with the most VRAM.
 
   - The fingerprint covers the GPU, driver, PCIe limits, CPU, amount of RAM, integrated GPU and the version of the measurement, but not free memory or power. Tests cover 10 single changes that call for measuring again and 5 that do not. Saving and comparing it starts with P4-20.

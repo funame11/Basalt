@@ -12,7 +12,8 @@ use densil_engine::{
 };
 use densil_format::dnst::{Dnst, Draft, Index};
 use densil_plan::layout::{KV_BLOCK, MAX_BATCH};
-use densil_plan::{Calibration, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, plan};
+use densil_plan::speed::Known;
+use densil_plan::{Calibration, Machine, Place, Plan, Reserve, Sample, Shape, Sizes, Speeds, plan};
 use densil_text::chat::ChatTemplate;
 use densil_text::tokenizer::Tokenizer;
 use std::ops::ControlFlow;
@@ -65,14 +66,40 @@ impl Default for Options {
     }
 }
 
+/// 時間の見込みの根拠。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// ふつうの PC を想定した値。
+    Standard,
+    /// 合成モデルで測った、この PC の速さ。
+    Measured,
+    /// このモデルを動かして測った値。
+    Calibrated,
+}
+
+/// 保存してある、この PC の速さ。なければ標準の値。
+fn speeds(m: &Machine) -> (Speeds, Basis) {
+    let load = || match Speeds::load(&Speeds::path()?, &m.hardware().ok()?.fingerprint()) {
+        Known::Same(s) => Some(s),
+        _ => None,
+    };
+    match load() {
+        Some(s) => (s, Basis::Measured),
+        None => {
+            let link = m.gpu.as_ref().and_then(|g| g.link);
+            (Speeds::standard(link), Basis::Standard)
+        }
+    }
+}
+
 /// モデルの目次と PC の状態から決まること。重みがまだ手元になくても求まる。
 pub struct Forecast {
     pub machine: Machine,
     pub shape: Shape,
     pub sizes: Sizes,
     pub calibration: Calibration,
-    /// 係数がこの PC で測ったものか。
-    pub calibrated: bool,
+    /// 係数の求め方。
+    pub basis: Basis,
     /// `plan.predicted` が、1 ステップに計算すると見込むトークン数。
     pub tokens: f64,
     pub plan: Plan,
@@ -80,6 +107,8 @@ pub struct Forecast {
     pub drafter: Option<Drafter>,
     /// 使う小型モデルの、同時に扱う量と VRAM の大きさ。
     small: Option<(Shape, u64)>,
+    /// 候補を 1 回求める時間の見込み。
+    draft_s: f64,
     options: Options,
 }
 
@@ -161,8 +190,20 @@ impl Forecast {
         };
         let saved = Calibration::path(&name(model, &sizes))
             .and_then(|p| Calibration::load(&p, &key(&machine, o, model, &sizes)));
-        let calibrated = saved.is_some();
-        let calibration = saved.unwrap_or_default();
+        let (speeds, basis) = speeds(&machine);
+        let basis = saved.as_ref().map_or(basis, |_| Basis::Calibrated);
+        let calibration = saved.unwrap_or_else(|| {
+            let ram = sizes.ffn.iter().map(|f| f.ram).sum();
+            speeds.calibration(index, ram, !o.no_igpu)
+        });
+        let draft_s = match (small, draft) {
+            (Some(s), _) => {
+                let p = speeds.calibration(s, 0, false).at(4.0);
+                p.serial_s + f64::from(s.model.n_layer()) * p.gpu_ffn_s
+            }
+            (None, Some(d)) => speeds.draft_s(index, d),
+            (None, None) => 0.0,
+        };
         let budget = machine.budget(Reserve::default(), o.vram_limit, o.ram_limit);
         let drafts = draft.is_some() || extra.is_some();
         let each = if drafts { 8 } else { 1 };
@@ -216,10 +257,11 @@ impl Forecast {
             shape,
             sizes,
             calibration,
-            calibrated,
+            basis,
             tokens,
             drafter: draft.filter(|_| plan.draft).map(|d| d.config.kind),
             small: extra,
+            draft_s,
             plan,
             options: o.clone(),
         })
@@ -227,14 +269,14 @@ impl Forecast {
 
     /// 1 件だけを進めるときの、1 秒あたりのトークン数の見込み。
     pub fn speed(&self) -> f64 {
-        // 1 ステップに進むトークン数と、候補を作る時間(docs/BASELINE.md)
-        let (gain, more) = match self.drafter {
-            Some(Drafter::Dflash2) => (4.0, 0.015),
-            Some(Drafter::Mtp) => (3.5, 0.03),
-            None if self.small.is_some() => (2.8, 0.02),
+        // 1 ステップに進むトークン数と、候補を求める回数(docs/BASELINE.md)
+        let (gain, rounds) = match self.drafter {
+            Some(Drafter::Dflash2) => (4.0, 1.0),
+            Some(Drafter::Mtp) => (3.5, 5.0),
+            None if self.small.is_some() => (3.3, 5.0),
             None => (1.0, 0.0),
         };
-        gain / (self.plan.predicted.step_s + more)
+        gain / (self.plan.predicted.step_s + rounds * self.draft_s)
     }
 }
 
@@ -352,7 +394,7 @@ impl Prepared {
             ..config
         };
         let tuner = self.tuner();
-        let times = StepTimes::new(tuner.predict(MAX_BATCH), 0.02);
+        let times = StepTimes::new(tuner.predict(MAX_BATCH), self.draft_s);
         let mut sched = Scheduler::new(&engine, config, times);
         sched.tuner = Some(tuner);
         sched.small = small;
@@ -417,15 +459,15 @@ fn same_vocab(main: &Dnst, small: &Dnst) -> Result<()> {
 /// 計算の量が同じモデルに、同じ名前を付ける。
 fn name(c: &ModelConfig, s: &Sizes) -> String {
     // 同じ構造でも、量子化が違えば速さが違う
-    let ffn = s.ffn_total() >> 20;
-    format!("{}-{}x{}-{ffn}", c.arch, c.n_layer(), c.d_model)
+    let size = s.weights() >> 20;
+    format!("{}-{}x{}-{size}", c.arch, c.n_layer(), c.d_model)
 }
 
 /// 較正した値を使い回せる条件。
 fn key(m: &Machine, o: &Options, c: &ModelConfig, s: &Sizes) -> String {
     let gpu = m.gpu.as_ref().map_or("", |g| &g.name);
     format!(
-        "v5 / {} / {gpu} / threads {} / igpu {}",
+        "v6 / {} / {gpu} / threads {} / igpu {}",
         name(c, s),
         o.threads,
         !o.no_igpu
@@ -679,7 +721,7 @@ impl Runtime {
             c.save(&path)?;
         }
         self.prepared.forecast.calibration = c;
-        self.prepared.forecast.calibrated = true;
+        self.prepared.forecast.basis = Basis::Calibrated;
         self.verify(&[1, 8, 64])
     }
 

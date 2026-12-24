@@ -9,7 +9,7 @@ use densil_core::lang::{self, Lang};
 use densil_core::{
     DraftConfig, DraftKind, Drafter, Error, ModelConfig, Result, Structure, TensorRole, pick, tr,
 };
-use densil_format::dnst::{Dnst, Entry};
+use densil_format::dnst::{Dnst, Entry, Index};
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -218,10 +218,24 @@ fn open(gpu: &str) -> Result<(libloading::Library, Api)> {
 impl Native {
     /// エンジンを作り、`.dnst` の重みを読み込む。`progress` には読み込んだバイト数を渡す。
     pub fn load(d: &Dnst, c: &NativeConfig, progress: &mut dyn FnMut(u64)) -> Result<Self> {
-        let m = &d.index.model;
-        let mut found = d.index.drafters();
+        let fill = &mut |t: &Entry, b: &mut [u8]| {
+            d.read_into(t, b)?;
+            progress(t.blob.len);
+            Ok(())
+        };
+        Self::build(&d.index, c, fill)
+    }
+
+    /// 重みを `fill` で書き込んで、エンジンを作る。
+    pub fn build(
+        index: &Index,
+        c: &NativeConfig,
+        fill: &mut dyn FnMut(&Entry, &mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
+        let m = &index.model;
+        let mut found = index.drafters();
         let draft = found.find(|d| Some(d.config.kind) == c.draft);
-        let all = d.index.tensors.iter().map(|t| (t, false));
+        let all = index.tensors.iter().map(|t| (t, false));
         let all = all.chain(draft.iter().flat_map(|d| &d.tensors).map(|t| (t, true)));
         let entries: Vec<_> = all.collect();
         let list = entries
@@ -230,8 +244,7 @@ impl Native {
             .collect::<Result<Vec<_>>>()?;
         let mut n = Self::create(m, draft.map(|d| &d.config), c, &list)?;
         for ((t, _), desc) in entries.iter().zip(&list) {
-            n.tensor(desc, |b| d.read_into(t, b))?;
-            progress(t.blob.len);
+            n.tensor(desc, |b| fill(t, b))?;
         }
         // SAFETY: e は有効。
         n.ok(unsafe { (n.h.api.ready)(n.h.e) })?;

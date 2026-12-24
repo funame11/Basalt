@@ -1,10 +1,12 @@
 //! モデルを開くときの共通の指定と、読み込みの表示。
 
+use crate::measure;
 use densil_core::{Drafter, Result, tr};
-use densil_plan::Place;
+use densil_plan::{Machine, Place};
 use densil_sched::{Config, Options, Prepared, Runtime};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::Once;
 use std::time::Instant;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -62,6 +64,9 @@ pub struct Settings {
     /// Don't move layers or change memory use while running
     #[arg(long)]
     fixed: bool,
+    /// Don't measure this PC's speed on the first start; use standard values
+    #[arg(long)]
+    no_measure: bool,
     /// CPU threads. Defaults to the number of physical cores
     #[arg(long, default_value_t = 0, hide_default_value = true)]
     threads: u32,
@@ -91,8 +96,15 @@ impl Settings {
 }
 
 impl Open {
+    /// 要れば PC の速さを測ってから、計画を立てる。
     fn prepare(&self, parallel: u32) -> Result<Prepared> {
-        Prepared::new(&self.model, &self.settings.options(parallel))
+        static ONCE: Once = Once::new();
+        let o = self.settings.options(parallel);
+        let m = Machine::detect(o.gpu.as_deref())?;
+        if !self.settings.no_measure {
+            ONCE.call_once(|| measure::if_needed(&m));
+        }
+        Prepared::on(m, &self.model, &o)
     }
 
     /// 1 件のときと比べて、ドラフターも PCIe での転送も失わずに済む、最大の同時数(4 まで)。

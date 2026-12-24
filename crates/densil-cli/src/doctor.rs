@@ -1,10 +1,11 @@
 //! 環境と配置計画の表示。
 
+use crate::measure;
 use crate::open::{Settings, start};
 use densil_core::{Result, pick, say, tr};
 use densil_plan::hardware::{Hardware, Power};
 use densil_plan::{Machine, Place, Region, Reserve, machine};
-use densil_sched::{Config, Prepared, Timing};
+use densil_sched::{Basis, Config, Prepared, Timing};
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -16,7 +17,10 @@ pub struct Doctor {
     /// Requests to run at once
     #[arg(short, long, default_value_t = 1)]
     parallel: u32,
-    /// Load the model, measure this PC's speed and save the result
+    /// Measure this PC's speed again and save the result. No model is needed
+    #[arg(long)]
+    measure: bool,
+    /// Load the model, measure its speed on this PC and save the result
     #[arg(long, requires = "model")]
     calibrate: bool,
 }
@@ -42,6 +46,9 @@ pub fn doctor(a: Doctor) -> Result<()> {
         mib(r.vram),
         mib(r.ram)
     );
+    if a.measure {
+        measure::run(&machine, true)?;
+    }
     let Some(model) = &a.model else {
         return Ok(());
     };
@@ -51,8 +58,8 @@ pub fn doctor(a: Doctor) -> Result<()> {
         let mut r = start(p, Config::default())?;
         let i = r.engine.info()?;
         say!(
-            "\nCPU {} threads ({}), integrated GPU {}, PCIe {:.1} GB/s",
-            "\nCPU {} スレッド({})、内蔵 GPU {}、PCIe {:.1} GB/s",
+            "\nCPU {} threads ({}), integrated GPU {}, PCIe {}",
+            "\nCPU {} スレッド({})、内蔵 GPU {}、PCIe {}",
             i.threads,
             if i.avx_vnni { "AVX-VNNI" } else { "AVX2" },
             if i.igpu.is_empty() {
@@ -60,7 +67,12 @@ pub fn doctor(a: Doctor) -> Result<()> {
             } else {
                 i.igpu
             },
-            i.pcie_peak / 1e9
+            // 送る重みがなければ、エンジンは測らない
+            if i.pcie_peak > 0.0 {
+                format!("{:.1} GB/s", i.pcie_peak / 1e9)
+            } else {
+                pick("not used", "使わない").into()
+            }
         );
         say!(
             "VRAM allocated: {} (planned {})",
@@ -264,13 +276,16 @@ fn show(p: &Prepared) {
     );
     say!(
         "Estimate  {:.0} ms for a step of {} tokens ({})",
-        "予測      {1} トークンのステップ {0:.0} ms({2}係数)",
+        "予測      {1} トークンのステップ {0:.0} ms({2})",
         plan.predicted.step_s * 1e3,
         p.tokens,
-        if p.calibrated {
-            pick("measured on this PC", "この PC で測った")
-        } else {
-            pick("standard values, not measured yet", "未較正の")
+        match p.basis {
+            Basis::Calibrated => pick("measured with this model", "このモデルで測った係数"),
+            Basis::Measured => pick("measured on this PC", "この PC で測った係数"),
+            Basis::Standard => pick(
+                "standard values. Measure with densil doctor --measure",
+                "標準の係数。densil doctor --measure で測れます",
+            ),
         }
     );
     if s.sequences == 1 {

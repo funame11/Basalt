@@ -269,7 +269,7 @@ Engine::Engine(const densil_config& c)
       igpu_.reset();
     }
   }
-  for (auto& s : share_) s[0] = s[1] = .5f;
+  for (auto& s : recent_) s[0] = s[1] = .5f;
   c_.layers = nullptr, c_.draft = nullptr, c_.tensors = nullptr, dc_.targets = nullptr, c_.rope_factors = nullptr;  // 呼び出し側の領域は、この後は使わない
 }
 
@@ -512,7 +512,8 @@ void Engine::ready() {
   if (ready_ || open_) fail(DENSIL_INVALID, tr("weights were passed in the wrong order", "重みを渡す順序が違います"));
   if (loaded_.size() != n_tensors_) fail(DENSIL_INVALID, tr("weights are missing (", "重みがそろっていません(") + std::to_string(loaded_.size()) + " / " + std::to_string(n_tensors_) + ")");
   staging_ = HostMem();
-  pcie_peak_ = gpu_.measure_pcie(gu_, size_t(2 * FF_) * c_.max_batch * 4);
+  // 起動が 0.5 秒ほど延びるので、送る重みがあるときだけ測る
+  if (ring_bytes_ || gpu_.pinned_used()) pcie_peak_ = gpu_.measure_pcie(gu_, size_t(2 * FF_) * c_.max_batch * 4);
   start_stream();
   thread_ = std::thread([this] { loop(); });
   ready_ = true;
@@ -808,6 +809,7 @@ void Engine::step(const Job& j) {
   densil_stats s{};
   times_.clear();
   step_wait_ns_ = step_ram_ns_ = step_igpu_bytes_ = 0;
+  plugged_ = !on_battery();
   gpu_.begin_span();
   const int seqs = int(*std::max_element(j.seqs.begin(), j.seqs.end())) + 1;
   const Refs refs = send(step_refs_, uint32_t(seqs));
@@ -913,17 +915,29 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
   gpu_.wait();
   densil_layer_time time{index, 0, now(), 0, 0, 0};
   step_wait_ns_ += time.begin - called;
+  // GPU は、RAM 側を待つ間に省電力の状態へ落ちると、次の計算が何倍も遅い
+  struct Hold {
+    Gpu& g;
+    Hold(Gpu& gpu, bool on) : g(gpu) {
+      if (on) g.hold();
+    }
+    ~Hold() { g.release(); }
+  } const hold(gpu_, plugged_);
 
   auto* const g = reinterpret_cast<float*>(g_.data());
   auto* const u = reinterpret_cast<float*>(u_.data());
   auto* const p = reinterpret_cast<float*>(act_.data());
   const Mat &gate = l.gate, &up = l.up, &down = l.down;
   const auto offset = [&](const Mat& m) { return size_t(m.codes - l.ram.data()); };
-  float* share = share_[std::bit_width(unsigned(T) - 1)];
+  const int range = std::bit_width(unsigned(T) - 1);
+  const auto share = [&](int k) -> float& {
+    float& s = share_[range][uint32_t(original((k ? down : gate).enc))][k];
+    return s > 0 ? s : s = recent_[range][k];
+  };
   // CPU が受け持つ行数。内蔵 GPU の行は 64 の倍数にする
   const auto split = [&](int rows, int k) {
     if (!igpu_ || !l.igpu[k]) return rows;
-    const float f = fixed_share_ ? (*fixed_share_)[k] : share[k];
+    const float f = fixed_share_ ? (*fixed_share_)[k] : share(k);
     return std::clamp(int(float(rows) * (1 - f)) / 64 * 64, 0, rows);
   };
   const auto act = [&](int a, int b) { cpu_swiglu(size_t(b - a) * T, g + size_t(a) * T, u + size_t(a) * T, p + size_t(a) * T); };
@@ -934,7 +948,7 @@ void Engine::ram_ffn_step(Layer& l, uint32_t index, int T, Clock::time_point sta
     const bool first = mine < rows && igpu_->done();
     if (mine < rows) igpu_->wait();
     const uint64_t end = now();
-    if (mine < rows && mine > 0 && !fixed_share_) share[k] = next_share(share[k], double(cpu - begin), first ? double(cpu - begin) * .93 : double(end - begin));
+    if (mine < rows && mine > 0 && !fixed_share_) recent_[range][k] = share(k) = next_share(share(k), double(cpu - begin), first ? double(cpu - begin) * .93 : double(end - begin));
     time.cpu_done = cpu, time.igpu_done = mine < rows ? end : 0;
     return end;
   };
@@ -1296,7 +1310,7 @@ densil_stats Engine::stats() {
   std::lock_guard g(m_);
   densil_stats s = stats_;
   const uint32_t T = last_tokens_;
-  for (int k = 0; k < 2; ++k) s.igpu_share[k] = !igpu_ ? 0 : fixed_share_ ? (*fixed_share_)[k] : share_[std::bit_width(T - 1)][k];
+  for (int k = 0; k < 2; ++k) s.igpu_share[k] = !igpu_ ? 0 : fixed_share_ ? (*fixed_share_)[k] : recent_[std::bit_width(T - 1)][k];
   return s;
 }
 std::vector<densil_layer_time> Engine::timeline() {

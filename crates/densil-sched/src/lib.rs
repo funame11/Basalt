@@ -2,6 +2,7 @@
 
 pub mod constraint;
 pub mod kv;
+pub mod measure;
 pub mod pressure;
 pub mod runtime;
 pub mod sched;
@@ -11,7 +12,7 @@ pub mod timing;
 pub mod tuner;
 
 pub use constraint::Constraint;
-pub use runtime::{Forecast, Options, Prepared, Runtime, Timing};
+pub use runtime::{Basis, Forecast, Options, Prepared, Runtime, Timing};
 pub use sched::{
     Canceller, Config, Counters, Event, Id, Params, Request, Scheduler, Speculation, Stop, Summary,
 };
