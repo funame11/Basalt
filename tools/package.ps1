@@ -12,8 +12,9 @@ if (-not $NoBuild) {
     # Visual C++ のランタイムがない PC でも動くように組み込み、この PC のフォルダ名(利用者の名前を含む)は残さない
     $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
     $env:CARGO_ENCODED_RUSTFLAGS = "-Ctarget-feature=+crt-static", "--remap-path-prefix=$cargo=cargo", "--remap-path-prefix=$root=densil" -join [char]0x1f
+    $env:DENSIL_PACKAGE = '1'
     try { cargo build --release --locked --manifest-path (Join-Path $root 'Cargo.toml') --target-dir (Join-Path $root 'target\package') }
-    finally { Remove-Item env:CARGO_ENCODED_RUSTFLAGS }
+    finally { Remove-Item env:CARGO_ENCODED_RUSTFLAGS, env:DENSIL_PACKAGE }
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 $stage = Join-Path $dist $name

@@ -5,7 +5,7 @@
 | To do this | Go to |
 |---|---|
 | Get started quickly | [Install with one command](#install), then `densil launch` |
-| Use a GGUF you already have | [Convert it](#use-your-own-gguf) |
+| Use a GGUF you already have | [Run it as it is](#use-your-own-gguf) |
 | Get a newer version | [Update](#update) |
 | Remove Densil | [Uninstall](#uninstall) |
 | Build it yourself | [Build from source](SETUP.md) |
@@ -19,7 +19,7 @@
 | Driver | One that supports CUDA 13 (580 or newer) |
 | CPU | AVX2, FMA and F16C (most CPUs since about 2013) |
 | RAM | 32 GB |
-| Disk | About 35 GB during setup, then 13–16 GB per model. An SSD is recommended |
+| Disk | About 35 GB during setup, then 8–19 GB per model. An SSD is recommended |
 
 You don't need the CUDA Toolkit or Python. If your PC has an Intel integrated GPU, Densil uses it automatically.
 
@@ -43,7 +43,7 @@ densil launch
 
 1. Pick a model ([which one?](MODELS.md)).
 2. Densil shows the download size and your free disk space. Check them and press Enter.
-3. After the download, Densil converts the model to its own format (`.dnst`) and deletes the GGUF it downloaded.
+3. After the download, Densil converts the model to its own format (`.dnst`) and deletes the GGUF it downloaded. Models chosen with `hf:` are not converted; Densil reads the GGUF directly and keeps it.
 4. Choose between a chat and the API server.
 
 If you stop partway, run `densil launch` again to pick up the download where it left off. From the second time on, the model starts right away.
@@ -113,7 +113,9 @@ To make a single file that works without the original GGUF, use `densil convert 
 
 ## Update
 
-Close Densil, then run the install command again. Your models keep working.
+Close Densil, then run the install command again. Your models keep working. The [changelog](CHANGELOG.md) lists what is new.
+
+After updating from 0.1.0, the first start measures your PC, which takes about 30 seconds. `qwen3.8` keeps using the file you already have; [Choose a model](MODELS.md#qwen38-precision) explains how to switch to the new, faster one.
 
 ## Where files go
 

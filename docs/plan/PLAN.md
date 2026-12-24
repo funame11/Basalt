@@ -1,0 +1,526 @@
+<sub><b>English</b> · <a href="../ja/plan/PLAN.md">日本語</a></sub>
+
+# Densil development plan
+
+- Specification: "High-speed inference engine for dense LLMs" v2.4.0 (below, "the specification"; § refers to its sections)
+- Written: 2026-12-22
+- Tasks for Phase 4 are in [PHASE4.md](PHASE4.md), and results in [LOG.md](LOG.md). The reviews at the end of Phases 1 and 2 are [G1.md](G1.md) and [G2.md](G2.md)
+- Design: [DESIGN.md](../DESIGN.md)
+- Status (0.2.0, 2026-12-25): Phases 0–4 are implemented. What is left is listed in 1.0
+
+"The owner" is the project owner, who makes the decisions marked as such.
+
+## 1. Read this first
+
+### 1.0 What is left
+
+| Task | State |
+|---|---|
+| P3-16: 8-hour stability test | Not run. Waiting for the owner |
+| P3-18: final acceptance and final benchmarks | Follows P3-16 |
+| P3-19: Linux | On hold until an Ubuntu machine is available |
+| P4-27: more formats | They run, but MXFP4 and NVFP4 miss the quality tolerance |
+| P1-17b: integrated GPU | Works, but the total bandwidth when hot is below the 50 GB/s goal |
+| P0-09: cooling pad and power modes | Not compared |
+
+### 1.1 Goal and outlook
+
+Written before Phase 4. The latest speeds are in [BASELINE.md](../BASELINE.md).
+
+The target is Muse Glimmer 1.5 30B (text only, official INT4) with DFlash-2, at 20 tok/s on average for one request. This is what the PC measured; [BASELINE.md](../BASELINE.md) has the conditions and the cases where Densil loses.
+
+| Condition (with speculation) | llama.cpp | Densil | Predicted before building |
+|---|---|---|---|
+| One request, average | 4.8 tok/s | **16.4 tok/s** | About 14–15 |
+| One request, JSON | 5.8 tok/s | About 21 tok/s | About 17–19 |
+| 4 requests, total with input | 6.3 tok/s | 12.1 tok/s | — |
+| 8 requests, total with input (both without speculation) | 7.0 tok/s | 13.9 tok/s | — |
+
+- **The 20 tok/s average for one request had not been reached with Muse Glimmer.** In Phase 4, Qwen3.8 27B with a smaller quantization reached 20.4. The remaining ideas were measured too, and gain a few percent at best ([DESIGN.md](../DESIGN.md), section 4.1).
+- Running as the specification says, with PCIe transfers alone, gives about 4 tok/s, slower than llama.cpp. **This design depends on the CPU and the integrated GPU computing FFN layers too** (a change from §4.2 of the specification).
+- These are measurements of 4 kinds of prompts at 48–96 tokens each. For the same prompts at 128 tokens, the average is 13.9–14.5 tok/s.
+
+### 1.2 The llama.cpp used for comparison
+
+- The local b13525 supports DFlash-2, and `--n-cpu-ffn` can put only the FFN of a dense model on the CPU.
+- Its best tuned values are 4.6 tok/s for one request and 9.3 tok/s of total generation for 4. [BASELINE.md](../BASELINE.md) has the conditions and settings.
+- To be fair, the baseline is **the best tuned setting**.
+
+### 1.3 Decisions
+
+The owner delegated Q3, Q4, Q6 and Q7, which were settled on 2026-12-22. Section 7 of [DESIGN.md](../DESIGN.md) gives the reasons.
+
+| # | Question | Status |
+|---|---|---|
+| Q1 | Install CUDA Toolkit 13.5 (without its driver), CMake and Ninja | Done. The driver is still 621.47 |
+| Q2 | llama.cpp and models for comparison | Settled. Use the existing files in `C:\MyFolder\AI\llama-cpp\`; download nothing new |
+| Q3 | Linux support | Settled. After the Windows version is finished (P3-19) |
+| Q4 | Let the CPU compute FFN layers too | Settled. Yes, and the integrated GPU as well |
+| Q5 | Densil's own license | Settled. MIT, chosen by the owner (2026-12-23) |
+| Q6 | Fast mode (dynamic sparsity) | Settled. Dropped, and its tasks deleted |
+| Q7 | Speed goal | Settled. The owner decided that 20 tok/s is enough for now. Taken to mean the average for one request |
+
+## 2. Technology
+
+Versions are the stable ones as of 2026-12-22. P0-02 and P0-03 pin them in lock files.
+
+### 2.1 Languages and builds
+
+| Purpose | Choice | Reason |
+|---|---|---|
+| Control and I/O | Rust 1.99.1 (edition 2024) | Required by the specification, and already installed. Ownership catches many missed cancellations and KV leaks at compile time |
+| Execution and computation | C++20 + CUDA 13.5 | Required by the specification. CUDA 13.5 officially supports VS 2026 (MSVC 195x) and C++20, so the installed MSVC 14.51 works as is, and so does driver 621.47 |
+| C++ build | CMake 4.5 + Ninja 1.13 | Treats CUDA as a language, with the same definitions on Windows and Linux |
+| Helper scripts | Python 3.12 + uv | Only for reference outputs and benchmark summaries. Not needed at run time |
+
+### 2.2 Rust libraries
+
+| Purpose | Choice | Reason |
+|---|---|---|
+| HTTP, async | axum 0.8, tokio 1.55 | SSE and disconnect detection in a standard way |
+| Tokenizing | tokenizers 1.0 | Reads Hugging Face's `tokenizer.json` directly |
+| Chat templates | minijinja 3.1, minijinja-contrib | Evaluates HF's Jinja templates without Python |
+| Grammar constraints | llguidance 1.11 (MIT) | Supports JSON Schema and context-free grammars. `Matcher` has `rollback`, `deep_clone` and `compute_mask`, so rolling back grammar state when a speculation tree is rejected (§4.3) needs no code of our own |
+| Model input | safetensors 0.8, memmap2 0.9, half 2.7. Our own GGUF reader | Only a small part of GGUF is needed, and quantized blocks must pass through unconverted |
+| FFI | libloading 0.9 | See D1 in 2.4. Types are written by hand and tests check their sizes. With only 13 functions, installing the libclang that bindgen needs is not worth it |
+| GPU and memory information | nvml-wrapper 0.13, windows 0.101 (DXGI) | The VRAM budget WDDM allows a process comes from DXGI's `QueryVideoMemoryInfo`, not NVML |
+| Metrics | Our own (writes Prometheus text format) | The standard metrics endpoint of §4.5. The format is simple and most values are running totals from the scheduler, so a library is not worth it |
+| CLI | clap 4.6 | One binary for converting, running, serving and the dashboard. The dashboard is a single screen, so no TUI library is used |
+| Tests | proptest 1.12, criterion 0.8 | Check invariants of tier placement and KV management with random inputs |
+
+### 2.3 C++ libraries
+
+| Purpose | Choice | Reason |
+|---|---|---|
+| CPU kernels | Our own AVX-VNNI kernels | Measured at about 750–870 GMAC/s. Most of the lead over llama.cpp comes from here |
+| Integrated GPU kernels | Our own OpenCL kernels | Shorten a step by about 10% when hot. OpenCL comes with Intel's driver, so nothing extra to install. Loaded at run time; without it, the CPU works alone |
+| GPU kernels | Our own CUDA kernels | Nothing existing provides tile-based Q4 computation, a paged KV cache and tree attention. cuBLAS cannot handle block quantization |
+| Helper algorithms | CCCL (included with CUDA) | No need to write our own top-k and sorting |
+| Tests | GoogleTest | Integrates easily with CMake's CTest |
+| Measurement | Nsight Systems, Compute Sanitizer (included with CUDA) | Find gaps in transfers and invalid memory accesses |
+
+### 2.4 Main design decisions
+
+- **D1. The boundary between layers is a shared library with a C ABI.** The C++ side is `densil_engine.dll` / `.so`, loaded by Rust at run time. Rust builds and tests without CUDA, and it avoids unresolved symbols from passing nvcc static libraries to Rust's linker. `cxx` is not used because it ties the build to C++.
+- **D2. Each FFN layer is resident, streamed, or on the RAM side.** The CPU and the integrated GPU share RAM-side layers by row. Sections 2.2 and 6 of [DESIGN.md](../DESIGN.md) give the reasons. `.dnst` stores blocks of 256 elements so that no block is cut partway through a row.
+- **D3. The first input format is the official INT4 GGUF.** The weights are identical to llama.cpp's, so the cause of any difference in output can be isolated. Duplicates are dropped when storing, going from 4.5 to 4.156 bits with no loss of information ([FORMAT.md](../FORMAT.md)).
+- **D4. Only Rust interprets `.dnst`.** The C++ side gets memory addresses and tile tables only.
+- **D5. The three kinds of layers are spread evenly.** The next transfer can proceed during RAM-side work, and the ring buffer stays small.
+- **D6. Speculation is checked by sampling from the main model first and advancing on a match.** The output distribution stays the same whatever the drafter or tree shape. With random numbers set by seed + position, outputs with and without speculation can be compared directly.
+- **D7. One step across the FFI is asynchronous.** Submitting and waiting are separate, and the grammar mask can arrive while the GPU runs. C++ never calls back into Rust.
+- **D8. The drafter is DFlash-2, combined with n-grams.** Candidates are checked as a tree, and how many varies from step to step.
+- **D9. Only streamed layers go into memory pinned for CUDA.** About 2.1 GB (2.6 GB at most). This avoids using RAM bandwidth twice through a staging copy.
+- **D10. Integer arithmetic makes the CPU, the integrated GPU and the RTX 4060 agree bit for bit.** It follows the official scheme of INT4 weights × INT8 activations. The integrated GPU only does integer dot products; the CPU and the RTX 4060 do the floating-point work.
+- **D11. The split is revised while running.** Heat halves the CPU's speed, so measuring only at startup cannot be optimal.
+
+### 2.5 Evaluation model
+
+| Item | Details |
+|---|---|
+| Main model | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB; 14.5 GB after lossless repacking) |
+| Drafter | `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.9 GB, 5 layers, block length 16) |
+| Structure | 52 layers, FFN 19,968, 2 KV heads, 39 local (2,048 tokens) + 13 global layers, gated attention |
+| Placement | ρ is about 0.36 and ρ_tier2 about 0.21: the main battleground described in §5 of the specification |
+
+- Image and video input are not covered.
+- Behavior when everything fits in VRAM (ρ ≥ 1.0) is checked with a test model that has fewer layers.
+- The Llama family and Qwen3 come after Muse Glimmer meets its goal.
+
+## 3. Overall structure
+
+```
+Densil/
+├─ Cargo.toml              Rust workspace
+├─ crates/
+│  ├─ densil-core          shared types: model configuration, tiles, errors
+│  ├─ densil-format        GGUF / SafeTensors / .dnst, quantization
+│  ├─ densil-plan          hardware detection, ρ, tier placement, cost model
+│  ├─ densil-engine        Backend trait, FFI, MockBackend
+│  ├─ densil-sched         batching, KV policy, speculation trees, scaling back
+│  ├─ densil-text          tokenizing, templates, grammar constraints
+│  ├─ densil-server        OpenAI-compatible API, metrics
+│  └─ densil-cli           the densil command, dashboard
+├─ engine/                 C++20 / CUDA (CMake)
+│  ├─ include/densil_abi.h the only header at the boundary
+│  ├─ src/                 memory, transfers, KV, drafter, running steps, kernels
+│  └─ tests/
+├─ tools/                  Python and PowerShell helper scripts
+├─ bench/                  measurement conditions and results
+└─ docs/                   English; Japanese in docs/ja/
+```
+
+Dependencies go `cli / server → sched → plan / engine / text → format → core`. Only `densil-engine` touches C++.
+
+The basic formulas of the cost model:
+
+```
+R(T)       = CPU bandwidth(T) + integrated GPU bandwidth(T)
+step time  = (weights in RAM + R(T) × RAM-side waiting time) ÷ (R(T) + PCIe bandwidth(T))
+throughput = total accepted tokens ÷ step time
+```
+
+## 4. How to work through the tasks
+
+1. Pick the lowest-numbered open task whose dependencies are all `[x]`.
+2. Do one task at a time. If it is too big, first split it in this file with a suffix (for example P1-17a).
+3. Mark it `[x]` only after actually checking the completion criteria, and leave one line on measurements or decisions in [LOG.md](LOG.md).
+4. If the criteria cannot be met, leave it `[ ]` and record what was tried and what happened. Never loosen the criteria to call it done.
+5. Tasks marked [needs approval] need the owner's approval before they start. The owner decides at each [gate].
+6. Commit and push only when the owner says so. For Phases 0 to 3, committing, pushing, opening pull requests and merging are allowed (2026-12-22). The same goes for Phase 4, where downloads are free as well (2026-12-23).
+
+Criteria common to all tasks:
+
+- `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test` pass.
+- If C++ changed, `ctest` passes too.
+- Claims about speed state the conditions, the number of runs and the variation.
+
+## 5. Tasks
+
+### Phase 0: Environment and feasibility
+
+- [x] **P0-01** Install CUDA Toolkit 13.5, CMake and Ninja (approved)
+  - Depends on: nothing
+  - Done when: the existing driver 621.47 is unchanged, and a minimal CUDA program builds with MSVC 14.51 and Ninja and runs on the GPU. The steps are in `docs/SETUP.md`
+- [x] **P0-02** Create the Rust workspace skeleton
+  - Depends on: nothing
+  - Done when: the crates in section 3 build while empty. `rust-toolchain.toml`, `.gitignore` (`models/`, `target/`, `build/`) and `.gitattributes` exist
+- [x] **P0-03** Create the C++ engine skeleton
+  - Depends on: P0-01, P0-02
+  - Done when: a shared library that returns the ABI version builds, and one GoogleTest passes
+- [x] **P0-04** Set up CI
+  - Depends on: P0-02
+  - Done when: GitHub Actions is defined to run all Rust checks on Windows and Ubuntu without CUDA. Success is confirmed once pushing is approved
+- [x] **P0-05** Record the existing llama.cpp and models
+  - Depends on: nothing
+  - Done when: the SHA-256 and origin of b13525 in `C:\MyFolder\AI\llama-cpp\`, the main model and the drafter are in `bench/ASSETS.md`. Files are neither copied nor changed
+- [x] **P0-06** Define the benchmark conditions and write a script to run them
+  - Depends on: P0-05
+  - Done when: it can run the 6 conditions "1 / 4 / 8 requests" × "speculation off / on". The VRAM limit, context length and KV precision (Q8) are the same, and GPU temperature, clocks and power are recorded
+- [x] **P0-07** Measure the llama.cpp baseline
+  - Depends on: P0-06
+  - Done when: with the best values for `--n-cpu-ffn`, `--spec-draft-n-max` and thread count, `docs/BASELINE.md` has tok/s, TTFT, ITL and tokens per step for the 6 conditions. This replaces the preliminary measurement of 2026-12-22 (4.8 tok/s on average)
+- [x] **P0-08** Prototype the cost model
+  - Depends on: P0-02, P0-07
+  - Done when: it reproduces the estimates in [DESIGN.md](../DESIGN.md) and predicts the step time from T, the mix of layer roles and heat
+- [ ] **P0-09** Measure the step time in a prototype that runs the CPU, the integrated GPU, PCIe and the RTX 4060 together
+  - Depends on: P0-03, P0-08
+  - Done when: with real weights and FFN- and attention-equivalent work, H1 and H3 in [DESIGN.md](../DESIGN.md) are judged (a step at T = 8 takes 220 ms or less even after 10 minutes of continuous running). The effects of the integrated GPU, a cooling pad and Windows power modes are compared. Changing the power mode needs the owner's approval. If the goal is missed, the breakdown is recorded
+  - Progress: measured with `proto/step`. 232–240 ms when hot, so H1 and H3 are not met ([DESIGN.md](../DESIGN.md), section 3.5). The cooling pad and power mode comparisons remain
+- [x] **P0-10** Measure the effect of tree checking on long conversations and varied content
+  - Depends on: P0-05
+  - Done when: a repeatable script is in `tools/`. For conversation, code editing, Japanese, JSON and long text, tokens advanced are found for each T (H6). The probability correction is chosen on data not used for evaluation
+  - Result: 3.31 on average over 6 kinds at T = 8. H6 is met ([DESIGN.md](../DESIGN.md), section 3.3)
+- [x] **P0-11** [Gate G0] Decide whether to continue, and the speed goal
+  - Depends on: P0-08, P0-09, P0-10
+  - Done when: the owner has seen the results for H1, H3 and H6 and the predicted speeds for 1 and 4 requests, and "continue", "change course" or "stop" is recorded together with the speed goal
+  - Guide: continue if the predicted average for one request reaches 20 tok/s; continuing is not recommended below 12. In between, show whether the ideas in [DESIGN.md](../DESIGN.md) 4.1 could close the gap, and let the owner decide
+  - Result: continue. The owner asked for work through Phase 1 (2026-12-22). The goal stays at 20 tok/s; 1.1 shows the gap to the outlook. The cooling pad and power mode comparisons of P0-09 remain
+
+### Phase 1: Foundations and strict inference for one request
+
+#### Model format
+
+- [x] **P1-01** Define shared types and the model configuration
+  - Depends on: P0-02
+  - Done when: the configuration of Muse Glimmer 1.5 can be read, including per-layer sliding windows, gated attention and logit adjustments. Unsupported structures are refused with a reason. No model-specific values in the code
+- [x] **P1-02** Write the GGUF reader
+  - Depends on: P1-01
+  - Done when: it reads the metadata, tokenizer and all tensors of the main model and the drafter, and never panics on damaged files
+- [x] **P1-03** Write the SafeTensors reader
+  - Depends on: P1-01
+  - Done when: it reads split files and `config.json` and maps tensor names to internal names
+- [x] **P1-04** Specify `.dnst` v1 and implement reading and writing
+  - Depends on: P1-01
+  - Done when: `docs/FORMAT.md` defines the version, 4 KiB alignment, checksums and the drafter section. Round-trip and damage-detection tests pass
+- [x] **P1-05** Repack the official INT4 losslessly
+  - Depends on: P1-02, P1-04
+  - Done when: for every tensor of the main model and the drafter, unpacked weights match the originals bit for bit. Blocks whose scale or zero point is not uniform are kept in their original format, not treated as errors
+  - Result: 4.156 bits. The minimum needs up to 17 significant bits, so the 4.125 bits first expected would not be lossless
+- [x] **P1-06** Implement quantization for SafeTensors
+  - Depends on: P1-03, P1-05
+  - Done when: it can produce mixed Q4_K / Q6_K precision from BF16. Requests and inputs below 4 bits are errors (the Q4 limit of §1). Code derived from ggml keeps its MIT notice
+- [x] **P1-07** Write `densil convert` and `densil inspect`
+  - Depends on: P1-05
+  - Done when: the main model and the drafter convert into one `.dnst` without loading everything into RAM. `inspect` shows precision and size per layer
+- [x] **P1-08** Implement tokenizing and chat templates
+  - Depends on: P1-01
+  - Done when: token sequences for Muse Glimmer match llama.cpp, including Japanese, emoji, tool definitions and reasoning effort
+
+#### Placement
+
+- [x] **P1-09** Detect VRAM and RAM
+  - Depends on: P1-01
+  - Done when: available amounts and headroom come from the DXGI budget on Windows, and NVML and `/proc/meminfo` on Linux. Tests can inject any values
+- [x] **P1-10** Implement placement and the calculation of ρ
+  - Depends on: P1-04, P1-09
+  - Done when: each FFN layer is resident, streamed or on the RAM side. It handles the 3 regions of §5, the ring buffer, moving embeddings out, and the RAM layout. proptest confirms the budget is never exceeded, and a shortage returns the amounts needed and missing
+- [x] **P1-11** Turn the cost model into its final form
+  - Depends on: P0-08, P1-10
+  - Done when: it predicts the time from the placement and T. A short measurement at startup corrects the coefficients, and the result is saved
+
+#### The boundary
+
+- [x] **P1-12** Design C ABI v1
+  - Depends on: P0-03, P0-11, P1-10
+  - Done when: `docs/ABI.md` and the header define ownership, thread rules, errors, asynchronous steps and late masks. Tests confirm that struct sizes match in Rust and C++, and a different version is refused on load
+- [x] **P1-13** Write the Backend trait and MockBackend
+  - Depends on: P1-11, P1-12
+  - Done when: simulated inference in virtual time can be tested without a GPU or the shared library
+
+#### Compute engine
+
+- [x] **P1-14** Manage VRAM and pinned staging buffers
+  - Depends on: P1-12
+  - Done when: Tiers 0–3 are allocated as planned with no leaks after freeing. Pinned memory never exceeds its configured limit
+- [x] **P1-15** Load the weights
+  - Depends on: P1-05, P1-14
+  - Done when: weights go from `.dnst` to VRAM, pinned memory and ordinary memory, checked by checksum
+- [x] **P1-16** Write a slow but accurate reference implementation
+  - Depends on: P1-05
+  - Done when: it produces expected values for the INT4 × INT8 matrix product, RMSNorm, RoPE and gated attention, as test data for P1-17, P1-17a, P1-17b and P1-18. A document fixes the rounding and the order of additions
+- [x] **P1-17** Write the GPU kernel for the FFN
+  - Depends on: P1-14, P1-16
+  - Done when: it matches the reference implementation bit for bit. Instructions and limits are checked in the official CUDA documentation, with sources in comments
+- [x] **P1-17a** Write the CPU kernel for the FFN
+  - Depends on: P1-16
+  - Done when: it matches the reference implementation bit for bit for T = 1–64, and reaches 45 GB/s or more at T = 6 alongside PCIe transfers. CPUs without AVX-VNNI use an AVX2 version
+- [ ] **P1-17b** Write the integrated GPU kernel for the FFN
+  - Depends on: P1-17a
+  - Done when: it reads weights in RAM without copying, and its integer dot products match the CPU version bit for bit. Alongside the CPU and PCIe transfers, the total reaches 50 GB/s or more at T = 8 when hot. PCs without OpenCL or a supported GPU continue without it
+- [x] **P1-18** Write the GPU kernels for attention and the KV cache
+  - Depends on: P1-14, P1-16
+  - Done when: local layers (circular buffer) and global layers (Q8, in blocks) match the reference implementation within tolerance
+- [x] **P1-19** Write the output head and GPU sampling
+  - Depends on: P1-17
+  - Done when: logit adjustments, greedy, temperature, top-k, top-p, min-p and masks are supported. Random numbers depend on seed + position
+- [x] **P1-20** Run single-request inference split between the GPU and the CPU
+  - Depends on: P0-09, P1-15, P1-17, P1-17a, P1-18, P1-19
+  - Done when: Muse Glimmer generates meaningful text. No streamed layers or speculation at this stage. Running every layer on the GPU is checked with a test model that has fewer layers
+- [x] **P1-21** Check that the output matches a baseline implementation
+  - Depends on: P0-05, P1-20
+  - Done when: log probabilities are compared with llama.cpp on the same GGUF, and a tolerance is set with reasons in `docs/QUALITY.md` and met. Differences from quantizing activations differently are told apart from implementation errors
+- [x] **P1-22** Add streamed layers
+  - Depends on: P1-20
+  - Done when: changing layer roles leaves the output unchanged bit for bit. The CPU looks up input embeddings by row
+- [x] **P1-22a** Share RAM-side layers between the CPU and the integrated GPU
+  - Depends on: P1-17b, P1-22
+  - Done when: changing the row split while running leaves the output unchanged bit for bit. It works with the integrated GPU disabled
+- [x] **P1-23** Expose measurements from the engine
+  - Depends on: P1-22a
+  - Done when: the ABI provides work and finishing times per role, bytes transferred, effective PCIe use, GPU busy time, tier placement and the Tier 3 hit rate. Use is "bytes transferred ÷ (measured maximum bandwidth × elapsed time)"
+
+#### Making it usable
+
+- [x] **P1-24** Write `densil run`, `densil bench` and `densil doctor`
+  - Depends on: P1-07, P1-08, P1-23
+  - Done when: they provide interactive use, measurement under the conditions of P0-06, and a view of the hardware and placement
+- [x] **P1-25** Check safe refusal when memory is short
+  - Depends on: P1-24
+  - Done when: replanning without the drafter, too little VRAM + RAM, and too little for the minimum all show the amounts needed and missing, and exit cleanly
+- [x] **P1-28** [Gate G1] Judge whether Phase 1 is complete
+  - Depends on: P0-04, P1-11, P1-13, P1-21, P1-25
+  - Done when: output matching, tests without a GPU, safe refusal and cost model error are summarized, and the owner decides whether to go on to Phase 2
+  - Result: continue. The owner asked for work through Phase 2 (2026-12-22). P1-17b remains unmet
+
+### Phase 2: Close the gaps in transfers, and add speculation and batching
+
+#### Transfer pipeline
+
+- [x] **P2-01** Build a pipeline that runs the CPU, the integrated GPU, PCIe and the RTX 4060 together
+  - Depends on: P1-28
+  - Done when: a ring buffer of 2 layers lets transfers and computation overlap. Results match P1-22a bit for bit, and Compute Sanitizer finds no invalid accesses
+- [x] **P2-02** Prefetch across steps
+  - Depends on: P2-01
+  - Done when: the first layer of the next step is sent while the last layer is computed. Nsight Systems confirms PCIe keeps going during sampling and drafting
+- [x] **P2-03** Check WDDM submission delays in the real pipeline
+  - Depends on: P2-01
+  - Done when: round-trip times are close to those measured beforehand (median 26 µs, 99th percentile 60 µs). If not, the cause is found and the effect of any fix recorded
+- [x] **P2-04** Adjust the split to heat automatically
+  - Depends on: P1-11, P2-01
+  - Done when: layer roles and row shares are revised every few seconds from finishing times. Both just after starting and when hot, speed is at least 95% of the best found by hand
+- [x] **P2-05** Check how fully the hardware is used
+  - Depends on: P1-23, P2-02, P2-03, P2-04
+  - Done when: in a steady state when hot, the combined bandwidth of the CPU, the integrated GPU and PCIe is at least 90% of the limit measured in P0-09 (provisional). If not, the breakdown of the gaps is recorded
+  - Result: **about 71–77%, short of 90%.** The breakdown is in [DESIGN.md](../DESIGN.md), section 3.6
+
+#### KV cache and batching
+
+- [x] **P2-06** Implement a paged KV cache
+  - Depends on: P1-28
+  - Done when: attention using block tables matches P1-18. Random allocation and freeing causes no leaks or double use
+- [x] **P2-07** Compute several requests in one step
+  - Depends on: P2-06
+  - Done when: mixed sequences of different lengths match running alone, within the tolerance of P1-21
+- [x] **P2-08** Write the batching scheduler
+  - Depends on: P1-13, P2-07
+  - Done when: requests can join and leave while others run. MockBackend confirms fairness and no starvation
+- [x] **P2-09** Batch chunked prefill
+  - Depends on: P1-11, P2-08
+  - Done when: other requests' ITL stays under the configured limit even while a long input is read. The cost model decides the chunk length
+- [x] **P2-10** Share prefixes
+  - Depends on: P2-08
+  - Done when: a common system prompt is computed only once. Blocks in use are never discarded
+- [x] **P2-11** Implement cancellation
+  - Depends on: P2-02, P2-08
+  - Done when: after a cancellation, KV is freed by the next step boundary. With no requests left, transfers not yet submitted are stopped. 1,000 repetitions leave no leaks
+
+#### Speculation
+
+- [x] **P2-12** Compute and roll back speculation trees
+  - Depends on: P2-07
+  - Done when: for trees of any shape, log probabilities at each node match sequential computation within tolerance. The KV cache is right after a rejection
+- [x] **P2-13** Implement lossless checking
+  - Depends on: P1-19, P2-12
+  - Done when: with D6, a statistical test cannot tell output distributions with and without speculation apart. With greedy decoding, tokens match except for ties caused by numerical error
+- [x] **P2-14** Write the n-gram drafter
+  - Depends on: P2-13
+  - Done when: it works as a CPU-side drafter that uses no VRAM, and can be used to test the checking path
+- [x] **P2-15** Load DFlash-2
+  - Depends on: P1-07
+  - Done when: all drafter tensors and the main-model layer numbers it refers to are loaded. The candidate table is in RAM. Incompatibility with the main model is detected
+- [x] **P2-16** Implement DFlash-2 inference
+  - Depends on: P2-13, P2-15
+  - Done when: passing the main model's intermediate features stays within C++. Tokens per step are at least those of DFlash-2 in llama.cpp, and the difference can be explained
+- [x] **P2-17** Adjust the number of tokens to check and the tree shape automatically
+  - Depends on: P0-10, P1-11, P2-09, P2-14, P2-16
+  - Done when: each step picks T and the tree from candidate probabilities and the cost model. For all 4 kinds of prompts, speed is at least 95% of the best fixed value
+- [x] **P2-18** Switch automatically when there is no compatible drafter
+  - Depends on: P2-16
+  - Done when: a warning is recorded and inference continues without speculation. The freed VRAM goes to Tier 3
+- [x] **P2-19** Evaluate further speedups for one request
+  - Depends on: P2-17
+  - Done when: effects are measured for the ideas in [DESIGN.md](../DESIGN.md) 4.1, lossless weight compression (estimated at about 5%) and the largest measured losses. Only those that exceed normal variation are adopted, and the decisions are recorded
+
+#### Scaling back
+
+- [x] **P2-20** Support very little VRAM
+  - Depends on: P2-05
+  - Done when: Muse Glimmer runs with limited VRAM and part of Tier 2 in RAM. The output matches within tolerance
+- [x] **P2-21** First stage of scaling back under memory pressure
+  - Depends on: P2-08, P2-17
+  - Done when: it reduces new admissions, then simultaneous requests, then speculation width, and restores them on recovery, without flipping back and forth quickly
+- [x] **P2-22** Shrink Tier 3 and move to offloading while running
+  - Depends on: P2-02, P2-21
+  - Done when: it works only when RAM holds all the weights, and moving layers during inference keeps the output within tolerance. Otherwise nothing moves, and the number of simultaneous requests is limited instead
+- [x] **P2-23** Compare with llama.cpp
+  - Depends on: P2-04, P2-10, P2-11, P2-18, P2-19, P2-20, P2-22
+  - Done when: both engines are measured on the same day under the 6 conditions of P0-06 and with everything in VRAM, and `docs/BASELINE.md` shows the results, including losses
+- [x] **P2-24** [Gate G2] Judge whether Phase 2 is complete
+  - Depends on: P2-23
+  - Done when: the owner has seen the results for the target ratio set at G0, no loss of quality and PCIe use, and decides whether to go on to Phase 3
+
+### Phase 3: Structured output and everyday use
+
+#### API and structured output
+
+- [x] **P3-01** Write the OpenAI-compatible API
+  - Depends on: P1-08, P2-24
+  - Done when: the official Python client can use `/v1/models`, `/v1/chat/completions` and `/v1/completions`, with and without streaming. By default it listens only on localhost
+- [x] **P3-02** Free resources when a client disconnects
+  - Depends on: P2-11, P3-01
+  - Done when: disconnecting during streaming stops inference and frees KV. 30 minutes of random disconnects over 8 connections leaves no leaks
+- [x] **P3-03** Constrain output with JSON Schema
+  - Depends on: P1-08, P1-19
+  - Done when: llguidance constrains generation. Unsupported or invalid schemas return error 400 with a reason before inference starts
+- [x] **P3-04** Combine grammar constraints with speculation trees
+  - Depends on: P2-17, P3-03
+  - Done when: drafting and checking use the same constraint, and grammar state is restored on rejection. With speculation, all output fits the schema, and the constrained distribution statistically matches that without speculation
+- [x] **P3-05** Compute masks while the GPU runs
+  - Depends on: P3-04
+  - Done when: masks for checking are prepared while the main model computes. The slowdown from constraints is measured and stays within 5% (provisional)
+- [x] **P3-06** Support tool calling
+  - Depends on: P3-01, P3-04
+  - Done when: `tools` and `tool_choice` work with Muse Glimmer. Argument JSON stays intact when streaming
+- [x] **P3-07** Accept requests for fast mode in strict mode
+  - Depends on: P3-01
+  - Done when: asking for fast mode is not an error; it runs in strict mode with a warning (§3 of the specification)
+
+#### Metrics
+
+- [x] **P3-08** Write the metrics endpoint
+  - Depends on: P1-23, P3-01
+  - Done when: it returns tok/s, TTFT, ITL, PCIe use, GPU use, ρ, tier placement, Tier 3 hit rate and accepted length in Prometheus format
+- [x] **P3-09** Write the CLI dashboard
+  - Depends on: P3-08
+  - Done when: it shows the same items live, and any slowdown is within measurement error
+
+#### More models and systems
+
+- [x] **P3-16a** Support Qwen3.8 27B (Llama family and Qwen3: implementation only)
+  - Depends on: P1-06, P2-24
+  - Done when: with the real model, the difference in probabilities from llama.cpp is acceptable; speculation, simultaneous requests, continued conversations, tools and JSON work; and it is faster than llama.cpp at the same precision. The Llama family and Qwen3 are clearly marked "not tested" until checked with real models
+  - The owner changed the target on 2026-12-23. The original criterion was at least 90% of llama.cpp's speed with a model that fits in VRAM, such as Qwen3-8B
+- [ ] **P3-19** Build and test on Linux [on hold until the owner has Ubuntu ready]
+  - Depends on: P2-24
+  - Done when: the output and simultaneous-request tests pass on Linux, and the speed difference from Windows is recorded. If no environment is available, it is clearly marked "not tested"
+
+#### Finishing
+
+- [ ] **P3-16** Check stability over a long time [on hold until the owner says so]
+  - Depends on: P3-02, P3-05, P3-06, P3-07, P3-09, P3-16a, P3-19
+  - Done when: 8 hours on Windows mixing simultaneous load, memory pressure, disconnects and no drafter show no crashes, leaks or sudden slowdowns from WDDM moving memory. The same test runs on Linux if available
+- [x] **P3-17** Prepare user documentation and licensing
+  - Depends on: P3-16a
+  - Done when: one command installs Densil, and `densil launch` alone goes from download to using the API. The README is short, with details in separate documents. Performance tables include unfavorable conditions. There is a list of third-party licenses
+- [ ] **P3-18** Final acceptance check
+  - Depends on: P3-16, P3-17
+  - Done when: every item in section 6 has a result or a reason for missing it. The final benchmarks are measured again
+
+### Phase 4: Free choice of models and quantization, and tuning to the PC
+
+The design and the tasks (P4-01 to P4-29) are in [PHASE4.md](PHASE4.md). P3-16 and P3-18 follow after it.
+
+## 6. Acceptance criteria and the specification
+
+Values marked "provisional" are not in the specification; this plan set them for now, to be settled at G0 or G1.
+
+| Specification | Criterion | Tasks |
+|---|---|---|
+| §1, §4.1 Q4 lower limit | Conversion refuses anything below 4 bits | P1-06 |
+| §3 From conversion to use | Can be reproduced by following the README | P1-07, P1-24, P3-17 |
+| §4.1, §5 Tier placement | Works as planned in all 3 regions | P1-10, P1-22, P2-20 |
+| Goal of 20 tok/s | Reached on average for one request, shown separately just after starting and when hot | P0-09, P0-10, P0-11, P2-17, P2-19, P2-23 |
+| §4.2 Never stop transfers | Combined bandwidth of the CPU, the integrated GPU and PCIe at least 90% of the measured limit (provisional) | P0-09, P2-01, P2-02, P2-03, P2-04, P2-05 |
+| §4.2 Batching | Output matches running alone, and the ITL limit holds | P2-07, P2-08, P2-09 |
+| §4.3 Lossless speculation | Same distribution with and without speculation | P2-12, P2-13, P2-16 |
+| §4.3 Fast mode | Rejected after preliminary measurement. Requests for it run in strict mode | P3-07 |
+| §4.4 KV management | No leaks, and correct sharing and freeing. No extra compression, since that is only for fast mode | P2-06, P2-10, P2-11 |
+| §4.5 API and metrics | Works with the official client and shows every item | P3-01, P3-06, P3-08, P3-09 |
+| §5 Scaling back and refusing | Shrinks or exits safely in each abnormal case | P1-25, P2-18, P2-21, P2-22, P3-02, P3-03 |
+| §6 Output quality | Bit-for-bit identical wherever layers run, and log probabilities within tolerance of llama.cpp | P1-17a, P1-17b, P1-21, P1-22, P1-22a |
+| §6 Advantage over llama.cpp | The ratio set at G0 | P0-07, P0-11, P2-23 |
+| §6 Speed when all in VRAM | At least 90% of llama.cpp (provisional) | P3-16a |
+| §6 Structured output | 100% compliance, at most 5% slower (provisional) | P3-04, P3-05 |
+| §6 Stability | 8 hours of mixed load (provisional) | P3-16 |
+| §6 Tests without a GPU | Always run in CI | P0-04, P1-13 |
+
+### Interpreting the specification
+
+To avoid doubt while building, these points are read as follows. Objections should be raised before the task concerned.
+
+- **"Strict mode has no approximations"**: the baseline is "official INT4 weights + INT8 activations + Q8 KV in global layers", with no further approximation on top.
+- **"Outputs match"**: the order of floating-point operations causes tiny differences, so this is judged by a tolerance on log probabilities and tests of distributions, not by bits.
+- **"A clear advantage on the main battleground"**: covers one and several requests with speculation. Results without speculation are always published too.
+
+### Main risks
+
+| Risk | Sign | Response |
+|---|---|---|
+| Running everything together falls short of the assumed 80% efficiency | A step takes over 220 ms in P0-09 | Study the breakdown and reconsider at G0 |
+| The integrated GPU stops working, for example after a driver update | The check at startup fails | Compute on the CPU alone. About 20–30% slower when hot |
+| Heat makes it slower than measured beforehand | Total bandwidth after 10 minutes is below 48 GB/s (T = 16) | Revise the split (P2-04) and publish sustained speeds |
+| WDDM delays leave gaps on PCIe | P0-09 does not reach 90% | Adjust how work is submitted (P2-03); isolate the difference from Linux |
+| Speculation misses often | About 2 tokens per step on explanatory text | Shorten T automatically and make up for it with trees and n-grams |
+| Laptop heat makes measurements unsteady | Large differences between runs | Record temperatures and clocks, and alternate the two engines |
+| Linux cannot be tested (P3-19) | No environment available | Mark it clearly as not tested, and limit performance claims to Windows |
+
+## 7. References
+
+- [CUDA 13.5 installation guide for Windows (supported compilers)](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/index.html)
+- [Speculative decoding in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md), [server options](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+- [llguidance](https://github.com/guidance-ai/llguidance)
+- [Strata](https://github.com/ro99/strata)
+- [DFlash / DFlash 2](https://github.com/z-lab/dflash)
+- [Model card for Muse Glimmer 1.5 30B GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), [explanation of the architecture](https://sebastianraschka.com/llm-architecture-gallery/models/muse-glimmer-1-5-30b/)
+- [Explanation of DFlash 2](https://inco.ai/blog/dflash2/)
+- [NVIDIA forum on the pinned memory limit in Windows](https://forums.developer.nvidia.com/t/change-limit-of-50-for-cudahostalloc-pinned-memory-on-windows-10-11/228235)

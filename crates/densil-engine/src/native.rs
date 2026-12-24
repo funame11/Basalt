@@ -115,6 +115,12 @@ const LIB: &str = if cfg!(windows) {
     "libdensil_engine.so"
 };
 
+/// 開発時のビルド先。配布版(`tools/package.ps1` が `DENSIL_PACKAGE` を付けてビルドする)では探さない。
+const DEV: Option<&str> = match option_env!("DENSIL_PACKAGE") {
+    Some(_) => None,
+    None => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/build")),
+};
+
 /// 探す順に、`DENSIL_ENGINE`、実行ファイルと同じ場所、開発時のビルド先。
 fn find() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("DENSIL_ENGINE") {
@@ -123,10 +129,10 @@ fn find() -> Result<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
         .and_then(|p| Some(p.parent()?.join(LIB)));
-    let dev = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/build")).join(LIB);
+    let dev = DEV.map(|d| PathBuf::from(d).join(LIB));
     beside
         .into_iter()
-        .chain([dev])
+        .chain(dev)
         .find(|p| p.is_file())
         .ok_or_else(|| {
             Error::unsupported(tr!(

@@ -6,7 +6,7 @@
 </p>
 
 <h3 align="center">VRAM に収まらない大きな AI を、ノート PC 1 台で動かす。</h3>
-<p align="center">27B〜30B のモデルと、手元で会話し、API から使えます。</p>
+<p align="center">12B〜31B のモデルと、手元で会話し、API から使えます。</p>
 
 <p align="center">
   <a href="#モデル">モデル</a> · <a href="#導入"><b>導入</b></a> ·
@@ -30,10 +30,14 @@
 
 | モデル | 取得 | 速さ | 特徴 |
 |---|---|---|---|
-| **Qwen3.8 27B** | 13.8 GB | 20.4 tok/s | 2 つのうちで速い。推論の強さを選べ、推論なしも可 |
-| **Muse Glimmer 1.5 30B** | 17.6 GB | 17.0 tok/s | 配布元が作った 4 bit の重みをそのまま使う |
+| **Qwen3.8 27B**(`qwen3.8`) | 13.8 GB | 20.4 tok/s | 迷ったらこれ。推論の強さを選べ、推論なしも可 |
+| **Muse Glimmer 1.5 30B**(`muse`) | 17.6 GB | 17.0 tok/s | 配布元が作った 4 bit の重みをそのまま使う |
+| **Gemma 4 12B**(`hf:unsloth/gemma-4-12b-it-GGUF`) | 7.6 GB | 52.3 tok/s | 速い |
+| **Gemma 4 31B**(`hf:unsloth/gemma-4-31B-it-GGUF`) | 18.8 GB | 12.1 tok/s | 確かめた中で最も大きい。1 件ずつ動かす |
 
-速さは、RTX 4060 Laptop(VRAM 8 GB)で 1 件ずつ動かしたときの平均です。どちらもツール呼び出しと JSON Schema に対応します。手元や Hugging Face の GGUF も使えます。[選び方と、ほかの GGUF](docs/ja/MODELS.md)
+速さは、RTX 4060 Laptop(VRAM 8 GB)で 1 件ずつ動かしたときの平均です。どれもツール呼び出しと JSON Schema に対応します。
+
+**好きなモデルも使えます。** 手元や Hugging Face の GGUF を、重みを変えずに動かします。Qwen、Mistral、Granite、OLMo、GLM-4 などの系列と、1 bit から 8 bit までの量子化に対応します。[モデルの選び方](docs/ja/MODELS.md)
 
 ## 導入
 
@@ -61,7 +65,7 @@ densil launch
 | OS | Windows 11 |
 | GPU | NVIDIA RTX 20 シリーズ以降、VRAM 8 GB、ドライバ 580 以降 |
 | RAM | 32 GB |
-| ディスク | 用意するときに約 35 GB、その後はモデル 1 つにつき 13〜16 GB |
+| ディスク | 用意するときに約 35 GB、その後はモデル 1 つにつき 8〜19 GB |
 
 確かめた PC は、RTX 4060 Laptop と Core i7-13620H の 1 台だけです。Linux は未検証です。
 
@@ -70,6 +74,8 @@ densil launch
 | したいこと | コマンド |
 |---|---|
 | 対話する | `densil launch qwen3.8 --chat` |
+| 手元の GGUF を動かす | `densil launch C:\models\my-model.gguf` |
+| Hugging Face の GGUF から選ぶ | `densil launch hf:unsloth/gemma-4-12b-it-GGUF` |
 | API サーバーを動かす | `densil launch qwen3.8 --serve` |
 | 速さと配置を見る | `densil top`(サーバーを動かしている間、別のウィンドウで) |
 | PC の速さを測り直す(最初の起動では自動で測る) | `densil doctor --measure` |
@@ -109,8 +115,8 @@ print(r.choices[0].message.content)
 | [導入](docs/ja/INSTALL.md) | [設計と根拠](docs/ja/DESIGN.md) |
 | [モデルを選ぶ](docs/ja/MODELS.md) | [出力の品質](docs/ja/QUALITY.md) |
 | [API](docs/ja/API.md) | [速度の比較](docs/ja/BASELINE.md) |
-| [困ったとき](docs/ja/TROUBLESHOOTING.md) | [計算の順序と丸め](docs/ja/NUMERICS.md)、[ファイル形式](docs/ja/FORMAT.md)、[エンジンの境界](docs/ja/ABI.md) |
-| | [ソースからのビルド](docs/ja/SETUP.md)、[計画と記録](docs/ja/PLAN.md) |
+| [困ったとき](docs/ja/TROUBLESHOOTING.md)、[変更点](docs/ja/CHANGELOG.md) | [計算の順序と丸め](docs/ja/NUMERICS.md)、[ファイル形式](docs/ja/FORMAT.md)、[エンジンの境界](docs/ja/ABI.md) |
+| | [ソースからのビルド](docs/ja/SETUP.md)、[すべての文書](docs/ja/README.md) |
 
 ## ライセンス
 

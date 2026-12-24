@@ -35,6 +35,7 @@ target\release\densil.exe launch
 cargo test --workspace --locked                               # GPU がなくても動く
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all --check
+uv run --no-project --python 3.12 tools\check_docs.py          # 文書のリンクと、日英がそろっているか
 tools\engine.ps1                                              # GPU が必要
 ```
 

@@ -6,6 +6,7 @@
 |---|---|
 | A safe default, speed, or no reasoning | `densil launch qwen3.8` |
 | 4-bit weights made by the model's own publisher | `densil launch muse` |
+| The fastest replies (a smaller model) | `densil launch hf:unsloth/gemma-4-12b-it-GGUF` |
 | A GGUF you already have | [Other GGUF files](#other-gguf-files) |
 
 ## Built-in models

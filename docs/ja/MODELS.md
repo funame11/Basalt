@@ -6,6 +6,7 @@
 |---|---|
 | 迷っている、速さを優先する、推論なしで使う | `densil launch qwen3.8` |
 | 配布元が作った 4 bit をそのまま使う | `densil launch muse` |
+| 小さくてもよいので、とにかく速くしたい | `densil launch hf:unsloth/gemma-4-12b-it-GGUF` |
 | 手元の GGUF を使う | [ほかの GGUF](#ほかの-gguf) |
 
 ## 一覧にあるモデル

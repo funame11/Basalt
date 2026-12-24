@@ -11,6 +11,32 @@ Densil's output is checked in several different ways.
 | Do speculation, batching or sharing change the result? | Generate replies to the same prompts in different ways | Same tokens |
 | Is the model read and built correctly? | Compare probabilities at each position with llama.cpp using the same weights | Within the tolerance below |
 
+## Results at a glance
+
+Probabilities at each position, compared with the CUDA version of llama.cpp using the same GGUF. A model passes only if all 6 measures do.
+
+| Model | Mean KL | Tolerance | Result |
+|---|---|---|---|
+| [Muse Glimmer 1.5 30B INT4](#results) | 0.0091 | 0.0207 | Pass |
+| [Qwen3.8 27B GSQ-RCO IQ3_S](#qwen38-27b-gsq-rco-iq3_s) | 0.0042 | 0.0050 | Pass |
+| [Qwen3.8 27B GSQ-RCO IQ3_XXS](#qwen38-27b-gsq-rco-iq3_xxs) | 0.0025 | 0.0040 | Pass |
+| [Gemma 4 31B Q4_K_M](#gemma-4-31b-q4_k_m) | 0.0078 | 0.0093 | Pass |
+| [Gemma 4 12B Q4_K_M](#gemma-4-12b-q4_k_m) | 0.0150 | 0.0240 | Pass |
+| [GLM-4 32B 0414 IQ2_M](#glm-4-32b-0414-iq2_m) | 0.0037 | 0.0052 | Pass |
+| [Mistral Small 3.2 24B Q4_K_M](#mistral-small-32-24b-q4_k_m) | 0.0050 | 0.0083 | Pass |
+| [Qwen3 14B Q4_K_M](#qwen3-14b-q4_k_m) | 0.0033 | 0.0041 | Pass |
+| [Ministral 3 8B Q4_K_M](#ministral-3-8b-q4_k_m) | 0.0034 | 0.0054 | Pass |
+| [Granite 4.1 8B Q4_K_M](#granite-41-8b-q4_k_m) | 0.0058 | 0.0076 | Pass |
+| [Qwen2.5 7B Q4_K_M](#qwen25-7b-q4_k_m) | 0.0041 | 0.0060 | Pass |
+| [OLMo 3 7B Q4_K_M](#olmo-3-7b-q4_k_m) | 0.0031 | 0.0037 | Pass |
+| [Qwen2.5 7B Q4_0](#q4_0-mxfp4-and-nvfp4) | 0.0043 | 0.0060 | Pass |
+| [Qwen3.5 4B MXFP4](#q4_0-mxfp4-and-nvfp4) | 0.0031 | 0.0037 | **Fail** (1 of 6 measures over) |
+| [Qwen3 8B NVFP4](#q4_0-mxfp4-and-nvfp4) | 0.0059 | 0.0049 | **Fail** (3 of 6 measures over) |
+
+- Smaller is closer to llama.cpp. The tolerance is 1.5 times the difference between llama.cpp's CPU and CUDA versions, so it differs between models. For the last three it comes from the same model in Q4_K_M instead.
+- Gemma 4 alone was compared at every position in its chat format. Its sections explain why.
+- For every model, the output stays the same wherever the weights are placed, with or without speculation, and with any number of requests ([placement](#moving-work-between-devices), [ways of running](#changing-how-requests-run)).
+
 ## Comparison with llama.cpp
 
 Measured on 2026-12-22 with llama.cpp b13525 and a `.dnst` converted from the same GGUF (INT4-Q4_K). It was measured again after Phase 2 switched to a block-based KV cache, and every Densil value was the same.
