@@ -3,6 +3,7 @@
 use densil_core::{Error, Result, tr};
 use densil_format::tokenizer::{LLAMA3, TEKKEN, TokenizerSpec};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tokenizers::{DecodeOptions, EncodeOptions};
 
@@ -55,6 +56,7 @@ fn bad(e: impl std::fmt::Display) -> Error {
 
 impl Tokenizer {
     pub fn new(spec: &TokenizerSpec) -> Result<Self> {
+        let spec = &*named(spec);
         let text = match &spec.hf_json {
             Some(s) => s.clone(),
             None => to_json(spec)?,
@@ -174,6 +176,31 @@ impl Decoder {
     }
 }
 
+/// Mistral の古い語彙では、ツールの呼び出しに使う制御トークンに、まだ名前が付いていない。
+///
+/// そのままでは、テンプレートの `[ARGS]` が普通の文字として読まれ、モデルの出力とも合わない。
+fn named(spec: &TokenizerSpec) -> Cow<'_, TokenizerSpec> {
+    const NAMES: [(&str, &str); 2] = [("<SPECIAL_32>", "[ARGS]"), ("<SPECIAL_33>", "[CALL_ID]")];
+    let at = |name: &str| spec.tokens.iter().position(|t| t == name);
+    let mut out = Cow::Borrowed(spec);
+    let uses = |name: &str| {
+        spec.chat_template
+            .as_ref()
+            .is_some_and(|t| t.contains(name))
+    };
+    if spec.hf_json.is_none() && at("[TOOL_CALLS]").is_some() {
+        for (old, new) in NAMES {
+            if let Some(i) = at(old)
+                && uses(new)
+                && at(new).is_none()
+            {
+                out.to_mut().tokens[i] = new.into();
+            }
+        }
+    }
+    out
+}
+
 /// GPT-2 のバイト表記: 表示できる文字はそのまま、残りは U+0100 以降に順に割り当てる。
 fn byte_values() -> HashMap<char, u8> {
     let shown = |b: u8| matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
@@ -282,6 +309,26 @@ pub(crate) mod tests {
         );
         assert_eq!(t.pieces(260)[3], b"<x>");
         assert_eq!(t.pieces(260)[259], b"\xFF<|eot|>");
+    }
+
+    #[test]
+    fn names_the_tool_tokens_of_old_mistral_vocabularies() {
+        let mut s = tiny();
+        for t in ["[TOOL_CALLS]", "<SPECIAL_32>", "<SPECIAL_33>"] {
+            s.tokens.push(t.into());
+            s.types.push(CONTROL);
+        }
+        let ids = |s: &TokenizerSpec| {
+            let t = Tokenizer::new(s).unwrap();
+            (t.id("[ARGS]"), t.id("[CALL_ID]"), t.id("<SPECIAL_33>"))
+        };
+        assert_eq!(ids(&s), (None, None, Some(261)));
+        s.chat_template = Some("[TOOL_CALLS]…[CALL_ID]…[ARGS]".into());
+        assert_eq!(ids(&s), (Some(260), Some(261), None));
+        // すでに名前が付いているものは変えない
+        s.tokens[261] = "[CALL_ID]".into();
+        s.tokens[260] = "[ARGS]".into();
+        assert_eq!(ids(&s), (Some(260), Some(261), None));
     }
 
     #[test]

@@ -47,6 +47,7 @@ TOOLS = [{"type": "function", "function": {
 
 
 EFFORT = "low"
+TEMPERATURE = None
 
 
 def gather(stream):
@@ -66,6 +67,8 @@ def gather(stream):
 
 def ask(client, text, stream, **more):
     messages = text if isinstance(text, list) else [{"role": "user", "content": text}]
+    if TEMPERATURE is not None:
+        more.setdefault("temperature", TEMPERATURE)
     if stream:
         more["stream_options"] = {"include_usage": True}
     r = client.chat.completions.create(model="densil", messages=messages, stream=stream,
@@ -150,8 +153,9 @@ if __name__ == "__main__":
     a.add_argument("part", choices=["basic", "schema", "tools"])
     a.add_argument("--port", type=int, default=8080)
     a.add_argument("--effort", default=EFFORT, help="推論の強さ。Qwen3 のように弱められないモデルでは none")
+    a.add_argument("--temperature", type=float, help="省略するとモデルの既定")
     a = a.parse_args()
-    EFFORT = a.effort
+    EFFORT, TEMPERATURE = a.effort, a.temperature
     client = openai.OpenAI(base_url=f"http://127.0.0.1:{a.port}/v1", api_key="none", max_retries=0, timeout=300)
     {"basic": basic, "schema": schema, "tools": tools}[a.part](client)
     print("合格")
