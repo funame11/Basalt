@@ -23,18 +23,20 @@ const densil_config& checked(const densil_config& c) {
   if (c.struct_size != sizeof(densil_config)) fail(DENSIL_INVALID, tr("densil_config has a different size", "densil_config の大きさが違います"));
   if (!cpu_supported()) fail(DENSIL_UNSUPPORTED, tr("this CPU does not support AVX2, FMA and F16C", "この CPU は AVX2、FMA、F16C に対応していません"));
   need(c.n_layer && c.layers, tr("number of layers", "層数"));
-  need(c.d_model && c.d_model % 512 == 0 && c.d_ff && c.d_ff % 512 == 0, tr("the hidden and FFN sizes must be multiples of 512", "隠れ層と FFN の大きさは 512 の倍数"));
+  need(c.d_model && c.d_model % GROUP == 0 && c.d_ff && c.d_ff % GROUP == 0, tr("the hidden and FFN sizes must be multiples of 256", "隠れ層と FFN の大きさは 256 の倍数"));
   need((c.head_dim == 128 || c.head_dim == 256) && c.n_kv_head && c.n_head % c.n_kv_head == 0, tr("the head size must be 128 or 256", "ヘッドの大きさは 128 か 256"));
-  need(c.n_head * c.head_dim % 512 == 0, tr("the attention width must be a multiple of 512", "Attention の幅は 512 の倍数"));
+  need(c.n_head * c.head_dim % GROUP == 0, tr("the attention width must be a multiple of 256", "Attention の幅は 256 の倍数"));
   need(c.rope_dims <= c.head_dim && c.rope_dims % 2 == 0, tr("number of elements RoPE rotates", "RoPE で回す要素の数"));
   need(c.tensors && c.n_tensors, tr("list of tensors", "テンソルの一覧"));
-  need(!(c.features & DENSIL_MODEL_NO_PRE_NORM) && c.embed_scale == 1 && c.residual_scale == 1 && c.attn_scale == 0 && c.rope_scale == 1 && c.temp_beta == 0, tr("norms or multipliers of this architecture", "この構造の正規化か係数"));
+  const auto on = [&](uint32_t f) { return (c.features & f) != 0; };
+  need(c.features < 2 * DENSIL_MODEL_GLOBAL_SCALING && (!on(DENSIL_MODEL_NO_PRE_NORM) || on(DENSIL_MODEL_POST_NORM)) && (!on(DENSIL_MODEL_WIDE_QK_NORM) || on(DENSIL_MODEL_QK_NORM)), tr("norms of this architecture", "この構造の正規化"));
+  need(c.embed_scale > 0 && c.residual_scale > 0 && c.attn_scale >= 0 && c.rope_scale > 0 && c.temp_beta >= 0 && (c.temp_beta == 0 || c.temp_origin >= 1), tr("multipliers of this architecture", "この構造の係数"));
   const bool linear = std::any_of(c.layers, c.layers + c.n_layer, [](const densil_layer& l) { return l.linear != 0; });
   if (linear) {
     need(c.linear_key_heads && c.linear_heads && c.linear_heads % c.linear_key_heads == 0 && c.linear_heads % 16 == 0, tr("number of linear attention heads", "線形 Attention のヘッド数"));
     need(c.linear_kernel >= 2 && c.linear_kernel <= 16 && c.states && c.states <= MAX_BATCH, tr("linear attention settings", "線形 Attention の設定"));
   }
-  need(c.vocab && c.vocab % 32 == 0, tr("the vocabulary size must be a multiple of 32", "語彙の大きさは 32 の倍数"));
+  need(c.vocab, tr("vocabulary size", "語彙の大きさ"));
   need(c.context && c.max_batch && c.max_batch <= MAX_BATCH && c.max_picks && c.max_picks <= c.max_batch && c.max_seqs && c.max_seqs <= MAX_BATCH, tr("step size", "ステップの大きさ"));
   need(c.global_blocks && c.local_blocks, tr("number of KV blocks", "KV のブロック数"));
   for (uint32_t l = 0; l < c.n_layer; ++l) {
@@ -43,8 +45,8 @@ const densil_config& checked(const densil_config& c) {
     need(y.attn_place <= DENSIL_PLACE_STREAMED, tr("attention placement", "Attention の担当"));
   }
   if (const densil_draft_config* d = c.draft; d && d->kind == DENSIL_DRAFT_MTP) {
-    const uint32_t f = c.features, want = DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM;
-    need(linear && (f & want) == want && !(f & (DENSIL_MODEL_EMBED_NORM | DENSIL_MODEL_POST_NORM)), tr("MTP for this architecture", "この構造の MTP"));
+    const uint32_t f = c.features & ~DENSIL_MODEL_HALF_ROPE;
+    need(linear && f == (DENSIL_MODEL_ATTN_GATE | DENSIL_MODEL_QK_NORM) && c.embed_scale == 1 && c.residual_scale == 1 && c.attn_scale == 0 && c.rope_scale == 1 && c.temp_beta == 0, tr("MTP for this architecture", "この構造の MTP"));
     need(d->n_layer == 1 && d->d_ff == c.d_ff && d->n_head == c.n_head && d->n_kv_head == c.n_kv_head && !d->window && !d->n_targets, tr("MTP dimensions", "MTP の寸法"));
     need(d->block >= 2 && d->block <= c.max_batch && d->top_k && d->top_k <= 64 && d->rope_theta > 0, tr("MTP settings", "MTP の設定"));
   } else if (d) {
@@ -120,7 +122,9 @@ Engine::Engine(const densil_config& c)
     l.window = int(c.layers[i].window);
     l.kv = l.linear ? states_.layers++ : l.window ? local_.layers++ : global_.layers++;
     if (l.attn_place == DENSIL_PLACE_RESIDENT) gpu_.reserve(&l.attn_at, l.attn.bytes());
-    for (float** p : {&l.attn_norm, &l.ffn_norm}) gpu_.reserve(p, size_t(D_) * 4);
+    if (!has(DENSIL_MODEL_NO_PRE_NORM))
+      for (float** p : {&l.attn_norm, &l.ffn_norm}) gpu_.reserve(p, size_t(D_) * 4);
+    if (tensors_.contains({0, i, AttnQBias})) gpu_.reserve(&l.qkv_bias, size_t(QD_ + 2 * KD_) * 4);
     if (has(DENSIL_MODEL_POST_NORM))
       for (float** p : {&l.attn_post, &l.ffn_post}) gpu_.reserve(p, size_t(D_) * 4);
     if (l.linear) {
@@ -129,7 +133,8 @@ Engine::Engine(const densil_config& c)
       gpu_.reserve(&l.conv, size_t(LC_) * c.linear_kernel * 4), gpu_.reserve(&l.norm, HEAD_DIM * 4);
       for (float** p : {&l.decay, &l.bias}) gpu_.reserve(p, c.linear_heads * 4);
     } else if (has(DENSIL_MODEL_QK_NORM)) {
-      for (float** p : {&l.q_norm, &l.k_norm}) gpu_.reserve(p, size_t(HD_) * 4);
+      const bool wide = has(DENSIL_MODEL_WIDE_QK_NORM);
+      gpu_.reserve(&l.q_norm, size_t(wide ? QD_ : HD_) * 4), gpu_.reserve(&l.k_norm, size_t(wide ? KD_ : HD_) * 4);
     }
     if (l.place == DENSIL_PLACE_RESIDENT) resident += l.ffn.bytes();
     if (l.place == DENSIL_PLACE_STREAMED) ring_bytes_ = std::max(ring_bytes_, l.ffn.bytes());
@@ -224,6 +229,7 @@ Engine::Engine(const densil_config& c)
   commit_src_ = gpu_.share<uint32_t>(T), commit_order_ = gpu_.share<uint32_t>(T);
   for (uint32_t i = 0; i < T; ++i) commit_order_.host[i] = i;
   h0_ = gpu_.share<float>(D_ * T);
+  if (c.temp_beta > 0) temp_ = gpu_.share<float>(T);
   y_ = gpu_.share<float>(D_ * T);
   // 後ろの 8 個は、CPU カーネルがまとめて読むための余白
   q1_ = gpu_.share<int8_t>(D_ * T);
@@ -232,15 +238,16 @@ Engine::Engine(const densil_config& c)
   sub1_ = gpu_.share<int>(D_ / GROUP * T * 8);
   map_ = gpu_.share<uint32_t>(O);
   draws_ = gpu_.share<Draw>(O);
-  mask_ = gpu_.share<uint32_t>(size_t(V_) / 32 * O);
+  mask_ = gpu_.share<uint32_t>(size_t(ceil_div(V_, 32)) * O);
   out_ = gpu_.share<densil_output>(O);
   for (uint32_t i = 0; i < c.n_layer; ++i) {
     const double theta = c.layers[i].rope_theta;
     if (theta <= 0) continue;
-    const auto at = std::find(thetas_.begin(), thetas_.end(), theta);
-    layers_[i].rope = int(at - thetas_.begin());
-    if (at != thetas_.end()) continue;
-    thetas_.push_back(theta);
+    const std::pair turn{theta, !has(DENSIL_MODEL_GLOBAL_SCALING) || !layers_[i].window};
+    const auto at = std::find(turns_.begin(), turns_.end(), turn);
+    layers_[i].rope = int(at - turns_.begin());
+    if (at != turns_.end()) continue;
+    turns_.push_back(turn);
     rope_.push_back(gpu_.share<float>(T * rope_dims_));
   }
   if (any_ram) {
@@ -323,8 +330,8 @@ std::pair<int, int> Engine::shape(const Id& id) const {
     case AttnK:
     case AttnV: return {KD_, D_};
     case AttnOutput: return {D_, QD_};
-    case AttnQNorm:
-    case AttnKNorm: return {1, HD_};
+    case AttnQNorm: return {1, has(DENSIL_MODEL_WIDE_QK_NORM) ? QD_ : HD_};
+    case AttnKNorm: return {1, has(DENSIL_MODEL_WIDE_QK_NORM) ? KD_ : HD_};
     case AttnQBias: return {1, QD_};
     case AttnKBias:
     case AttnVBias: return {1, KD_};
@@ -353,6 +360,8 @@ bool Engine::has_kind(uint32_t kind, bool linear) const {
     case AttnGate: return !linear && has(DENSIL_MODEL_ATTN_GATE);
     case AttnQNorm:
     case AttnKNorm: return !linear && has(DENSIL_MODEL_QK_NORM);
+    case AttnNorm:
+    case FfnNorm: return !has(DENSIL_MODEL_NO_PRE_NORM);
     case AttnPostNorm:
     case FfnPostNorm: return has(DENSIL_MODEL_POST_NORM);
     default: return kind < KindCount;
@@ -387,9 +396,12 @@ void Engine::plan_tensors(const densil_config& c) {
     if (whole && v.size() > 1) fail(DENSIL_UNSUPPORTED, who(id) + tr(": cannot be split by rows", " は、行で分けて渡せません"));
   };
   for (uint32_t k : {TokenEmbd, OutputNorm, Output}) expect({0, DENSIL_NO_LAYER, k});
-  for (uint32_t l = 0; l < c.n_layer; ++l)
+  for (uint32_t l = 0; l < c.n_layer; ++l) {
     for (uint32_t k = AttnNorm; k < AllKinds; ++k)
       if (has_kind(k, layers_[l].linear)) expect({0, l, k});
+    if (!layers_[l].linear && tensors_.contains({0, l, AttnQBias}))
+      for (uint32_t k : {AttnQBias, AttnKBias, AttnVBias}) expect({0, l, k});
+  }
   if (mtp()) {
     for (uint32_t k : {OutputNorm, MtpIn, MtpEmbedNorm, MtpHiddenNorm}) expect({1, DENSIL_NO_LAYER, k});
     for (uint32_t k : {AttnNorm, AttnQ, AttnK, AttnV, AttnGate, AttnOutput, AttnQNorm, AttnKNorm, FfnNorm, FfnGate, FfnUp, FfnDown}) expect({1, 0, k});
@@ -492,6 +504,9 @@ void Engine::tensor_commit() {
     case AttnNorm: return raw(l.attn_norm);
     case AttnQNorm: return raw(l.q_norm);
     case AttnKNorm: return raw(l.k_norm);
+    case AttnQBias: return raw(l.qkv_bias);
+    case AttnKBias: return raw(l.qkv_bias + QD_);
+    case AttnVBias: return raw(l.qkv_bias + QD_ + KD_);
     case AttnPostNorm: return raw(l.attn_post);
     case FfnNorm: return raw(l.ffn_norm);
     case FfnPostNorm: return raw(l.ffn_post);
@@ -670,11 +685,11 @@ Refs Engine::send(const RefBuf& b, uint32_t n_seqs) {
   gpu_.copy_words(b.host.dev, b.dev, head + half + size_t(n_seqs) * stride_);
   return {reinterpret_cast<const Batch*>(b.dev), b.dev + head, b.dev + head + half, stride_};
 }
-void Engine::fill_rope(float* out, int t, uint32_t position, double theta, int dims, const float* factors) {
+void Engine::fill_rope(float* out, int t, uint32_t position, double theta, int dims, const float* factors, double scale) {
   for (int k = 0; k < dims / 2; ++k) {
     const double a = position * std::pow(theta, -2.0 * k / dims) / (factors ? factors[k] : 1.);
     float* r = out + t * dims + k * 2;
-    r[0] = float(std::cos(a)), r[1] = float(std::sin(a));
+    r[0] = float(std::cos(a) * scale), r[1] = float(std::sin(a) * scale);
   }
 }
 
@@ -729,7 +744,7 @@ void Engine::mask(uint64_t ticket, const uint32_t* bits, uint32_t words) {
   check_alive();
   if (!running_ || ticket != ticket_ || masked_) fail(DENSIL_INVALID, tr("masks were passed in the wrong order", "マスクを渡す順序が違います"));
   if (!job_) return;  // 渡す前に、取り消しか失敗で終わっている。結果は wait が返す
-  if (!bits || words != job_->masks * (c_.vocab / 32)) fail(DENSIL_INVALID, tr("mask length", "マスクの長さ"));
+  if (!bits || words != job_->masks * uint32_t(ceil_div(V_, 32))) fail(DENSIL_INVALID, tr("mask length", "マスクの長さ"));
   std::memcpy(mask_.host, bits, size_t(words) * 4);
   masked_ = true;
   cv_.notify_all();
@@ -804,7 +819,13 @@ void Engine::step(const Job& j) {
   const bool gated = has(DENSIL_MODEL_ATTN_GATE);
   pool_.each(T, 1, [&](int t, int) {
     cpu_embed(embed_mat_, int(j.tokens[t]), has(DENSIL_MODEL_EMBED_NORM) ? &c_.norm_eps : nullptr, h0_.host + t, T);
-    for (size_t i = 0; i < thetas_.size(); ++i) fill_rope(rope_[i].host, t, j.positions[t], thetas_[i], rope_dims_, rope_factors_.empty() ? nullptr : rope_factors_.data());
+    if (c_.embed_scale != 1)
+      for (int i = 0; i < D_; ++i) h0_.host[size_t(i) * T + t] *= c_.embed_scale;
+    if (temp_.host) temp_.host[t] = float(1 + c_.temp_beta * std::log1p(std::floor(double(j.positions[t]) / c_.temp_origin)));
+    for (size_t i = 0; i < turns_.size(); ++i) {
+      const auto [theta, scaled] = turns_[i];
+      fill_rope(rope_[i].host, t, j.positions[t], theta, rope_dims_, scaled && !rope_factors_.empty() ? rope_factors_.data() : nullptr, scaled ? c_.rope_scale : 1);
+    }
   });
   densil_stats s{};
   times_.clear();
@@ -815,7 +836,7 @@ void Engine::step(const Job& j) {
   const Refs refs = send(step_refs_, uint32_t(seqs));
   gpu_.copy_words(h0_.dev, h_, size_t(D_) * T);
   if (mtp()) gpu_.copy_words(h_, emb_, size_t(D_) * T);
-  Gpu::Vec v{.post_eps = c_.post_norm_eps, .h = h_, .eps = c_.norm_eps, .n = D_, .T = T};
+  Gpu::Vec v{.post_eps = c_.post_norm_eps, .scale = c_.residual_scale, .h = h_, .eps = c_.norm_eps, .n = D_, .T = T};
   // 転送中の重みを待つ間は、計算時間に数えない
   const auto acquire = [&] {
     gpu_.end_span();
@@ -832,13 +853,15 @@ void Engine::step(const Job& j) {
     if (target < targets_.size() && targets_[target] == i) gpu_.copy_words(h_, feat_ + target * D_ * T, size_t(D_) * T), ++target;
     const bool sent = l.attn_place == DENSIL_PLACE_STREAMED;
     uint8_t* const attn = sent ? acquire() : l.attn_at;
-    const Gpu::Attn at{l.window ? &local_ : &global_, l.kv, l.window, heads, c_.norm_eps, l.q_norm, l.k_norm, l.rope < 0 ? nullptr : rope_[l.rope].dev, has(DENSIL_MODEL_HALF_ROPE), rope_dims_};
+    Gpu::Attn at{l.window ? &local_ : &global_, l.kv, l.window, heads, c_.norm_eps, l.q_norm, l.k_norm, l.rope < 0 ? nullptr : rope_[l.rope].dev, has(DENSIL_MODEL_HALF_ROPE), rope_dims_};
+    at.bias = l.qkv_bias, at.temp = temp_.dev, at.scale = c_.attn_scale;
     float* const gate = gated ? qkvg_ + size_t(QD_ + 2 * KD_) * T : nullptr;
     matmul(l.attn.in, attn, T, qkvg_);
     if (l.linear) {
       matmul(l.ctl, l.ctl_at, T, ctl_);
       gpu_.linear(states_, l.kv, {l.conv, l.decay, l.bias, l.norm, c_.norm_eps}, refs, seqs, qkvg_, ctl_, T, att_);
     } else {
+      if (has(DENSIL_MODEL_WIDE_QK_NORM)) gpu_.squares(qkvg_, l.qkv_bias, QD_, KD_, T, tmp_), at.squares = tmp_;
       gpu_.qkv(at, qkvg_, T, q_);
       gpu_.attend(at, refs, q_, gate, T, att_);
     }

@@ -175,6 +175,10 @@ pub enum TensorKind {
     LinearBias = 30,
     LinearNorm = 31,
     LinearOut = 32,
+    /// Q、K、V に足す値。
+    AttnQBias = 33,
+    AttnKBias = 34,
+    AttnVBias = 35,
 }
 
 impl TensorKind {
@@ -188,7 +192,7 @@ impl TensorKind {
             )
     }
 
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::TokenEmbd,
         Self::OutputNorm,
         Self::Output,
@@ -201,6 +205,9 @@ impl TensorKind {
         Self::AttnQNorm,
         Self::AttnKNorm,
         Self::AttnPostNorm,
+        Self::AttnQBias,
+        Self::AttnKBias,
+        Self::AttnVBias,
         Self::FfnNorm,
         Self::FfnGate,
         Self::FfnUp,
@@ -225,7 +232,7 @@ impl TensorKind {
 
     /// 線形 Attention の層だけにあるか。
     pub fn is_linear(self) -> bool {
-        self as u32 >= Self::LinearIn as u32
+        (Self::LinearIn as u32..=Self::LinearOut as u32).contains(&(self as u32))
     }
 
     /// 通常の Attention の層だけにあるか。
@@ -233,7 +240,16 @@ impl TensorKind {
         use TensorKind::*;
         matches!(
             self,
-            AttnQ | AttnK | AttnV | AttnGate | AttnOutput | AttnQNorm | AttnKNorm
+            AttnQ
+                | AttnK
+                | AttnV
+                | AttnGate
+                | AttnOutput
+                | AttnQNorm
+                | AttnKNorm
+                | AttnQBias
+                | AttnKBias
+                | AttnVBias
         )
     }
 
@@ -264,6 +280,17 @@ impl TensorKind {
             Self::LinearBias => "ssm_dt",
             Self::LinearNorm => "ssm_norm",
             Self::LinearOut => "ssm_out",
+            Self::AttnQBias => "attn_q",
+            Self::AttnKBias => "attn_k",
+            Self::AttnVBias => "attn_v",
+        }
+    }
+
+    /// 内部名の最後に付ける語。
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::AttnQBias | Self::AttnKBias | Self::AttnVBias => "bias",
+            _ => "weight",
         }
     }
 }
@@ -278,13 +305,13 @@ pub struct TensorRole {
 impl TensorRole {
     pub fn name(self) -> String {
         match self.layer {
-            Some(l) => format!("blk.{l}.{}.weight", self.kind.stem()),
-            None => format!("{}.weight", self.kind.stem()),
+            Some(l) => format!("blk.{l}.{}.{}", self.kind.stem(), self.kind.suffix()),
+            None => format!("{}.{}", self.kind.stem(), self.kind.suffix()),
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        let stem = name.strip_suffix(".weight")?;
+        let (stem, suffix) = name.rsplit_once('.')?;
         let (layer, stem) = match stem.strip_prefix("blk.") {
             Some(rest) => {
                 let (l, s) = rest.split_once('.')?;
@@ -292,7 +319,9 @@ impl TensorRole {
             }
             None => (None, stem),
         };
-        let kind = TensorKind::ALL.into_iter().find(|k| k.stem() == stem)?;
+        let kind = TensorKind::ALL
+            .into_iter()
+            .find(|k| k.stem() == stem && k.suffix() == suffix)?;
         (kind.per_layer() == layer.is_some()).then_some(Self { kind, layer })
     }
 }
@@ -454,7 +483,7 @@ mod tests {
             "blk.0.output.weight",
             "attn_q.weight",
             "blk.x.attn_q.weight",
-            "blk.0.attn_q.bias",
+            "blk.0.ffn_up.bias",
             "",
         ] {
             assert_eq!(TensorRole::parse(bad), None, "{bad}");

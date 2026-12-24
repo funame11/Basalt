@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 pub const NONE: u32 = u32::MAX;
 pub const NO_LAYER: u32 = u32::MAX;
 
@@ -11,6 +11,9 @@ pub const MODEL_ATTN_GATE: u32 = 2;
 pub const MODEL_QK_NORM: u32 = 4;
 pub const MODEL_POST_NORM: u32 = 8;
 pub const MODEL_HALF_ROPE: u32 = 16;
+pub const MODEL_NO_PRE_NORM: u32 = 32;
+pub const MODEL_WIDE_QK_NORM: u32 = 64;
+pub const MODEL_GLOBAL_SCALING: u32 = 128;
 
 pub const STEP_LOGITS: u32 = 1;
 

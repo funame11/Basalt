@@ -25,19 +25,23 @@ Only Rust reads `.dnst`. The engine never touches files.
 
 `densil_config.features` tells the engine how each model family computes.
 
-| Bit | Meaning | Muse Glimmer | Llama | Qwen3 | Qwen3.5–3.8 |
-|---|---|---|---|---|---|
-| `EMBED_NORM` | Normalize the input embedding | ✓ | | | |
-| `ATTN_GATE` | Gate on the attention output | ✓ | | | ✓ |
-| `QK_NORM` | Normalize Q and K | ✓ | | ✓ | ✓ |
-| `POST_NORM` | Normalize before adding to the residual | ✓ | | | |
-| `HALF_ROPE` | RoPE pairs elements of the first and second half | | | ✓ | ✓ |
-| `NO_PRE_NORM` | No normalization before attention and the FFN (reserved; refused for now) | | | | |
+| Bit | Meaning | Used by |
+|---|---|---|
+| `EMBED_NORM` | Normalize the input embedding | Muse Glimmer |
+| `ATTN_GATE` | Gate on the attention output | Muse Glimmer, Qwen3.5–3.8 |
+| `QK_NORM` | Normalize Q and K | Muse Glimmer, Qwen3, Qwen3.5–3.8, OLMo 2 and 3, EXAONE 4 |
+| `POST_NORM` | Normalize before adding to the residual | Muse Glimmer, GLM-4, OLMo 2 and 3, EXAONE 4 |
+| `HALF_ROPE` | RoPE pairs elements of the first and second half | Qwen2.5, Qwen3, Qwen3.5–3.8, OLMo 2 and 3, Seed-OSS, EXAONE 4 |
+| `NO_PRE_NORM` | No normalization before attention and the FFN. Used together with `POST_NORM` | OLMo 2 and 3, EXAONE 4 |
+| `WIDE_QK_NORM` | `QK_NORM` covers all heads at once instead of each head | OLMo 2 and 3 |
+| `GLOBAL_SCALING` | `rope_factors` and `rope_scale` apply only to layers whose `window` is 0 | OLMo 3 |
 
 - Passing a tensor that the structure does not have returns `DENSIL_INVALID`.
 - `rope_dims` is how many elements, from the start of each head, RoPE rotates. 0 means all.
 - `rope_factors` are the divisors for the RoPE frequencies (Llama 3.1 and later).
-- `embed_scale`, `residual_scale`, `attn_scale`, `rope_scale`, `temp_beta` and `temp_origin` are reserved for families added later. Any value other than the defaults (1, 1, 0, 1, 0, 0) returns `DENSIL_UNSUPPORTED`.
+- `embed_scale`, `residual_scale` and `attn_scale` are the Granite factors, `rope_scale` is the YaRN factor, and `temp_beta` and `temp_origin` define the Ministral 3 factor on Q that changes with position. The formulas are in [NUMERICS.md](NUMERICS.md#nvidia-gpu-only). The values for not using them are 1, 1, 0, 1, 0, 0.
+- The biases for Q, K and V (`ATTN_Q_BIAS` and so on) must be passed all together or not at all. Qwen2.5 and Seed-OSS use them.
+- The hidden size and the FFN size must be multiples of 256. The vocabulary can have any size.
 
 ## Tensor list
 
