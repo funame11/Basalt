@@ -128,6 +128,60 @@ On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/mistralai_M
 | Difference in negative log-likelihood | 0.0132 | 0.0091 | 0.0200 or less | Pass |
 | KL divergence from position 2,112 on, mean | 0.0010 | 0.0007 | 0.0011 or less | Pass |
 
+## Qwen2.5 7B Q4_K_M
+
+On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/Qwen2.5-7B-Instruct-GGUF`. It covers 7 sequences and 1,233 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 38,931 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0041 | 0.0040 | 0.0060 or less | Pass |
+| KL divergence, median | 0.0012 | 0.0015 | 0.0022 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.051 | 0.054 | 0.081 or less | Pass |
+| Most likely token matches | 97.1% | 97.0% | 95.0% or more | Pass |
+| Difference in negative log-likelihood | 0.0039 | 0.0012 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0024 | 0.0024 | 0.0036 or less | Pass |
+
+It failed at first: the mean KL divergence was 0.0086, against a tolerance of 0.0060. The cause was the INT8 KV cache. Biases on K and V make a few elements large, which costs the other elements sharing their coefficient precision. Switching only the KV cache to f16, with the same input, lowered the mean to 0.0041. Models with biases on Q, K and V therefore keep the KV cache in f16. The table shows the values after this fix.
+
+## Ministral 3 8B Q4_K_M
+
+On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/mistralai_Ministral-3-8B-Instruct-2512-GGUF`. It covers 7 sequences and 1,740 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 41,584 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0034 | 0.0036 | 0.0054 or less | Pass |
+| KL divergence, median | 0.0008 | 0.0007 | 0.0011 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.051 | 0.047 | 0.070 or less | Pass |
+| Most likely token matches | 97.2% | 96.6% | 94.6% or more | Pass |
+| Difference in negative log-likelihood | 0.0059 | 0.0118 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0007 | 0.0005 | 0.0008 or less | Pass |
+
+## Granite 4.1 8B Q4_K_M
+
+On 2026-12-24, `check.py` was run on the Q4_K_M file from `ibm-granite/granite-4.1-8b-GGUF`. It covers 7 sequences and 1,219 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 42,609 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0058 | 0.0051 | 0.0076 or less | Pass |
+| KL divergence, median | 0.0015 | 0.0013 | 0.0019 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.059 | 0.054 | 0.081 or less | Pass |
+| Most likely token matches | 97.7% | 97.5% | 95.5% or more | Pass |
+| Difference in negative log-likelihood | 0.0076 | 0.0026 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0048 | 0.0055 | 0.0082 or less | Pass |
+
+## OLMo 3 7B Q4_K_M
+
+On 2026-12-24, `check.py` was run on the Q4_K_M file from `bartowski/allenai_Olmo-3-7B-Instruct-GGUF`. It covers 7 sequences and 1,185 positions. The reference is the CUDA version of llama.cpp with the same GGUF. All 42,609 tokens match.
+
+| Measure | Densil | llama.cpp CPU | Tolerance | Result |
+|---|---|---|---|---|
+| KL divergence, mean | 0.0031 | 0.0025 | 0.0037 or less | Pass |
+| KL divergence, median | 0.0008 | 0.0008 | 0.0012 or less | Pass |
+| Difference in log-probability of the actual next token, mean | 0.050 | 0.046 | 0.069 or less | Pass |
+| Most likely token matches | 97.3% | 97.8% | 95.8% or more | Pass |
+| Difference in negative log-likelihood | 0.0021 | 0.0017 | 0.0200 or less | Pass |
+| KL divergence from position 2,112 on, mean | 0.0018 | 0.0024 | 0.0035 or less | Pass |
+
 ## Comparing quantizations
 
 Compared on 2026-12-24 to choose the default quantizations. Speed is Densil with one request at a time, 96 tokens for each of 4 prompts, two rounds in opposite orders (DFlash-2 on, calibrated, GPU at 55–58 °C). Quality uses 3,072 positions of the long texts above.

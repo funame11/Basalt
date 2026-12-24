@@ -19,7 +19,7 @@ const SITE: &str = "https://huggingface.co";
 const HEAD: u64 = 32 << 20;
 
 /// 同じ GGUF の llama.cpp と、`docs/QUALITY.md` の許容差で一致したファイルの SHA-256。
-const VERIFIED: [&str; 5] = [
+const VERIFIED: [&str; 9] = [
     // Muse-Glimmer-1.5-30B-INT4-Q4_K
     "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
     // Qwen3.8-27B-GSQ-RCO-IQ3_S
@@ -30,6 +30,14 @@ const VERIFIED: [&str; 5] = [
     "915913e22399475dbe6c968ac014d9f1fbe08975e489279aede9d5c7b2c98eb6",
     // mistralai_Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M(bartowski)
     "80f5bda68f156f12650ca03a0a2dbfae06a215ac41caa773b8631a479f82415e",
+    // Qwen2.5-7B-Instruct-Q4_K_M(bartowski)
+    "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423",
+    // mistralai_Ministral-3-8B-Instruct-2512-Q4_K_M(bartowski)
+    "7deb50ecb3afca928f0aa6dccdb87ed4ce4ab3991797e5fc0e0dedb92754802a",
+    // granite-4.1-8b-Q4_K_M(ibm-granite)
+    "ed902ac9eb6adce5a90c6a08c8ea201b50e23fdc5976d1cd0362006afac5309e",
+    // allenai_Olmo-3-7B-Instruct-Q4_K_M(bartowski)
+    "f20a42d5d72d467c11aebd2de940389c4ad9511febf14957dbcfd3789bedf3bf",
 ];
 
 /// 取得するファイル。中身が後から変わらないよう、版と SHA-256 まで決めておく。
